@@ -547,3 +547,60 @@ async fn a_rewrite_does_not_bring_back_rows_retention_removed_meanwhile() {
     table.reopen().await;
     assert_eq!(table.rows().await, [(8, 0)], "reopened");
 }
+
+/// The empty snapshot goes once the main snapshot holds no file, so a table whose
+/// rows all expired holds none, and is not left looking like one with rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_leaves_no_snapshot_in_a_table_without_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let catalog = catalog_in(&dir).await;
+    let mut table = Table::empty("file_delete_all", &dir, &catalog, DeletionMode::Key).await;
+    let held = table.provider.hold_post_write_maintenance();
+    table.overwrite(&[(7, 0), (8, 0)]).await;
+    table.write(&[(3, EXPIRED), (7, EXPIRED)]).await;
+    assert_eq!(ended(table.start_delete(true)).await, Ok(2), "keys 3 and 7");
+    assert_eq!(table.provider.protected_snapshot_ids().len(), 1);
+    assert_eq!(table.rows().await, [(8, 0)]);
+    // Later, the rows of the main snapshot expire too.
+    table.now -= 2 * CUTOFF;
+    let deleted = ended(table.start_delete(true)).await;
+    assert_eq!(deleted, Ok(2), "the file with keys 7 and 8");
+    assert!(table.provider.protected_snapshot_ids().is_empty());
+    assert!(!table.provider.holds_rows().await.expect("holds rows"));
+    drop(held);
+    table.reopen().await;
+    assert!(table.provider.protected_snapshot_ids().is_empty());
+    assert!(table.rows().await.is_empty());
+}
+
+/// Retention that cannot register the empty snapshot deletes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_deletes_nothing_when_it_cannot_register_the_empty_snapshot() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let catalog = catalog_in(&dir).await;
+    let table = Table::empty("file_delete_fails", &dir, &catalog, DeletionMode::Key).await;
+    let _held = table.provider.hold_post_write_maintenance();
+    table.overwrite(&[(7, 0), (8, 0)]).await;
+    table.write(&[(3, EXPIRED), (7, EXPIRED)]).await;
+    let metastore = rusqlite::Connection::open(dir.path().join("metadata").join("cayenne.db"))
+        .expect("open the metastore");
+    metastore
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON cayenne_snapshot_sequence \
+             BEGIN SELECT RAISE(ABORT, 'refused here'); END",
+        )
+        .expect("refuse new snapshots");
+    let error = ended(table.start_delete(true)).await;
+    error.expect_err("the delete fails");
+    let rows = [(3, EXPIRED), (7, EXPIRED), (8, 0)];
+    assert_eq!(
+        table.rows().await,
+        rows,
+        "the failed delete removed nothing"
+    );
+    metastore
+        .execute_batch("DROP TRIGGER refuse")
+        .expect("accept new snapshots");
+    assert_eq!(ended(table.start_delete(true)).await, Ok(2), "keys 3 and 7");
+    assert_eq!(table.rows().await, [(8, 0)]);
+}

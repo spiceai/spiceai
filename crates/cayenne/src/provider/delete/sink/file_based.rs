@@ -59,8 +59,6 @@ pub(crate) struct FileBasedDeletionResult {
     /// IDs of protected snapshots that were fully emptied
     /// (all files expired and deleted).
     pub emptied_snapshot_ids: Vec<String>,
-    /// Whether the main snapshot still holds files.
-    pub main_keeps_files: bool,
     /// Snapshot directory URLs where files were actually deleted.
     /// Used for targeted list-files cache invalidation.
     pub invalidated_snapshot_urls: Vec<String>,
@@ -442,11 +440,36 @@ impl FileBasedDeletionSink {
         let mut total_deleted_rows: u64 = 0;
         let mut invalidated_snapshot_urls = Vec::new();
 
-        // 1. Discover and delete eligible files from the main listing table
+        // 1. Discover eligible files in the main listing table and in the protected
+        // snapshot tables. Resolve listings here, inside `write_lock`, so a snapshot
+        // published after plan build is not invisible to this delete (#14217).
         let main_scan = self
             .retention_eligible_files(&ctx, &listing_table, &col_name, &threshold)
             .await?;
+        let main_keeps_files = !(main_scan.all_matched || main_scan.no_files);
+        let protected_snapshot_tables = if self.provider.is_position_based() {
+            Vec::new()
+        } else {
+            self.provider.build_protected_snapshot_listing_tables()?
+        };
+        let mut emptied_snapshot_ids = Vec::new();
+        let mut protected_scans = Vec::with_capacity(protected_snapshot_tables.len());
+        for (snapshot_id, _, snapshot_table) in protected_snapshot_tables {
+            let scan = self
+                .retention_eligible_files(&ctx, &snapshot_table, &col_name, &threshold)
+                .await?;
+            // One that holds no file only hides superseded rows of the main snapshot.
+            if scan.all_matched || (scan.no_files && !main_keeps_files) {
+                emptied_snapshot_ids.push(snapshot_id);
+            }
+            protected_scans.push((snapshot_table, scan));
+        }
+        if main_keeps_files {
+            self.replace_last_protected_snapshot(&emptied_snapshot_ids)
+                .await?;
+        }
 
+        // 2. Delete them.
         if !main_scan.files.is_empty() {
             let rows = self
                 .delete_eligible_files(&main_scan.files, object_store.as_ref(), "main")
@@ -457,51 +480,18 @@ impl FileBasedDeletionSink {
                 invalidated_snapshot_urls.push(url.as_str().to_string());
             }
         }
-
-        // 2. Discover and delete eligible files from protected snapshot tables.
-        // Resolve listings here, inside `write_lock`, so a snapshot published
-        // after plan build is not invisible to this delete (#14217).
-        let mut emptied_snapshot_ids = Vec::new();
-        let protected_snapshot_tables = if self.provider.is_position_based() {
-            None
-        } else {
-            Some(
-                self.provider
-                    .build_protected_snapshot_listing_tables()?
-                    .into_iter()
-                    .map(|(snapshot_id, _, table)| (snapshot_id, table))
-                    .collect::<Vec<_>>(),
-            )
-        };
-
-        for (idx, (snapshot_id, snapshot_table)) in
-            protected_snapshot_tables.iter().flatten().enumerate()
-        {
-            let scan_result = self
-                .retention_eligible_files(&ctx, snapshot_table, &col_name, &threshold)
-                .await?;
-
-            if scan_result.files.is_empty() {
+        for (idx, (snapshot_table, scan)) in protected_scans.iter().enumerate() {
+            if scan.files.is_empty() {
                 continue;
             }
-
             let source = format!("snapshot[{idx}]");
             let rows = self
-                .delete_eligible_files(&scan_result.files, object_store.as_ref(), &source)
+                .delete_eligible_files(&scan.files, object_store.as_ref(), &source)
                 .await?;
             total_deleted_rows = total_deleted_rows.saturating_add(rows);
 
             if let Some(url) = snapshot_table.table_paths().first() {
                 invalidated_snapshot_urls.push(url.as_str().to_string());
-            }
-
-            if scan_result.all_matched {
-                tracing::debug!(
-                    table = %self.table_name,
-                    snapshot_id,
-                    "Protected snapshot fully emptied by file-based retention"
-                );
-                emptied_snapshot_ids.push(snapshot_id.clone());
             }
         }
 
@@ -515,7 +505,6 @@ impl FileBasedDeletionSink {
         Ok(FileBasedDeletionResult {
             total_deleted_rows,
             emptied_snapshot_ids,
-            main_keeps_files: !(main_scan.all_matched || main_scan.no_files),
             invalidated_snapshot_urls,
         })
     }
@@ -573,10 +562,6 @@ impl DeletionSink for FileBasedDeletionSink {
         // signal it; the sweep is throttled and will only reclaim orphaned DVs once enough
         // orphans accumulate (see `ORPHANED_DV_CLEANUP_MIN_FILES`).
         if !result.emptied_snapshot_ids.is_empty() {
-            if result.main_keeps_files {
-                self.replace_last_protected_snapshot(&result.emptied_snapshot_ids)
-                    .await?;
-            }
             self.cleanup_emptied_snapshots(&result.emptied_snapshot_ids)
                 .await;
             self.provider.schedule_orphan_dv_sweep();
@@ -614,7 +599,8 @@ impl FileBasedDeletionSink {
             })
     }
 
-    /// Adds an empty protected snapshot when `emptied` names every one there is.
+    /// Adds an empty protected snapshot when `emptied` names every one there is,
+    /// before their files are deleted.
     ///
     /// A scan hides the main snapshot's superseded rows only beside a protected
     /// snapshot: with none left it takes a key's re-insert to be in the main
