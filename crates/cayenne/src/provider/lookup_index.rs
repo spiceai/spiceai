@@ -115,7 +115,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, WriteMultipart};
 use parking_lot::Mutex;
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::buffer::Buffer;
 use vortex::dtype::Nullability;
 use vortex::layout::layouts::row_idx::row_idx;
@@ -5096,9 +5096,8 @@ async fn read_back_files(
                 continue;
             }
             let mut ctx = session.create_execution_ctx();
-            let array = session
-                .arrow()
-                .execute_arrow(chunk, Some(&target), &mut ctx)
+            let array = chunk
+                .execute_arrow(Some(&target), &mut ctx)
                 .map_err(|e| format!("to arrow {}: {e}", file.location))?;
             let batch = RecordBatch::from(
                 array

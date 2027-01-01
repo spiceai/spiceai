@@ -708,6 +708,7 @@ async fn apply_mem_tier_delete(
     table: &CayenneTableProvider,
     filters: &[Expr],
 ) -> crate::provider::Result<u64> {
+    super::finish_when_dropped::commit_may_start();
     if is_delete_all(filters) {
         table.purge_mem_tier_all().await
     } else {
@@ -832,6 +833,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                 } else {
                     Some(self.table.lock_delete_publish().await)
                 };
+            super::finish_when_dropped::commit_may_start();
             // The catalog serves the rewrite from when it is applied; readers
             // keep the entries it replaces as they were until the publish.
             let awaiting_publish = self
@@ -844,6 +846,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                     Some(self.table.publication_outcome_flag()),
                 );
             }
+            crate::provider::update_exec::hold_update_for_test("before_delete_commit").await;
             let commit = self
                 .table
                 .metadata_catalog()

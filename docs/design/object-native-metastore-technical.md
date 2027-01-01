@@ -1270,6 +1270,341 @@ writers defer. It must be specified before parallel loaders exist.
 
 Model: `source-positions`, `source-ack-before-acceptance`, `source-position-before-data`, `source-position-after-data`, `source-no-redelivery-skip`.
 
+### Local ingest log
+
+For a local directory, the writer of an eligible append-only OpenTelemetry
+dataset takes an exclusive lock on its `ingest-wal/` directory. Before
+accepting writes it creates and syncs an empty segment, then publishes the
+`ingest-log` head feature. The segment distinguishes an empty log from a
+missing log after a crash. A reader that
+does not support the feature must refuse the head. Keep the feature across
+a crash, an ambiguous commit, or a shutdown with outstanding records. Remove
+it only after sealing admission and establishing that every append completed
+and the dataset committed the entire log. This removes the need for an
+operator to coordinate a separate checkpoint store.
+
+Each export fits in one record or follows the existing staged commit path
+as a whole. An oversized export waits for the dataset commit before its
+acknowledgement. Splitting a single export across independent syncs would
+let a later failure leave a retryable prefix.
+
+The writer syncs a group of numbered records, holds the rows by position
+and invalidates cached reads before acknowledging. A scan captures held
+rows before taking its file view. Under the listing fence the view records
+both the published prefix and any committing ranges already in its file
+set. The scan adds only the uncovered rows. A view behind the position
+already released by the log cannot serve that snapshot.
+
+A staged batch carries the contiguous range `(after, position]`. The
+publisher validates `after` against the `ingest-wal` counter under
+`spice_sys_staged_checkpoints/<dataset>`, including preceding batches in
+the same commit. It advances the counter in the record that adds the rows,
+under the normal lease generation check. Reclaim only records covered by
+that committed position. On a lost reply or failed stage, read the durable
+position and reassemble the remaining records in sequence order. A delayed
+send and its retry cannot both advance the same prefix.
+
+Closing admission stops retries between staged sends and drops staged batches
+that have not been sent during removal, redefinition, shutdown, or log reopen.
+Close itself does not cancel a send already in progress. Removal and
+redefinition wait for its definite answer or deadline; shutdown may return
+after its budget while the send retains the directory lock. If the outcome
+remains unknown, the log keeps its acknowledged suffix and feature marker for
+recovery by the next table instance. An unresolved send can publish after
+close; its checkpoint then fences replay of the same prefix. A repair waiting
+for the log's readable prefix to commit exits when that log closes, releasing
+its directory lock. Removal retires the old stager before inspecting its
+attachment, so a repair cannot reopen it after removal; a replacement uses a
+new stager generation. Retired ordinary lanes refuse queued and unsent exports,
+stop retries, and stop waiting for unresolved sends already underway.
+Definitely unsent exports retain the existing retryable stopped-stager response;
+an unresolved send reports its unknown outcome and warns that retrying can
+duplicate rows.
+The OTLP `UNAVAILABLE` status remains retryable to exporters, so this warning
+is for operators and an unacknowledged export can be duplicated by an
+automatic retry. A definitively uncommitted front batch prevents later
+batches of its slice from committing; retirement releases their send turns.
+After retirement, no retry starts against the replacement dataset. A retired
+generation releases exports still waiting for an admission place. Successive
+stager generations share their export admission and in-flight batch budgets;
+retirement releases the old generation's permits after outstanding exports
+receive definite or unknown answers. A commit already admitted to the
+publisher may still finish after the exporter receives an unknown answer.
+An old send's completion wakes the replacement lanes. The active-lane gauge
+includes retiring generations until their sends finish.
+
+The staged-batch wire version distinguishes the index runs from the source
+checkpoint. Format 1 uses field 12 for full-text runs. Format 2 uses that
+field for a source checkpoint. Format 3 uses field 12 for full-text runs and
+field 13 for the checkpoint. A reader decodes field 12 according to the
+format and rejects an unsupported format before publishing any rows. A
+format-3 batch advances its source checkpoint with its data and index runs.
+
+On restart, replay records after the committed position. The writer claims
+both the directory and the position file before delivering replay records
+to its caller. A failed owner claim cannot leave rows in a retry's replay
+buffer. A read-only walk checks the synced position before a writer repairs or
+reclaims any segment; a refused open leaves the files available for repair. A
+busy log or a failed open must keep the writer from reporting ready.
+Each group first syncs
+its records, then writes and syncs a checksummed witness stating its final
+sequence number, before acknowledging the group. One copy follows the
+records in the same group area, with space reserved even in a full segment.
+A second copy occupies a known position in the segment header, so recovery
+can find it when a damaged record header loses its length. This ordering
+prevents a torn, unacknowledged group from leaving a durable
+claim about records that were not synced. Recovery follows the stated frame
+lengths past a damaged record to find its witness, including when a previous
+group's padding precedes the damaged record. If a damaged header no longer
+states its length, recovery searches aligned frame positions for the
+checksummed witness. If a checksum failure leaves an acknowledged gap,
+preserve the affected segment and refuse queries and new exports for that
+dataset until repair. The recovery reader may identify intact rows on either
+side of the gap for replay, but no query may present that incomplete set as a
+full answer. A table whose committed head says its log may hold acknowledged
+exports refuses queries from registration until the log has been inspected
+and every readable export has been installed. Each installed table has its
+own recovery check, shared with its write handle. A replica's earlier
+snapshot cannot satisfy the check for a new writer. A failed open keeps
+both reads and readiness blocked through registration retries. Only the
+exclusive log owner publishes a corruption error shared by all tables
+for the directory. A successful replica inspection after a repair can
+retire the specific error present when the table opened. It cannot
+clear a later failure, even one with an identical message. A failed replica inspection blocks that
+replica independently. The live read-only owner publishes a cursor so replicas name the
+same unreadable record instead of treating the absent writer as a torn cursor.
+An unsupported segment format requires an intact header checksum for that
+format. When the version field and checksum are damaged, recovery reads the
+checksummed record frames before deciding whether the segment is usable.
+If a record header has lost its length, later bytes in that group cannot be
+trusted as record boundaries and remain on disk for repair. The
+idle witness may use the reserved end of the header block when the log
+fills. Before erasing a released segment, sync a header marker bound to the
+log identity and the minimum replay position at which its contents may be
+discarded. Erase the body, then the marker. Recovery resumes an interrupted
+clear only when the caller's replay position is at or beyond that bound;
+an older checkpoint is refused. This prevents a torn cleanup from making an
+adopted copy's sealed-prefix checksum look like damage to live rows.
+A recovery copy uses the reserved header space even when a
+partial block remains.
+The writer retains the released position across an idle witness roll and
+reclaims a preceding segment as soon as the roll supplies its successor.
+An earlier release need not be repeated to make room for the next export.
+If recovery finds a synced but unwitnessed append after an adopted copy's
+sealed prefix, the writer keeps it eligible for an idle witness. Once that
+witness syncs, later media damage to the recovered record is reported instead
+of being mistaken for an unacknowledged tail.
+
+A replica pins a table view and reads the suffix after its committed
+checkpoint, both before readiness and when planning a query. A live writer
+publishes a checksummed position in `ingest-wal/SNAPSHOT` after each
+successful group sync and before replying. Each open gets a fresh random
+epoch. The writer keeps an exclusive lock on this file while publishing.
+The 48-byte position contains the epoch, the log identity, the last
+acknowledged sequence and a checksum. The writer checks that identity in a
+read-only walk before changing a segment, so a segment restored from another
+dataset cannot satisfy the position even when its sequence number matches.
+If a position update fails, the writer refuses that group's acknowledgements
+and further appends. The synced group may still be adopted during recovery,
+so a failed export has an ambiguous outcome. A replica requires a
+live publisher while the writer owns the directory. Its SQL result cache
+cannot observe a remote invalidation, so it excludes results that depend
+on this table, including search function results.
+
+A replica reads up to the captured position and checks continuity and
+ownership before installing the rows. It can reuse a contiguous suffix
+held in memory. A paused reader holds no lock needed by the appender.
+A missing segment, unreadable record or ownership change during capture
+fails the read. The replica checks the pinned view against concurrent
+releases before serving rows.
+Updates serialize per dataset before an `UPDATE` reserves the dataset's
+acknowledgement permits and waits
+for the rows already acknowledged at the log to commit. Each append holds
+one permit from before its log write until its acknowledgement is present
+in the held-row set. Ordinary appends run concurrently outside an update;
+exporters wait before admission while the update holds all permits. The
+update then takes the table's write lock for its source scan, delete and
+insert. A keyless update holds its delete and replacement insert outside
+the dataset log, hands them to the log as one change, and publishes both
+only after that record commits. A crash
+before the commit leaves the old rows visible; a crash after it recovers the
+replacement. A keyed update that changes no key or partition column uses its
+single upsert commit. Cancellation before the held change reaches the log
+discards both staged legs and releases the permits. Once the change reaches
+the log, a lost commit answer marks the table's publication outcome unknown
+before readers can pass its scan fences. A committed change completes both
+publishes even if the client disconnects. The held change cannot reach the
+log until the replacement is staged. A failed replacement drops the held
+change without publishing the delete. An inline replacement's publication
+guard checks the held change's log handover before marking the table's outcome
+unknown, so cancellation while its catalog change is still buffered leaves
+the acknowledged rows queryable without a reload.
+This prevents a new acknowledgement
+from entering the scan after the drain while the corresponding staged commit
+waits for the same write lock. The engine scenario
+`otlp-ingest-wal-update.yaml` checks the exact rows before and after an update
+with a delayed staged commit; `otlp-ingest-wal-update-recovery.yaml` kills the
+writer between delete staging and the replacement, then checks the
+acknowledged row after recovery. `otlp-ingest-wal-update-cancel.yaml` checks
+that disconnecting before handover, including while its delete is buffered,
+leaves the old row immediately readable and durable. The buffered delete
+cannot mark the live table's outcome unknown because it has not reached the
+log. The
+`otlp-ingest-wal-update-postcommit-recovery.yaml` kills the writer after the
+atomic head commit, then checks that recovery finds the replacement.
+The ingest-update models show the atomicity requirement and the split-delete
+counterexample. The held-change model separates the committed head from the
+detached publisher, client cancellation, and replacement opening. Its
+no-publisher-admission control lets replacement open after the client
+disconnects and releases its admission, but before the committed rows publish.
+Model: `ingest-update-design-1-exhaust`,
+`ingest-update-split-delete-1-exhaust`, `ingest-update-shared-buffer-1-exhaust`,
+`ingest-update-failed-abort-1-exhaust`, `held-update-held-exhaust`,
+`held-update-no-publisher-admission-exhaust`.
+When the dataset head names an ingest log, every query requires evidence of
+its segment, even if the requested suffix is empty. A writer checks the WAL's
+numbered segment list under the directory lock before replay or admission;
+an unrelated file ending in `.seg` is not evidence. This also applies to a
+replica that was already running when the head first named the log. A follower
+uses the current head's feature so a cluster takeover that drains and clears
+the feature can serve committed rows without the retired log.
+
+The position file is a synced high-water mark, published before an
+acknowledgement. Opening a writer preserves the old position until it has
+checked the log and publishes the next position before creating an empty
+segment. An empty, invalid position with no segment can be reinitialized. Its
+file is resized to the encoded position before the new position is synced, so
+trailing bytes cannot make a later open reject an acknowledged export; one
+with segments refuses recovery. The cursor's log identity anchors a retry after
+the first segment's header
+was not created. A valid cursor with no acknowledged records can therefore
+recover an empty non-required log. A required log with no segment still refuses
+recovery because its committed head names that log. An inactive replica reads
+every intact record
+and uses the position as a required floor, so a stale position cannot hide
+readable rows. A kept copy adopted after an explicit discard records the exact
+sequence ranges it skipped. Its format-2 header records the boundary and
+checksum of the copied prefix and the last sequence the discard can cover.
+Later appends may use only space after that prefix. A changed copied prefix
+still needed after the checkpoint, or a new gap beyond the recorded sequence,
+fails recovery rather than becoming
+another implicit discard. An inactive reader accepts the original skipped
+ranges as coverage, but refuses any other gap through the published position. An invalid
+cursor or missing newest acknowledged segment
+refuses a partial result. A power loss while rewriting this single position
+can leave it invalid; recovery then refuses a partial result until the file
+is restored. A
+replica cannot repair files, change the head feature
+or admit writes. A takeover that installs a new table but fails to acquire
+the log retries against that table while the same definition is installed.
+Once the dataset checkpoint passes a kept or adopted copy's last copied
+sequence, recovery does not require that copy's body or witness. It starts an
+adopted copy at the sealed boundary and verifies only the suffix it still
+needs. Damage to an already committed copied record cannot block a later
+intact acknowledged export. The checksummed header and the published position
+still bind the suffix to the log identity and its committed floor.
+Recovery reads only from an adopted segment's sealed boundary when the caller
+has committed the copied prefix. It does not read the body of a kept copy
+whose entire range is committed. A read fault in either copied body therefore
+cannot block a later intact required suffix.
+The adopted segment's header is still read because its fixed-position witness
+can prove that a damaged later export was acknowledged even when that export's
+own frame and inline witness cannot be read.
+If a later record in an adopted segment is damaged, recovery keeps that
+segment for repair instead of making another kept copy. The adopted segment
+may contain intact copied records before the new damage; a second copy from
+only its readable suffix could make those records appear discardable after
+the adopted file is moved out. Restore the segment from backup before
+resuming the affected suffix.
+When a live follower stages a batch before promotion, its delayed send can
+reach the promoted table during ingest-log recovery. The staged commit checks
+the current table's recovery refusal under its write lock, after recognizing
+already-committed retries. It refuses an uncommitted batch while recovery is
+incomplete. A writer that discovers a damaged record may still commit the
+readable records it verified under the exclusive log lock, through the last
+verified record before damage. The permission is stored on that table and
+requires its log owner's unique staged-slice prefix and a checkpoint within
+the verified range. A skipped record within that range need not have held
+rows. Several batches may advance the checkpoint within that same grant,
+including a batch that follows a skipped record. This lets the checkpoint
+advance through verified records before the writer closes and reopens the
+repaired log. A follower's old snapshot cannot
+extend the new writer's permission. The same refusal covers
+late batches from the former writer and new exports until recovery succeeds.
+Model: `ingest-log-recovery-staged-design-2-exhaust`, `ingest-log-recovery-staged-unfenced-2-exhaust`, `ingest-log-recovery-staged-no-owner-2-exhaust`, `ingest-log-recovery-staged-no-bound-2-exhaust`, `ingest-log-recovery-staged-require-contiguous-2-exhaust`, `ingest-log-recovery-staged-omit-readable-2-exhaust`.
+
+Recovery errors direct restoration for any unreadable segment. They do not
+offer removal as a default action, because removing a segment can lose
+acknowledged exports and cannot recover an adopted segment.
+
+Format 1 was written only by builds of this unmerged preview. Format 2 does
+not open those directories. Before replacing a preview build, stop admission,
+let that build drain and stop cleanly, and verify in its catalog that the
+`ingest-wal` checkpoint covers the old position file and the dataset head no
+longer lists the ingest-log feature. Archive the old `ingest-wal` directory
+before starting the format-2 build, which creates a new log. If either check
+cannot be made, keep the old build and directory for recovery; removing the
+directory could discard acknowledged exports.
+A valid format-1 position remains a refusal even when every segment is gone:
+that position may be the sole evidence of acknowledged exports.
+
+Native full-text search uses the same view and uncovered rows as a scan.
+A query builds a temporary run for those rows, applies retention and
+ranks the run together with the published index. No replica writes an
+index file or waits for the writer to publish one.
+
+The two-record model covers writer and follower replay, a delayed
+declaration racing a retry, and downgrade eligibility. It models the
+record sync before the witness sync and acknowledgement. The engine can adopt
+a readable unwitnessed tail on restart. Retrying a failed export can therefore
+duplicate its rows without an idempotency key; the exactly-once guarantee is
+for acknowledged exports. An attempted payload write, sync, position update
+or append task failure after admission has an unknown outcome; the OTLP error
+says retrying may duplicate rows. A refusal before admission, or proof that
+the writer never attempted an export, says the export was not stored.
+A writer that explicitly refuses an unwritten queued append reports that
+definite refusal. A reply lost when the writer stops unexpectedly has an
+unknown outcome, even if no reply reached the caller.
+A later append refused after the writer has failed is definitely unwritten;
+the append attempted at the failure retains its unknown outcome.
+When an idle witness fails before a waiting append is attempted, that append
+is definitely unwritten. If publishing a group's position fails, attempted
+records have unknown outcomes and the group's unattempted suffix is refused.
+A group write failure applies to the records selected for that device write;
+records left beyond the group limit were not attempted and are refused.
+A segment setup failure before the payload write refuses every queued export.
+The log serializes append admission with a clean stop. Appends sent before
+the stop are answered after sync or explicitly refused as unwritten; ones
+attempted after the stop are refused without entering the writer channel.
+The writer and follower model does not explore tail adoption. Its
+cursor-lock case holds a reader's shared position-file lock across a writer's
+failed reopen and retry. No replay callback may escape the failed owner claim.
+The `inherit-ready` control lets a blocked takeover serve the old replica
+snapshot, omitting a later acknowledgement.
+Delivering callbacks before the claim duplicates a record in the
+`replay-before-claim` control. Segment filename parsing and media damage are
+checked by real-file and engine tests. The recovery model abstracts the
+original copied prefix, later acknowledgements, a foreign segment, release
+capacity, interrupted clearing, a released copied prefix, a recovered
+append's idle witness, recopy of an adopted segment, and ambiguous failures. Its committed-prefix coverage
+requires an actual later acknowledged record to be returned by the read; a
+successful empty read does not satisfy it. A successful read of an intact
+copy is also required. Its ten negative controls each violate the
+corresponding invariant. Real-file and engine tests check these states against
+the WAL implementation. This is an abstract protocol model; it does not
+execute the WAL, compute byte checksums, or simulate cursor-file I/O.
+Acknowledging before either sync violates the durable
+acknowledgement invariants. A replica captures a position and reads the suffix
+while publication, further syncs and restart can interleave. The model
+checks the captured prefix exactly once. Media damage, lease transfer
+and query planning are outside the model. The missing-tail case removes the
+last record's segment after a crash and checks that the preserved cursor
+refuses the shortened log; controls show that ignoring the cursor or
+acknowledging before publishing it violates this requirement.
+
+Model: `ingest-log-design-2-exhaust`, `ingest-log-close-pending-2-exhaust`, `ingest-log-cursor-lock-2-exhaust`, `ingest-log-inherit-ready-2-exhaust`, `ingest-log-replay-before-claim-2-exhaust`, `ingest-log-ack-before-data-2-exhaust`, `ingest-log-ack-before-witness-2-exhaust`, `ingest-log-ack-before-cursor-2-exhaust`, `ingest-log-missing-tail-2-exhaust`, `ingest-log-ignore-cursor-2-exhaust`, `ingest-log-miss-live-2-exhaust`, `ingest-log-stale-follower-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`, `ingest-log-recovery-design-2-exhaust`, `ingest-log-recovery-refuse-read-2-exhaust`, `ingest-log-recovery-no-prefix-hash-2-exhaust`, `ingest-log-recovery-unbounded-adoption-2-exhaust`, `ingest-log-recovery-unbound-identity-2-exhaust`, `ingest-log-recovery-forget-release-2-exhaust`, `ingest-log-recovery-definite-error-2-exhaust`, `ingest-log-recovery-no-clear-marker-2-exhaust`, `ingest-log-recovery-forget-recovered-witness-2-exhaust`, `ingest-log-recovery-verify-released-prefix-2-exhaust`.
+Additional recovery control: `ingest-log-recovery-recopy-adopted-2-exhaust`.
+
 ## Data files
 
 Decisions D1 to D4 set how data files are written and found, and decision
@@ -1589,7 +1924,15 @@ write, the object-native placement did not show the file. The same test counted
     the log, with every hold released, changed nothing anywhere: its uploads
     are orphans and the table is not reloaded. Any other unfinished UPDATE (its
     record handed over, or a hold not released) marks its outcome unknown: the
-    table refuses queries until it reloads from the head.
+    table refuses queries until it reloads from the head. This cancellation
+    rule requires a catalog that holds the two legs as one change; a local
+    SQLite catalog finishes a split update after client disconnect once its
+    delete commits, even when its data path resembles an object-native path.
+    A committed change's detached publisher carries its own write admission,
+    taken before the commit while the caller is admitted. A replacement table
+    provider waits for that publisher to finish before opening over its pins.
+    If publication ends early, it marks the outcome unknown before releasing
+    its scan fences and write admission.
   - **A volatile WHERE clause is refused.** The rows an UPDATE changes are
     chosen once to compute their new versions and again to remove them. A
     WHERE clause that calls a volatile function, such as `random()`, could
@@ -1615,7 +1958,7 @@ write, the object-native placement did not show the file. The same test counted
     UPDATE for a statement that needs both legs when its data is inside the
     object-native location.
 
-  Model: `held-update-held-exhaust`, and the controls `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold, past the retry's outcome check and the attempt's own, reads a table missing the matched row and reports success without applying it), and `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer, past both checks, applies twice an UPDATE whose rows still match after it, such as one that adds 1 to a column: once the table reloads the landed record, the retry reads a revision that includes it. The publication's condition fences only the earlier attempt's own copies, so the outcome checks are what keep the UPDATE from applying twice). The held run includes maintenance commits beside the UPDATE, refusals and the retries; it checks that the UPDATE applies at most once and that one reporting success applied once.
+  Model: `held-update-held-exhaust`, and the controls `held-update-no-publisher-admission-exhaust` (replacement opens after the head commits but before its detached publisher finishes), `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold, past the retry's outcome check and the attempt's own, reads a table missing the matched row and reports success without applying it), and `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer, past both checks, applies twice an UPDATE whose rows still match after it, such as one that adds 1 to a column: once the table reloads the landed record, the retry reads a revision that includes it. The publication's condition fences only the earlier attempt's own copies, so the outcome checks are what keep the UPDATE from applying twice). The held run includes maintenance commits beside the UPDATE, refusals and the retries; it checks that the UPDATE applies at most once and that one reporting success applied once.
 - **S3 Express One Zone `RenameObject`** is not used. It renames an object
   atomically and moves no data, but only in directory buckets, and the
   `object_store` client does not expose it. With every write at its final key,
