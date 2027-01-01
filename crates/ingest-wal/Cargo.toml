@@ -25,3 +25,7 @@ workspace = true
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+
+[[bench]]
+name = "group_commit"
+harness = false
