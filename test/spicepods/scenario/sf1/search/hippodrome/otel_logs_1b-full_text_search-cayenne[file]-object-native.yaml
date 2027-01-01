@@ -22,6 +22,9 @@ name: hippodrome-otel_logs_1b-cayenne[file]-fts_native
 # `S3_*` secrets name (locally, `testoperator object-store`).
 # It is all of `s3://public-pme/text_bench/part_000.parquet` (about 41 GB).
 runtime:
+  # 16 cores, the same as a 16 vCPU host, on any runner type.
+  cpu:
+    cores: "16"
   params:
     cayenne_vnext: enabled
   state:

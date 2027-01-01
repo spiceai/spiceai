@@ -329,7 +329,7 @@ fn encode_costs(stored: &StoredJsonKeys, file_schema: &SchemaRef, written: &[Rec
     use vortex::VortexSessionDefault;
     use vortex::array::VortexSessionExecute;
     use vortex::array::stream::{ArrayStreamAdapter, ArrayStreamExt};
-    use vortex::arrow::ArrowSessionExt;
+    use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
     use vortex::buffer::ByteBufferMut;
     use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
     use vortex_session::VortexSession;
@@ -423,10 +423,7 @@ fn encode_costs(stored: &StoredJsonKeys, file_schema: &SchemaRef, written: &[Rec
                         .await
                         .expect("read");
                     let mut ctx = session.create_execution_ctx();
-                    session
-                        .arrow()
-                        .execute_arrow(array, None, &mut ctx)
-                        .expect("to arrow")
+                    array.execute_arrow(None, &mut ctx).expect("to arrow")
                 });
                 read_wall[arm].push(started.elapsed());
                 read_cpu[arm].push(process_cpu().saturating_sub(cpu));
