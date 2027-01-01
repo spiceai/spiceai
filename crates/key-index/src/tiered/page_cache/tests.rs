@@ -222,6 +222,28 @@ fn a_smaller_limit_holds_at_once() {
     assert_eq!(cache.bytes(), cost(&page) * 3);
 }
 
+/// Pages protected under a larger limit make room for what is read next.
+#[test]
+fn a_smaller_limit_keeps_new_pages() {
+    let (cache, page) = cache_of(10);
+    for _ in 0..2 {
+        for at in 0..8 {
+            cache.insert(&as_page(&page, 1, at));
+            let _ = cache.get(1, PageId::Keys(at));
+        }
+    }
+    assert_eq!(
+        cache.shards[0].lock().probation_bytes,
+        0,
+        "all are protected"
+    );
+    cache.resize(cost(&page));
+    for at in 20..25 {
+        cache.insert(&as_page(&page, 1, at));
+        assert!(cache.get(1, PageId::Keys(at)).is_some(), "page {at}");
+    }
+}
+
 /// Over many shards and threads, the bound holds and a forgotten run is gone
 /// from all of them.
 #[test]

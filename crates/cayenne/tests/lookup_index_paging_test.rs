@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use arrow::array::{AsArray, Int64Array, RecordBatch};
+use arrow::array::{AsArray, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema};
 use cayenne::CayenneTableProvider;
 use cayenne::lookup_index::{IndexPaging, IndexPersistence};
@@ -35,7 +35,9 @@ use cayenne::metadata::{DeletionMode, IndexRunRecord, VortexConfig};
 use common::lookup_index::{
     TableSpec, counters, file_mode_config, insert, open_table, poll_until, query, runtime_with_pool,
 };
+use datafusion::datasource::TableProvider;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::prelude::SessionContext;
 use futures::stream::BoxStream;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -44,6 +46,8 @@ use object_store::{
 
 const PAGED: IndexPersistence = IndexPersistence::Paged(IndexPaging::Always);
 const MIB: usize = 1024 * 1024;
+/// Too little for the pages of 400 scattered keys at once.
+const STRING_POOL: usize = 8 * MIB;
 const WAIT: Duration = Duration::from_secs(60);
 
 fn schema() -> Arc<Schema> {
@@ -510,13 +514,16 @@ impl ObjectStore for FaultyPages {
 }
 
 fn faulty() -> (Arc<RuntimeEnv>, Arc<FaultyPages>) {
+    faulty_in(Arc::default())
+}
+
+fn faulty_in(env: Arc<RuntimeEnv>) -> (Arc<RuntimeEnv>, Arc<FaultyPages>) {
     let store = Arc::new(FaultyPages {
         inner: object_store::local::LocalFileSystem::new(),
         operations: AtomicUsize::new(0),
         first: AtomicUsize::new(usize::MAX),
         count: AtomicUsize::new(0),
     });
-    let env = Arc::new(RuntimeEnv::default());
     env.register_object_store(
         &url::Url::parse("file:///").expect("file URL"),
         Arc::clone(&store) as Arc<dyn ObjectStore>,
@@ -560,6 +567,164 @@ async fn a_failure_of_any_page_read_changes_no_answer() {
                 break;
             }
         }
+    }
+}
+
+/// A join whose keys are known only once it runs looks them up in paged runs.
+/// When a page cannot be read, it scans the files instead and returns the same
+/// rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_answers_from_paged_runs_and_without_their_pages() {
+    let (fixture, name) = (fixture().await, "joined");
+    let model = range(0..20_000, 0);
+    let open = async |env: &Arc<RuntimeEnv>| {
+        let spec = TableSpec::new(name, schema(), &[&["id"], &["tenant"]]).persistence(PAGED);
+        open_table(&fixture, Arc::clone(env), spec).await
+    };
+    let table = open(&Arc::default()).await;
+    insert(&table, name, batch(&model)).await;
+    all_paged(&fixture, &table, name).await;
+    drop(table);
+
+    let sql = format!(
+        "SELECT s.id, s.payload FROM keys k INNER JOIN {name} s ON k.id = s.id ORDER BY s.id"
+    );
+    let keys = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from(vec![3, 9_999, 19_999, 77_777])) as _,
+    )])
+    .expect("keys");
+    let expected = [3, 9_999, 19_999].map(|id| (id, model[&id]));
+    for count in [0, 1, usize::MAX] {
+        let (env, store) = faulty();
+        let table = open(&env).await;
+        let before = counters(&table);
+        let ctx = SessionContext::new();
+        ctx.register_batch("keys", keys.clone()).expect("keys");
+        ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register");
+        store.arm(0, count);
+        let mut found = Vec::new();
+        let joined = ctx.sql(&sql).await.expect("plan").collect().await;
+        for batch in joined.expect("join") {
+            let column = |at: usize| {
+                batch
+                    .column(at)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            };
+            found.extend(column(0).into_iter().zip(column(1)));
+        }
+        let reached = store.operations.load(Ordering::Acquire);
+        store.arm(usize::MAX, 0);
+        assert_eq!(found, expected, "{count} failures");
+        assert!(reached > 0, "the join read no page");
+        let after = counters(&table);
+        let answered = (
+            after.full - before.full,
+            after.candidate_rows - before.candidate_rows,
+        );
+        let wanted = if count == 0 { (1, 3) } else { (0, 0) };
+        assert_eq!(answered, wanted, "{count} failures: {before:?} {after:?}");
+        assert_model(&table, name, &model).await;
+    }
+}
+
+/// Upserts by a string key, whose index entries are checked against the stored
+/// rows, in a pool too small for the pages of all their keys at once: they are
+/// looked up in parts, and a failed page read stores no key twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn string_keys_are_looked_up_in_parts_and_survive_a_failed_read() {
+    let (fixture, name) = (fixture().await, "strings");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("name", DataType::Utf8, false),
+        Field::new("payload", DataType::Int64, false),
+    ]));
+    let key = |id: i64| format!("key-{id:036x}");
+    let open = async |env: &Arc<RuntimeEnv>| {
+        let config = VortexConfig {
+            deletion_mode: DeletionMode::Key,
+            ..file_mode_config()
+        };
+        let spec = TableSpec::new(name, Arc::clone(&schema), &[&["name"]])
+            .config(config)
+            .upsert_key("name")
+            .persistence(PAGED);
+        open_table(&fixture, Arc::clone(env), spec).await
+    };
+    let mut model = BTreeMap::new();
+    let mut write = async |table: &Arc<CayenneTableProvider>, ids: Vec<i64>, payload: i64| {
+        let names: Vec<_> = ids.iter().copied().map(key).collect();
+        let payloads = vec![payload; names.len()];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(names.clone())),
+                Arc::new(Int64Array::from(payloads.clone())),
+            ],
+        );
+        insert(table, name, batch.expect("batch")).await;
+        model.extend(names.into_iter().zip(payloads));
+        let sql = format!("SELECT name, payload FROM {name} ORDER BY name");
+        let mut stored = Vec::new();
+        for batch in query(table, name, &sql).await {
+            let names = arrow::compute::cast(batch.column(0), &DataType::Utf8).expect("names");
+            let payloads = batch.column(1).as_primitive::<Int64Type>();
+            stored.extend(
+                (names
+                    .as_string::<i32>()
+                    .iter()
+                    .flatten()
+                    .map(str::to_string))
+                .zip(payloads.values().iter().copied()),
+            );
+        }
+        let wanted: Vec<_> = model.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        assert!(
+            stored == wanted,
+            "{} rows, not {}",
+            stored.len(),
+            wanted.len()
+        );
+    };
+    let table = open(&Arc::default()).await;
+    write(&table, (0..60_000).collect(), 0).await;
+    poll_until(
+        WAIT,
+        Duration::from_millis(50),
+        async || {
+            table.catch_up_lookup_index().await;
+            let runs = registered(&fixture, name).await;
+            let paged = runs.iter().all(|run| run.index_key.ends_with("-paged"));
+            if paged && !runs.is_empty() {
+                Ok(())
+            } else {
+                Err(runs)
+            }
+        },
+        |runs| format!("not paged out: {runs:?}"),
+    )
+    .await;
+    drop(table);
+
+    for (round, count) in [(1, 0), (2, 1), (3, usize::MAX)] {
+        let (env, _) = runtime_with_pool(STRING_POOL);
+        let (env, store) = faulty_in(env);
+        let table = open(&env).await;
+        store.arm(0, count);
+        let ids = (0..400).map(|at| at * 151 + round).collect();
+        write(&table, ids, round).await;
+        let reached = store.operations.load(Ordering::Acquire);
+        store.arm(usize::MAX, 0);
+        assert!(reached > 0, "no page was read");
+        assert_eq!(counters(&table).upserts_refused, 0, "round {round}");
+        assert_eq!(
+            table.indexed_upsert_batches() > 0,
+            count == 0,
+            "round {round}"
+        );
+        write(&table, vec![round, 59_999, 70_000 + round], round + 10).await;
     }
 }
 

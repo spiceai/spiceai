@@ -41,13 +41,31 @@ const PAGE_OVERHEAD_BYTES: usize = 256;
 
 /// The file of a paged run, attached to the run so that it outlives every
 /// index, view and merge that can read it. It is read through the store of the
-/// provider that opened it.
-#[derive(Debug)]
+/// provider that opened it. Its cached pages go with the last of them too, so
+/// that a lookup still in flight cannot leave any behind.
 pub(crate) struct PagedRunFile {
     store: Arc<dyn ObjectStore>,
     open: Arc<OpenFile>,
     /// Whether other processes read the file too.
     shared: bool,
+    run: u64,
+    account: Arc<CayenneMemoryAccount>,
+}
+
+impl std::fmt::Debug for PagedRunFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PagedRunFile")
+            .field("open", &self.open)
+            .field("run", &self.run)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PagedRunFile {
+    fn drop(&mut self) {
+        self.account.index_pages().forget_run(self.run);
+        self.account.release_index_pages();
+    }
 }
 
 /// A file open in this process, which every provider that reads it shares. The
@@ -69,16 +87,30 @@ fn open_files() -> &'static OpenFiles {
 }
 
 impl PagedRunFile {
-    pub(crate) fn open(store: &Arc<dyn ObjectStore>, path: &Path) -> Arc<Self> {
+    /// The file at `path`, to attach to the run with id `run` opened from it,
+    /// whose pages are cached through `account`.
+    pub(crate) fn open(
+        store: &Arc<dyn ObjectStore>,
+        path: &Path,
+        run: u64,
+        account: &Arc<CayenneMemoryAccount>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store: Arc::clone(store),
             open: OpenFile::share(store, path),
             shared: false,
+            run,
+            account: Arc::clone(account),
         })
     }
 
     /// A file other processes read too, which this one never deletes.
-    pub(crate) fn shared(store: &Arc<dyn ObjectStore>, path: &Path) -> Arc<Self> {
+    pub(crate) fn shared(
+        store: &Arc<dyn ObjectStore>,
+        path: &Path,
+        run: u64,
+        account: &Arc<CayenneMemoryAccount>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store: Arc::clone(store),
             open: Arc::new(OpenFile {
@@ -87,6 +119,8 @@ impl PagedRunFile {
                 unwanted: AtomicBool::new(false),
             }),
             shared: true,
+            run,
+            account: Arc::clone(account),
         })
     }
 
@@ -480,11 +514,12 @@ mod tests {
             let (paged, bytes) = run.write_paged(INDEX, Vec::new()).expect("write");
             let path = Path::from(name);
             store.put(&path, bytes.into()).await.expect("put");
-            let paged = paged.with_attached(PagedRunFile::open(&store, &path));
-            let index = TieredIndex::new(encoder());
-            index.publish_paged(vec![paged], &HashSet::from(["f"]));
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
             let account = Arc::new(CayenneMemoryAccount::new(name, &pool));
+            let file = PagedRunFile::open(&store, &path, paged.id(), &account);
+            let paged = paged.with_attached(file);
+            let index = TieredIndex::new(encoder());
+            index.publish_paged(vec![paged], &HashSet::from(["f"]));
             Self {
                 store,
                 path,
@@ -617,7 +652,7 @@ mod tests {
     #[tokio::test]
     async fn a_deleted_file_stays_until_its_last_reader_is_done() {
         let fixture = Fixture::new("shared.prun").await;
-        let reopened = PagedRunFile::open(&fixture.store, &fixture.path);
+        let reopened = PagedRunFile::open(&fixture.store, &fixture.path, 0, &fixture.account);
         let view = fixture.index.view();
         PagedRunFile::delete(&fixture.store, &fixture.path).await;
         fixture.index.reconcile(&HashSet::new());
