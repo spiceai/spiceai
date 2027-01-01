@@ -29,7 +29,6 @@ chrono.workspace = true
 data-connector-api = { path = "../../data-connector-api" }
 datafusion.workspace = true
 futures.workspace = true
-# The same `glob` `ListingTableUrl` takes a pattern from.
 glob = "0.3.3"
 huggingface-hub = { path = "../../huggingface-hub" }
 linkme.workspace = true

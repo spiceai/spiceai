@@ -431,6 +431,7 @@ impl ListingTableConnector for S3 {
             ],
         )));
 
+        listing::scope_dataset_store_url(&mut s3_url, dataset, &self.to_string())?;
         Ok(s3_url)
     }
 

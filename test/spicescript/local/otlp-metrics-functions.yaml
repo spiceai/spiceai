@@ -1,0 +1,98 @@
+name: otlp-metrics-functions
+duration: 20s
+tags: [long]
+description: >
+  `histogram_quantile`, `increase` and `rate` over the metrics store answer as
+  Prometheus defines them, with the values worked out by hand from the posted
+  points: the quantile interpolates inside its bucket (the first bucket from
+  zero, or from its own bound when that is not above zero), falls to the highest
+  finite bound in the last bucket, is NaN (NULL over HTTP and Flight text) for
+  an empty histogram, for one with no bounds, and for a quantile outside 0 to 1;
+  buckets of several series with the same bounds are summed, and different
+  bounds in one group are an error that says to group by them. `increase` counts
+  a decrease as a restart from zero, gives the same answer for samples sent out
+  of time order, is NULL for one sample, and keeps integer counters exact up to
+  the largest signed value; it fails, rather than wrapping, when the increase
+  does not fit.
+
+variants:
+  sqlite-default: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-metrics-functions
+  datasets:
+    - from: sink:otel_metrics
+      name: otel_metrics
+      access: read_write
+      params: { otlp_metrics: all }
+      time_column: time_unix_nano
+      time_format: unix_nanos
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: '(time_unix_nano, series_hash)' }
+
+steps:
+  - start: {}
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"hq1","histogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"10","explicitBounds":[1.0,5.0,10.0],"bucketCounts":["1","4","3","2"]}]}},{"name":"hq2","histogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"0","explicitBounds":[10.0],"bucketCounts":["0","0"]}]}},{"name":"hq3","histogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"5","explicitBounds":[1.0,2.0],"bucketCounts":["0","0","5"]}]}},{"name":"hq4","histogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"7","explicitBounds":[5.0],"bucketCounts":["7","0"]}]}},{"name":"hq5","histogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"8","explicitBounds":[-5.0,0.0,5.0],"bucketCounts":["2","2","2","2"]}]}},{"name":"hq6","histogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"4","explicitBounds":[],"bucketCounts":["4"]}]}},{"name":"hq7","histogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"3","explicitBounds":[1.0,5.0],"bucketCounts":["1","1","1"]}]}}]}]}]}'
+    expect: { status: 200 }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"c1","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"10"},{"timeUnixNano":"1700000010000000000","asInt":"20"},{"timeUnixNano":"1700000020000000000","asInt":"5"},{"timeUnixNano":"1700000030000000000","asInt":"15"}]}},{"name":"c2","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"1700000030000000000","asInt":"15"},{"timeUnixNano":"1700000000000000000","asInt":"10"},{"timeUnixNano":"1700000020000000000","asInt":"5"},{"timeUnixNano":"1700000010000000000","asInt":"20"}]}},{"name":"c3","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"10"}]}},{"name":"c5","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":1.5},{"timeUnixNano":"1700000010000000000","asDouble":4.0}]}},{"name":"c6","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"0"},{"timeUnixNano":"1700000060000000000","asInt":"60"}]}},{"name":"c7","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"100"},{"timeUnixNano":"1700000010000000000","asInt":"100"}]}},{"name":"c8","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"5"},{"timeUnixNano":"1700000010000000000","asInt":"0"}]}},{"name":"i1","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"9223372036854775800"},{"timeUnixNano":"1700000001000000000","asInt":"9223372036854775807"}]}},{"name":"i4","sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"100"},{"timeUnixNano":"1700000001000000000","asInt":"50"}]}}]}]}]}'
+    expect: { status: 200 }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"hm","histogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"3","explicitBounds":[1.0,5.0],"bucketCounts":["1","1","1"],"attributes":[{"key":"i","value":{"stringValue":"a"}}]},{"timeUnixNano":"1700000001000000000","count":"6","explicitBounds":[1.0,5.0],"bucketCounts":["2","2","2"],"attributes":[{"key":"i","value":{"stringValue":"b"}}]}]}}]}]}]}'
+    expect: { status: 200 }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"hd","histogram":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":"1700000000000000000","count":"3","explicitBounds":[1.0,5.0],"bucketCounts":["1","1","1"],"attributes":[{"key":"i","value":{"stringValue":"a"}}]},{"timeUnixNano":"1700000001000000000","count":"6","explicitBounds":[1.0,6.0],"bucketCounts":["2","2","2"],"attributes":[{"key":"i","value":{"stringValue":"b"}}]}]}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT count(*) AS n FROM otel_metrics WHERE metric_name LIKE 'hq%'
+    expect: { rows: [['7']] }
+    eventually: 30s
+  - query: SELECT metric_name, histogram_quantile(0.0, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name LIKE 'hq%' AND metric_name <> 'hq7' GROUP BY metric_name ORDER BY metric_name
+    expect: { rows: [[hq1, '0.0'], [hq2, NaN], [hq3, NaN], [hq4, '0.0'], [hq5, '-5.0'], [hq6, NaN]] }
+  - query: SELECT metric_name, histogram_quantile(0.1, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name LIKE 'hq%' AND metric_name <> 'hq7' GROUP BY metric_name ORDER BY metric_name
+    expect: { rows: [[hq1, '1.0'], [hq2, NaN], [hq3, '2.0'], [hq4, '0.5'], [hq5, '-5.0'], [hq6, NaN]] }
+  - query: SELECT metric_name, histogram_quantile(0.5, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name LIKE 'hq%' AND metric_name <> 'hq7' GROUP BY metric_name ORDER BY metric_name
+    expect: { rows: [[hq1, '5.0'], [hq2, NaN], [hq3, '2.0'], [hq4, '2.5'], [hq5, '0.0'], [hq6, NaN]] }
+  - query: SELECT metric_name, histogram_quantile(0.9, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name LIKE 'hq%' AND metric_name <> 'hq7' GROUP BY metric_name ORDER BY metric_name
+    expect: { rows: [[hq1, '10.0'], [hq2, NaN], [hq3, '2.0'], [hq4, '4.5'], [hq5, '5.0'], [hq6, NaN]] }
+  - query: SELECT metric_name, histogram_quantile(0.99, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name LIKE 'hq%' AND metric_name <> 'hq7' GROUP BY metric_name ORDER BY metric_name
+    expect: { rows: [[hq1, '10.0'], [hq2, NaN], [hq3, '2.0'], [hq4, '4.95'], [hq5, '5.0'], [hq6, NaN]] }
+  - query: SELECT metric_name, histogram_quantile(1.0, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name LIKE 'hq%' AND metric_name <> 'hq7' GROUP BY metric_name ORDER BY metric_name
+    expect: { rows: [[hq1, '10.0'], [hq2, NaN], [hq3, '2.0'], [hq4, '5.0'], [hq5, '5.0'], [hq6, NaN]] }
+  - query: SELECT metric_name, histogram_quantile(1.5, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name LIKE 'hq%' AND metric_name <> 'hq7' GROUP BY metric_name ORDER BY metric_name
+    expect: { rows: [[hq1, inf], [hq2, inf], [hq3, inf], [hq4, inf], [hq5, inf], [hq6, inf]] }
+  - query: SELECT metric_name, histogram_quantile(-0.5, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name LIKE 'hq%' AND metric_name <> 'hq7' GROUP BY metric_name ORDER BY metric_name
+    expect: { rows: [[hq1, -inf], [hq2, -inf], [hq3, -inf], [hq4, -inf], [hq5, -inf], [hq6, -inf]] }
+  # Two series with the same bounds are summed; different bounds are an error.
+  - query: SELECT histogram_quantile(0.5, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name = 'hm'
+    expect: { rows: [['3.0']] }
+  - query: SELECT histogram_quantile(0.5, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name = 'hd'
+    expect-error: 'must have the same explicit_bounds'
+  - query: SELECT histogram_quantile(0.5, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name = 'hq7'
+    expect: { rows: [['3.0']] }
+  - query: SELECT histogram_quantile(0.25 + 0.25, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name = 'hq7'
+    expect: { rows: [['3.0']] }
+  - query: SELECT histogram_quantile(NULL, explicit_bounds, bucket_counts) AS v FROM otel_metrics WHERE metric_name = 'hq7'
+    expect: { rows: [[null]] }
+
+  # Counters: resets, unsorted samples, a single sample, a flat counter.
+  - query: SELECT metric_name, increase(coalesce(value_double, CAST(value_int AS DOUBLE)), time_unix_nano) AS inc, rate(coalesce(value_double, CAST(value_int AS DOUBLE)), time_unix_nano) AS rt FROM otel_metrics WHERE metric_name IN ('c1', 'c2', 'c3', 'c5', 'c6', 'c7', 'c8') GROUP BY metric_name ORDER BY metric_name
+    expect: { rows: [[c1, '25.0', '0.8333333333333334'], [c2, '25.0', '0.8333333333333334'], [c3, null, null], [c5, '2.5', '0.25'], [c6, '60.0', '1.0'], [c7, '0.0', '0.0'], [c8, '0.0', '0.0']] }
+  - query: SELECT increase(value_int, time_unix_nano) AS inc, rate(value_int, time_unix_nano) AS r FROM otel_metrics WHERE metric_name = 'i1'
+    expect: { rows: [['7', '7.0']] }
+  - query: SELECT increase(value_int, time_unix_nano) AS inc FROM otel_metrics WHERE metric_name = 'i4'
+    expect: { rows: [['50']] }
