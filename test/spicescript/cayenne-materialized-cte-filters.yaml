@@ -136,6 +136,24 @@ steps:
       WITH item AS (SELECT n % 10 AS k, sum(n % 10) AS d FROM num GROUP BY 1)
       SELECT k FROM (SELECT k, d, d > 0 AS ok FROM item) a WHERE a.ok AND 100000 / a.d > 8
       UNION ALL SELECT k FROM item WHERE k = 2
+  - query: |
+      WITH item AS (SELECT n FROM num)
+      SELECT n FROM (SELECT n, n < 100 AS ok FROM item) a WHERE a.ok AND CAST(a.n AS DECIMAL(4, 2)) > 98.5
+      UNION ALL SELECT n FROM item WHERE n = 2
+  # The cast is in the CTE: it must not get the rows that these filters drop.
+  # DuckDB fails on them.
+  - query: |
+      WITH item AS (SELECT id, CAST(raw AS BIGINT) AS n FROM label)
+      SELECT n FROM item WHERE CAST(id AS TINYINT) = 2 AND id > 0
+      UNION ALL SELECT n FROM item WHERE CAST(id AS TINYINT) = 2
+    expect: { rows: [['42'], ['42']] }
+  - query: |
+      WITH item AS (SELECT id, CAST(raw AS BIGINT) AS n FROM label)
+      SELECT x, y FROM (
+        SELECT a.id AS aid, b.id AS bid, a.n AS x, b.n AS y, e.manager_id IS NOT NULL AS managed
+        FROM item a JOIN item b ON a.id = b.id JOIN emp e ON e.id = b.id
+      ) j WHERE CAST(aid AS TINYINT) = 2 AND CAST(bid AS TINYINT) = 2 AND managed
+    expect: { rows: [['42', '42']] }
   # Half of the rows pass. A second draw in the CTE leaves three in eight, as in
   # DuckDB 1.4.
   - query: &volatile |
