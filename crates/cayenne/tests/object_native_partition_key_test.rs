@@ -840,7 +840,7 @@ async fn file_values_in_order(
     use futures::StreamExt;
     use vortex::VortexSessionDefault;
     use vortex::array::VortexSessionExecute;
-    use vortex::arrow::ArrowSessionExt;
+    use vortex::arrow::ExecuteArrowExt;
     use vortex::file::OpenOptionsSessionExt;
     use vortex_session::VortexSession;
 
@@ -853,10 +853,7 @@ async fn file_values_in_order(
     let mut values = Vec::new();
     while let Some(chunk) = stream.next().await {
         let mut ctx = session.create_execution_ctx();
-        let arrow_session = ctx.session().clone();
-        let arrow = arrow_session
-            .arrow()
-            .execute_arrow(chunk?, None, &mut ctx)?;
+        let arrow = chunk?.execute_arrow(None, &mut ctx)?;
         let batch = RecordBatch::from(arrow.as_struct().clone());
         let column = batch
             .column_by_name(column)

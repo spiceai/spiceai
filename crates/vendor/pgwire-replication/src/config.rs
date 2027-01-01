@@ -369,6 +369,8 @@ pub struct ReplicationConfig {
     /// once this interval has passed since the last update that asked, so a
     /// consumer that learns the server's clock and WAL end only from keepalives
     /// gets one about this often, rounded up to the next idle wakeup.
+    /// Every idle-wakeup update asks while the consumer waits for a position
+    /// ([`ReplicationClient::await_position`](crate::ReplicationClient::await_position)).
     ///
     /// This interval also bounds the server-side liveness window: while a
     /// consumer is backpressured (see [`Self::feedback_while_backpressured`])

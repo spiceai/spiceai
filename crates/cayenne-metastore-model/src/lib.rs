@@ -22,6 +22,9 @@ mod floors;
 mod group_commit;
 mod held_update;
 mod index_runs;
+mod ingest_log;
+mod ingest_log_recovery;
+mod ingest_update;
 mod intent_partitioned;
 mod intent_roll_forward;
 mod mem_tier;
@@ -2404,6 +2407,302 @@ pub fn runs() -> Vec<Run> {
             failure: "only a batch staged no later than a retired slice's last batch, give or take the stamp's lag, is expired",
         },
         Run {
+            name: "ingest-log-design-2-exhaust",
+            family: "ingest-log",
+            mode: "design",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-close-pending-2-exhaust",
+            family: "ingest-log",
+            mode: "close-pending",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-update-design-1-exhaust",
+            family: "ingest-update",
+            mode: "design",
+            bound: 1,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-update-split-delete-1-exhaust",
+            family: "ingest-update",
+            mode: "split-delete",
+            bound: 1,
+            seed: None,
+            failure: "an acknowledged row survives an update and recovery",
+        },
+        Run {
+            name: "ingest-update-shared-buffer-1-exhaust",
+            family: "ingest-update",
+            mode: "shared-buffer",
+            bound: 1,
+            seed: None,
+            failure: "an acknowledged row survives an update and recovery",
+        },
+        Run {
+            name: "ingest-update-failed-abort-1-exhaust",
+            family: "ingest-update",
+            mode: "failed-abort",
+            bound: 1,
+            seed: None,
+            failure: "an acknowledged row survives an update and recovery",
+        },
+        Run {
+            name: "ingest-log-miss-live-2-exhaust",
+            family: "ingest-log",
+            mode: "miss-live",
+            bound: 2,
+            seed: None,
+            failure: "a live query covers its captured prefix exactly once",
+        },
+        Run {
+            name: "ingest-log-cursor-lock-2-exhaust",
+            family: "ingest-log",
+            mode: "cursor-lock",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-design-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-design",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-unfenced-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-unfenced",
+            bound: 2,
+            seed: None,
+            failure: "a former writer cannot commit during recovery",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-no-owner-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-no-owner",
+            bound: 2,
+            seed: None,
+            failure: "a former writer cannot commit during recovery",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-no-bound-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-no-bound",
+            bound: 2,
+            seed: None,
+            failure: "a commit cannot pass the verified log prefix",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-require-contiguous-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-require-contiguous",
+            bound: 2,
+            seed: None,
+            failure: "a verified skipped prefix can complete repair",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-omit-readable-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-omit-readable",
+            bound: 2,
+            seed: None,
+            failure: "a committed prefix keeps every verified row",
+        },
+        Run {
+            name: "ingest-log-recovery-design-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-design",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-recovery-refuse-read-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-refuse-read",
+            bound: 2,
+            seed: None,
+            failure: "an intact adopted copy can be readied",
+        },
+        Run {
+            name: "ingest-log-recovery-no-prefix-hash-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-no-prefix-hash",
+            bound: 2,
+            seed: None,
+            failure: "a changed adopted prefix cannot be readied",
+        },
+        Run {
+            name: "ingest-log-recovery-unbounded-adoption-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-unbounded-adoption",
+            bound: 2,
+            seed: None,
+            failure: "post-adoption damage cannot be discarded",
+        },
+        Run {
+            name: "ingest-log-recovery-unbound-identity-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-unbound-identity",
+            bound: 2,
+            seed: None,
+            failure: "a foreign segment cannot be readied",
+        },
+        Run {
+            name: "ingest-log-recovery-forget-release-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-forget-release",
+            bound: 2,
+            seed: None,
+            failure: "an idle roll retains released capacity",
+        },
+        Run {
+            name: "ingest-log-recovery-definite-error-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-definite-error",
+            bound: 2,
+            seed: None,
+            failure: "an ambiguous write is not reported unstored",
+        },
+        Run {
+            name: "ingest-log-recovery-no-clear-marker-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-no-clear-marker",
+            bound: 2,
+            seed: None,
+            failure: "an interrupted clear can resume",
+        },
+        Run {
+            name: "ingest-log-recovery-forget-recovered-witness-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-forget-recovered-witness",
+            bound: 2,
+            seed: None,
+            failure: "post-adoption damage after idle is reported",
+        },
+        Run {
+            name: "ingest-log-recovery-verify-released-prefix-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-verify-released-prefix",
+            bound: 2,
+            seed: None,
+            failure: "a committed copied prefix cannot block the intact suffix",
+        },
+        Run {
+            name: "ingest-log-recovery-recopy-adopted-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-recopy-adopted",
+            bound: 2,
+            seed: None,
+            failure: "an intact copied export is not discarded by a second kept copy",
+        },
+        Run {
+            name: "ingest-log-inherit-ready-2-exhaust",
+            family: "ingest-log",
+            mode: "inherit-ready",
+            bound: 2,
+            seed: None,
+            failure: "ready reads include acknowledged records",
+        },
+        Run {
+            name: "ingest-log-replay-before-claim-2-exhaust",
+            family: "ingest-log",
+            mode: "replay-before-claim",
+            bound: 2,
+            seed: None,
+            failure: "an open delivers each replay record once",
+        },
+        Run {
+            name: "ingest-log-ack-before-witness-2-exhaust",
+            family: "ingest-log",
+            mode: "ack-before-witness",
+            bound: 2,
+            seed: None,
+            failure: "acknowledgements have durable witnesses",
+        },
+        Run {
+            name: "ingest-log-ack-before-data-2-exhaust",
+            family: "ingest-log",
+            mode: "ack-before-data",
+            bound: 2,
+            seed: None,
+            failure: "acknowledgements have durable records",
+        },
+        Run {
+            name: "ingest-log-missing-tail-2-exhaust",
+            family: "ingest-log",
+            mode: "missing-tail",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-ignore-cursor-2-exhaust",
+            family: "ingest-log",
+            mode: "ignore-cursor",
+            bound: 2,
+            seed: None,
+            failure: "a missing acknowledged tail never readies",
+        },
+        Run {
+            name: "ingest-log-ack-before-cursor-2-exhaust",
+            family: "ingest-log",
+            mode: "ack-before-cursor",
+            bound: 2,
+            seed: None,
+            failure: "acknowledgements have a published cursor",
+        },
+        Run {
+            name: "ingest-log-stale-follower-2-exhaust",
+            family: "ingest-log",
+            mode: "stale-follower",
+            bound: 2,
+            seed: None,
+            failure: "ready reads include acknowledged records",
+        },
+        Run {
+            name: "ingest-log-stale-retry-2-exhaust",
+            family: "ingest-log",
+            mode: "stale-retry",
+            bound: 2,
+            seed: None,
+            failure: "checkpoint covers the exact log prefix",
+        },
+        Run {
+            name: "ingest-log-unordered-retry-2-exhaust",
+            family: "ingest-log",
+            mode: "unordered-retry",
+            bound: 2,
+            seed: None,
+            failure: "checkpoint covers the exact log prefix",
+        },
+        Run {
+            name: "ingest-log-early-ready-2-exhaust",
+            family: "ingest-log",
+            mode: "early-ready",
+            bound: 2,
+            seed: None,
+            failure: "ready reads include acknowledged records",
+        },
+        Run {
+            name: "ingest-log-early-downgrade-2-exhaust",
+            family: "ingest-log",
+            mode: "early-downgrade",
+            bound: 2,
+            seed: None,
+            failure: "downgrade requires a drained log",
+        },
+        Run {
             name: "staged-files-design-2-exhaust",
             family: "staged-files",
             mode: "design",
@@ -2635,6 +2934,14 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "",
+        },
+        Run {
+            name: "held-update-no-publisher-admission-exhaust",
+            family: "held-update",
+            mode: "no-publisher-admission",
+            bound: 0,
+            seed: None,
+            failure: "a replacement waits for committed UPDATE publication",
         },
         Run {
             name: "held-update-two-commits-exhaust",
@@ -5052,6 +5359,10 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "schema"
                 | "source-positions"
                 | "source-positions-idle"
+                | "ingest-log-design-2-exhaust"
+                | "ingest-log-close-pending-2-exhaust"
+                | "ingest-log-recovery-staged-design-2-exhaust"
+                | "ingest-log-missing-tail-2-exhaust"
                 | "retention"
                 | "replicas"
                 | "replicated-copy"
@@ -5100,8 +5411,18 @@ where
     if !complete {
         println!("INCOMPLETE checker reached time limit");
     }
+    let properties = c.model().properties();
+    if run.name == "ingest-log-recovery-staged-design-2-exhaust"
+        && !properties.iter().any(|property| {
+            property.name == "split replay commits across a skipped record"
+                && property.expectation == Expectation::Sometimes
+        })
+    {
+        good = false;
+        println!("MISSING_REQUIRED_PROPERTY split replay commits across a skipped record");
+    }
     let mut expected_found = run.failure.is_empty();
-    for p in c.model().properties() {
+    for p in properties {
         let found = discoveries.get(p.name);
         let required = required_witness(run, p.name, &p.expectation);
         if required && found.is_none() {
@@ -5352,6 +5673,11 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
             v.visit(rewrite_statistics::Protocol::new(r.mode, r.bound), r, None)
         }
         "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
+        "ingest-log" if r.mode.starts_with("recovery-") => {
+            v.visit(ingest_log_recovery::Protocol::new(r.mode, r.bound), r, None)
+        }
+        "ingest-log" => v.visit(ingest_log::Protocol::new(r.mode, r.bound), r, None),
+        "ingest-update" => v.visit(ingest_update::Protocol::new(r.mode), r, None),
         "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
         "staged-stamps" => v.visit(staged_stamps::Protocol::new(r.mode, r.bound), r, None),
         "publisher-conflicts" => {
@@ -5697,7 +6023,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 22] = [
+    const TEXT_ONLY: [&str; 23] = [
         "held-update",
         "action-compatibility",
         "checkpoint-packs",
@@ -5708,6 +6034,7 @@ mod explorer_tests {
         "publisher",
         "publisher-conflicts",
         "publisher-retirement",
+        "ingest-log",
         "staged-files",
         "staged-stamps",
         "index-runs",
@@ -5818,7 +6145,10 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 49, "{:?}", render.families);
+        assert!(render.families.contains("ingest-log"));
+        assert!(render.families.contains("ingest-update"));
+        assert!(render.families.contains("held-update"));
+        assert_eq!(render.families.len(), 51, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
