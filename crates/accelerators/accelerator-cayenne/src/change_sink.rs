@@ -347,8 +347,8 @@ impl CayenneChangeSinkBackend {
             let _permit = permit;
             let partly_visible = partly_visible;
             // Dropped before `partly_visible` when the commit fails, so the
-            // table is marked, or follows the instance that took the dataset
-            // over, before queries read it as it is again.
+            // table is marked, or follows its log's head, before queries read
+            // it as it is again.
             let after_commit = after_commit;
             // The write's data goes into the record first, then the positions,
             // so a position never commits without the rows it covers.

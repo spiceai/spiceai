@@ -52454,8 +52454,8 @@ impl CayenneTableProvider {
         Some(publication.read_owned().await)
     }
 
-    /// Fence this table's deferred publishes once its log serves another
-    /// writer's state, and say whether they are fenced. A closed gate can still
+    /// Fence this table's deferred publishes once its log serves replica
+    /// state, and say whether they are fenced. A closed gate can still
     /// have a last commit on the way. Only after the log itself has become a
     /// replica is its head decisive: this table follows it from then on, so a
     /// deferred change is served once a head holds it, never from its publish.
@@ -55053,7 +55053,9 @@ impl CayenneTableProvider {
     /// maintenance defers, while later writes of its own scope read it from the
     /// writer view. If the owner never runs it, its record's fate is unknown
     /// here: the table refuses work until it is reloaded, and readers keep
-    /// seeing the rows from before the write.
+    /// seeing the rows from before the write. Once the log serves replica
+    /// state, its head settles both instead
+    /// ([`Self::fence_publishes_after_takeover`]).
     pub(crate) async fn publish_when_committed(
         &self,
         publish: impl std::future::Future<Output = ()> + Send + 'static,
