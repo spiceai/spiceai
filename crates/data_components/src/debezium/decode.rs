@@ -48,6 +48,15 @@ pub enum Error {
     #[snafu(display("{source}"))]
     Convert { source: super::arrow::Error },
 
+    /// A create, update or snapshot read that names no row. The acceleration cannot store it, and a
+    /// change it cannot store ends the dataset's change stream.
+    #[snafu(display(
+        "column '{column}' is a primary key column, but a change event carries no value for it in `after`. \
+        A change is applied by its primary key, so send every primary key column in `after`. \
+        See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+    ))]
+    KeyNotCarried { column: String },
+
     #[snafu(display("{message}"))]
     Invalid { message: String },
 }
@@ -103,7 +112,7 @@ pub fn parse_json_change_events(body: &[u8]) -> Result<Vec<ChangeEvent>> {
 
     // Prefer a single JSON value (object or array).
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
-        return events_from_json_value(value);
+        return events_from_json_value(value).map(filter_row_events);
     }
 
     // Fall back to NDJSON.
@@ -136,30 +145,30 @@ fn events_from_json_value(value: serde_json::Value) -> Result<Vec<ChangeEvent>> 
             for item in items {
                 events.push(ChangeEvent::from_json_value(item).context(JsonParseSnafu)?);
             }
-            Ok(filter_row_events(events))
+            Ok(events)
         }
         other => {
             let event = ChangeEvent::from_json_value(other).context(JsonParseSnafu)?;
-            Ok(filter_row_events(vec![event]))
+            Ok(vec![event])
         }
     }
 }
 
-fn filter_row_events(events: Vec<ChangeEvent>) -> Vec<ChangeEvent> {
+/// The events that change a row: all but the message events (`m`).
+pub(super) fn filter_row_events(events: Vec<ChangeEvent>) -> Vec<ChangeEvent> {
     events
         .into_iter()
         .filter(|e| !matches!(e.payload.op, Op::Message))
         .collect()
 }
 
-/// Convert parsed Debezium change events into a single [`ChangeBatch`].
+/// Convert parsed Debezium change events into a single [`ChangeBatch`], which has
+/// no rows when no event changes a row, as when the only one is a message (`m`).
 pub fn change_events_to_batch(
     table_schema: &SchemaRef,
     primary_keys: &[String],
     events: &[ChangeEvent],
 ) -> Result<ChangeBatch> {
-    ensure!(!events.is_empty(), EmptyBodySnafu);
-
     let refs: Vec<&ChangeEvent> = events.iter().collect();
     let source_commit_ts_ms = events
         .iter()
@@ -176,6 +185,21 @@ pub fn change_events_to_batch(
     let batch = vector_to_change_batch(table_schema, primary_keys, &refs, None)
         .context(ConvertSnafu)?
         .with_source_commit_ts_ms(source_commit_ts_ms);
+    // The conversion checks the key of a delete.
+    for event in events {
+        if matches!(event.payload.op, Op::Create | Op::Update | Op::Read) {
+            for column in primary_keys {
+                ensure!(
+                    event
+                        .payload
+                        .after
+                        .get(column)
+                        .is_some_and(|key| !key.is_null()),
+                    KeyNotCarriedSnafu { column }
+                );
+            }
+        }
+    }
     Ok(batch)
 }
 
@@ -234,6 +258,60 @@ mod tests {
         ]"#;
         let events = parse_json_change_events(body).expect("parse");
         assert_eq!(events.len(), 2);
+    }
+
+    /// Debezium posts a message event (`m`) in a request of its own. It changes no row, and is not
+    /// the empty body that `EmptyBody` refuses.
+    #[test]
+    fn a_body_of_message_events_alone_has_no_rows() {
+        let message = r#"{"op":"m","ts_ms":2,"source":{},"message":{"transactional":false,"prefix":"p","content":"YQ=="}}"#;
+        for body in [
+            message.to_string(),
+            format!("[{message},{message}]"),
+            format!("{message}\n{message}"),
+        ] {
+            let batch =
+                json_body_to_change_batch(&table_schema(), &["id".to_string()], body.as_bytes())
+                    .expect("a message event decodes");
+            assert_eq!(batch.record.num_rows(), 0, "{body}");
+            assert_eq!(batch.source_commit_ts_ms(), None, "{body}");
+        }
+        for body in ["", " \n", "[]"] {
+            assert!(
+                matches!(
+                    json_body_to_change_batch(
+                        &table_schema(),
+                        &["id".to_string()],
+                        body.as_bytes()
+                    ),
+                    Err(Error::EmptyBody)
+                ),
+                "{body:?}"
+            );
+        }
+    }
+
+    /// A change that names no row is refused with its request, before it reaches the dataset.
+    #[test]
+    fn a_row_without_its_key_is_refused() {
+        for op in ["c", "u", "r"] {
+            for after in [r#"{"id":null,"name":"a"}"#, r#"{"name":"a"}"#, "null"] {
+                let body = format!(
+                    r#"[{{"before":null,"after":{{"id":1,"name":"a"}},"op":"c","ts_ms":1,"source":{{}}}},{{"before":null,"after":{after},"op":"{op}","ts_ms":2,"source":{{}}}}]"#
+                );
+                let err = json_body_to_change_batch(
+                    &table_schema(),
+                    &["id".to_string()],
+                    body.as_bytes(),
+                )
+                .expect_err("a row without its key");
+                assert_eq!(
+                    err.to_string(),
+                    "column 'id' is a primary key column, but a change event carries no value for it in `after`. A change is applied by its primary key, so send every primary key column in `after`. See: https://spiceai.org/docs/features/cdc/debezium-ingest",
+                    "{body}"
+                );
+            }
+        }
     }
 
     /// Regression test for #17751, on the request the issue reports: an update

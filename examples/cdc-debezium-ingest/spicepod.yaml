@@ -23,10 +23,9 @@ datasets:
         type: float64
     acceleration:
       enabled: true
-      engine: arrow
+      engine: cayenne
+      mode: file
       refresh_mode: changes
       primary_key: id
-      on_conflict:
-        id: upsert
     # params:
-    #   schema_registry_url: http://schema-registry:8081
+    #   cdc_schema_registry_url: http://schema-registry:8081
