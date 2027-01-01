@@ -2088,6 +2088,122 @@ async fn a_protected_rewrite_merges_the_files_the_last_one_wrote(
     assert_eq!(ids, twice, "each run's rows without the deleted ones");
 }
 
+/// A clustering column widened while a rewrite runs encodes its values as other
+/// keys, so the write is refused and adds no data file. It records the order when
+/// the column is as it was.
+#[tokio::test]
+async fn a_rewrite_whose_clustering_column_was_widened_meanwhile_is_refused() {
+    let table = keyed_table_of(
+        "curve_widened_meanwhile",
+        Layout::ClusteredByVAndId,
+        Rows::PrimaryKey,
+        DeletionMode::Key,
+        schema(),
+        1,
+    )
+    .await;
+    let provider = &table.provider;
+    let written = rows(&(0..500).collect::<Vec<_>>());
+    let bounds = |name: &str| {
+        let values = written[name].as_primitive::<arrow::datatypes::Int64Type>();
+        let key = |value: Option<i64>| {
+            crate::provider::clustering::bound_key(&ScalarValue::Int64(value), &DataType::Int64)
+                .expect("a key")
+        };
+        Some((
+            key(arrow::compute::min(values)),
+            key(arrow::compute::max(values)),
+        ))
+    };
+    let bounds = [bounds("v"), bounds("id")];
+    let index = |name: &str| schema().index_of(name).expect("a column");
+    let function = |schema: &Schema| {
+        Arc::new(
+            crate::provider::clustering::ClusterFunction::try_new(
+                schema,
+                vec![index("v"), index("id")],
+                &bounds,
+            )
+            .expect("a function"),
+        )
+    };
+    let narrow = Schema::new(
+        schema()
+            .fields()
+            .iter()
+            .map(|field| match field.name().as_str() {
+                "v" => Arc::new(Field::new("v", DataType::Int32, field.is_nullable())),
+                _ => Arc::clone(field),
+            })
+            .collect::<Vec<_>>(),
+    );
+    let current = function(&schema());
+    let columns = [
+        Arc::clone(written.column(index("v"))),
+        Arc::clone(written.column(index("id"))),
+    ];
+    let keys = current.scale().keys(&columns).expect("keys");
+    let mut order: Vec<u32> = (0..500).collect();
+    order.sort_by_key(|row| keys.value(*row as usize).to_vec());
+    let clustered =
+        arrow::compute::take_record_batch(&written, &arrow::array::UInt32Array::from(order))
+            .expect("the rows in curve order");
+
+    let ctx = provider.create_compaction_session_context();
+    let state = ctx.state();
+    let write = async |function: &Arc<crate::provider::clustering::ClusterFunction>| {
+        let snapshot_id = uuid::Uuid::now_v7().to_string();
+        let written = provider
+            .write_to_snapshot_with_schema(
+                single_batch_stream(clustered.clone()),
+                provider.target_file_size_bytes(),
+                &snapshot_id,
+                1,
+                None,
+                crate::provider::delta_encoding::WritePolicy::MAINTENANCE_SERIAL,
+                None,
+                None,
+                provider.table_schema(),
+                Some(Arc::clone(function)),
+            )
+            .await
+            .map(|(rows, _, _)| rows);
+        let url = CayenneTableProvider::snapshot_listing_url(
+            provider.data_root(),
+            &provider.table_metadata.table_id,
+            &snapshot_id,
+        )
+        .expect("the snapshot's location");
+        let store = ctx
+            .runtime_env()
+            .object_store(&url)
+            .expect("the table's store");
+        // The table's snapshots share the directory.
+        let mut files: Vec<object_store::ObjectMeta> =
+            futures::TryStreamExt::try_collect(store.list(Some(url.prefix())))
+                .await
+                .expect("list the snapshot");
+        files.retain(|file| file.location.extension() == Some("vortex"));
+        let recording = provider
+            .snapshot_format
+            .files_recording(&state, &store, files, function.as_ref())
+            .await
+            .expect("read the footers");
+        (written, recording)
+    };
+    let (written, recording) = write(&current).await;
+    assert_eq!(written.expect("the write"), 500, "every row once");
+    assert_eq!(recording, [true]);
+
+    let (written, recording) = write(&function(&narrow)).await;
+    let error = written.expect_err("the write is refused").to_string();
+    assert!(
+        error.contains("a clustering column changed its type meanwhile"),
+        "{error}"
+    );
+    assert_eq!(recording, [false], "only the first write's file");
+}
+
 /// The curve key of every row of `batches`, by the function a rewrite of
 /// `provider`'s table uses now.
 fn curve_keys_of(provider: &CayenneTableProvider, batches: &[RecordBatch]) -> Vec<Vec<u8>> {

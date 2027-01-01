@@ -4659,7 +4659,8 @@ async fn a_layout_yields_only_to_a_column_filtered_on_often() {
     let bounds = reopened.cluster_column_bounds(&[0, 1]);
     assert!(small_file_pass(&reopened, |_| Box::pin(async {})).await);
     assert_eq!(due().await, None, "the table has the layout");
-    // A Hilbert curve leaves each quadrant of its square once, for good.
+    // A Hilbert curve leaves each aligned square of its space once, for good. Here the
+    // squares are half as wide as the smallest power of two that holds a column's range.
     let key = |value: i64| {
         super::super::super::clustering::bound_key(
             &ScalarValue::Int64(Some(value)),
@@ -4667,21 +4668,21 @@ async fn a_layout_yields_only_to_a_column_filtered_on_often() {
         )
         .expect("a key")
     };
-    let centre: Vec<u128> = bounds
+    let sides: Vec<u128> = bounds
         .into_iter()
-        .map(|bounds| bounds.map(|(lo, hi)| u128::midpoint(lo, hi)))
+        .map(|bounds| bounds.map(|(lo, hi)| (hi - lo).next_power_of_two() / 2))
         .collect::<Option<_>>()
         .expect("bounds");
-    let quadrants = |rows: &[(i64, i64)]| {
+    let squares = |rows: &[(i64, i64)]| {
         let mut visits: Vec<_> = rows
             .iter()
-            .map(|row| (key(row.0) > centre[0], key(row.1) > centre[1]))
+            .map(|row| (key(row.0) / sides[0], key(row.1) / sides[1]))
             .collect();
         visits.dedup();
         visits
     };
     let revisits = |rows: &[(i64, i64)]| {
-        let visits = quadrants(rows);
+        let visits = squares(rows);
         let distinct: std::collections::HashSet<_> = visits.iter().collect();
         visits.len() - distinct.len()
     };

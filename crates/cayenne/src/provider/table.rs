@@ -36849,6 +36849,9 @@ impl CayenneTableProvider {
         let scan_config = state.config().clone().with_target_partitions(
             (state.config().target_partitions() / groups.len().max(1)).max(1),
         );
+        // A live schema change can land between two plans, and a merge reads its
+        // inputs in one schema.
+        let table_schema = self.table_schema();
         let mut to_write = Vec::with_capacity(groups.len());
         let mut deletion_plans = Vec::with_capacity(groups.len());
         for group in groups {
@@ -36875,7 +36878,7 @@ impl CayenneTableProvider {
                             &scan_config,
                             ordering,
                             None,
-                            self.table_schema(),
+                            Arc::clone(&table_schema),
                             false,
                             Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
                             Some(files),
