@@ -9944,15 +9944,24 @@ mod publication_tests {
     /// An accelerator whose first `failures` writes read their whole input and then
     /// fail as an upload the object store timed out on does, and whose later writes
     /// store their rows. Each write waits for `release` once its input has ended,
-    /// after it says so on `input_ended`; each plan notes whether the table was out
-    /// of the cache when it was made.
+    /// after it says so on `input_ended`; each plan notes what `seen_by_the_cache`
+    /// answered when it was made.
     struct FailsAfterItsInput {
         inner: Arc<dyn TableProvider>,
         failures: std::sync::atomic::AtomicUsize,
         input_ended: Arc<Notify>,
         release: Arc<Notify>,
-        out_of_the_cache: Box<dyn Fn() -> bool + Send + Sync>,
-        out_at_each_plan: Arc<parking_lot::Mutex<Vec<bool>>>,
+        seen_by_the_cache: Box<dyn Fn() -> SeenByTheCache + Send + Sync>,
+        seen_at_each_plan: Arc<parking_lot::Mutex<Vec<SeenByTheCache>>>,
+    }
+
+    /// What the search cache says of the table at one moment.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct SeenByTheCache {
+        /// A write is publishing it: nothing that reads it is served or stored.
+        out_of_the_cache: bool,
+        /// A result cached before the refresh began is not served.
+        changed_since_the_refresh_began: bool,
     }
 
     impl std::fmt::Debug for FailsAfterItsInput {
@@ -9987,7 +9996,9 @@ mod publication_tests {
             input: Arc<dyn ExecutionPlan>,
             insert_op: InsertOp,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-            self.out_at_each_plan.lock().push((self.out_of_the_cache)());
+            self.seen_at_each_plan
+                .lock()
+                .push((self.seen_by_the_cache)());
             let fails = self
                 .failures
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -10118,8 +10129,17 @@ mod publication_tests {
             let (search, docs) = (Arc::clone(&search), docs.clone());
             move || search.tables_changed_since(&docs, std::time::Instant::now())
         };
+        let cached_before = std::time::Instant::now();
+        let seen_by_the_cache = {
+            let (search, docs) = (Arc::clone(&search), docs.clone());
+            let out_of_the_cache = out_of_the_cache.clone();
+            move || SeenByTheCache {
+                out_of_the_cache: out_of_the_cache(),
+                changed_since_the_refresh_began: search.tables_changed_since(&docs, cached_before),
+            }
+        };
         let (input_ended, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let out_at_each_plan = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_at_each_plan = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let accelerator: Arc<dyn TableProvider> = Arc::new(FailsAfterItsInput {
             inner: Arc::new(
                 data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
@@ -10128,8 +10148,8 @@ mod publication_tests {
             failures: std::sync::atomic::AtomicUsize::new(1),
             input_ended: Arc::clone(&input_ended),
             release: Arc::clone(&release),
-            out_of_the_cache: Box::new(out_of_the_cache.clone()),
-            out_at_each_plan: Arc::clone(&out_at_each_plan),
+            seen_by_the_cache: Box::new(seen_by_the_cache),
+            seen_at_each_plan: Arc::clone(&seen_at_each_plan),
         });
         let source = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -10157,7 +10177,6 @@ mod publication_tests {
             .with_caching(Some(Arc::downgrade(&caching)))
             .build(),
         );
-        let cached_before = std::time::Instant::now();
 
         let refresh = tokio::spawn({
             let task = Arc::clone(&task);
@@ -10175,13 +10194,18 @@ mod publication_tests {
 
         within("the second attempt's input to end", input_ended.notified()).await;
         assert_eq!(
-            *out_at_each_plan.lock(),
-            [false, false],
-            "no attempt found the table out of the cache when it planned its write: the failed one had ended its publication"
-        );
-        assert!(
-            search.tables_changed_since(&docs, cached_before),
-            "the failed attempt recorded its change: a search cached before it is not served"
+            *seen_at_each_plan.lock(),
+            [
+                SeenByTheCache {
+                    out_of_the_cache: false,
+                    changed_since_the_refresh_began: false,
+                },
+                SeenByTheCache {
+                    out_of_the_cache: false,
+                    changed_since_the_refresh_began: true,
+                },
+            ],
+            "no attempt found the table out of the cache when it planned its write, and the second found the change the failed one recorded when it ended its publication"
         );
         assert!(
             out_of_the_cache(),
