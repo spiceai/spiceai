@@ -12,7 +12,7 @@
 use std::fmt::{Debug, Display, Formatter};
 use std::sync::{Arc, Weak};
 
-use arrow_schema::{Field, Schema};
+use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_physical_expr::{PhysicalExprRef, split_conjunction};
 use datafusion_physical_plan::expressions as df_expr;
@@ -35,7 +35,7 @@ impl Sources {
         &self,
         convertor: &Arc<dyn ExpressionConvertor>,
         filter: &PhysicalExprRef,
-        schema: &Schema,
+        schema: &SchemaRef,
     ) -> Option<Expression> {
         let live = Live::new(convertor, filter, schema)?;
         let input = convertor.convert(&live.column, schema).ok()?;
@@ -43,12 +43,13 @@ impl Sources {
     }
 
     fn share(&self, live: Live) -> Arc<Live> {
-        // A DataFusion dynamic filter compares its shared update source and
+        // An open must use the same physical schema as the original conversion.
+        // A `DataFusion` dynamic filter compares its shared update source and
         // mapped children. Equal current values alone can diverge at any time.
         let mut sources = self.0.lock();
         if let Some(source) = sources.iter().filter_map(Weak::upgrade).find(|other| {
             Arc::ptr_eq(&other.convertor, &live.convertor)
-                && other.scope == live.scope
+                && other.file_schema == live.file_schema
                 && other.filter.eq(&live.filter)
         }) {
             return source;
@@ -64,6 +65,7 @@ struct Live {
     filter: PhysicalExprRef,
     convertor: Arc<dyn ExpressionConvertor>,
     column: df_expr::Column,
+    file_schema: SchemaRef,
     scope: Schema,
     cached: Mutex<Bound>,
 }
@@ -93,7 +95,7 @@ impl Live {
     fn new(
         convertor: &Arc<dyn ExpressionConvertor>,
         filter: &PhysicalExprRef,
-        schema: &Schema,
+        schema: &SchemaRef,
     ) -> Option<Self> {
         let column = filter
             .children()
@@ -108,6 +110,7 @@ impl Live {
             filter: Arc::clone(filter),
             convertor: Arc::clone(convertor),
             column: column.clone(),
+            file_schema: Arc::clone(schema),
             scope: Schema::new(vec![Field::new(
                 "0",
                 field.data_type().clone(),
@@ -200,11 +203,11 @@ mod tests {
     use super::*;
     use crate::convert::exprs::DefaultExpressionConvertor;
 
-    fn schema() -> Schema {
-        Schema::new(vec![
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
             Field::new("d", DataType::Int64, true),
             Field::new("t", DataType::Utf8, true),
-        ])
+        ]))
     }
 
     /// A dynamic filter over `d` and `t` that keeps every row, as a top-K's before its heap is
@@ -299,7 +302,7 @@ mod tests {
         let other: PhysicalExprRef = unset();
         let convertor: Arc<dyn ExpressionConvertor> =
             Arc::new(DefaultExpressionConvertor::default());
-        let bound = |filter: &PhysicalExprRef, schema: &Schema| {
+        let bound = |filter: &PhysicalExprRef, schema: &SchemaRef| {
             sources
                 .first_key_bound(&convertor, filter, schema)
                 .expect("leading key")
@@ -316,8 +319,15 @@ mod tests {
         assert_eq!(original, same);
         // Both filters currently accept all rows but can update independently.
         assert_ne!(original, bound(&other, &schema()));
-        let narrow = Schema::new(vec![Field::new("d", DataType::Int32, true)]);
+        let narrow = Arc::new(Schema::new(vec![Field::new("d", DataType::Int32, true)]));
         assert_ne!(original, bound(&filter, &narrow));
+        // Same leading key and mapping, different physical schema.
+        let wider = Arc::new(Schema::new(vec![
+            Field::new("d", DataType::Int64, true),
+            Field::new("t", DataType::Utf8, true),
+            Field::new("extra", DataType::Boolean, true),
+        ]));
+        assert_ne!(original, bound(&filter, &wider));
         let remapped = Arc::clone(&filter)
             .with_new_children(vec![
                 Arc::new(df_expr::Column::new("d", 0)),
