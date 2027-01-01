@@ -3022,6 +3022,19 @@ impl RefreshTask {
         }
     }
 
+    /// The `refresh_data_window` filter of a load that replaces every stored row, so none
+    /// of them bounds the partition column.
+    pub(super) fn refresh_window_filter(refresh: &Refresh, source: &SchemaRef) -> Option<Expr> {
+        let period = refresh.period?;
+        let converter = Self::build_filter_converter(source, refresh)?;
+        Some(window_filter(
+            &converter,
+            get_timestamp(SystemTime::now() - period),
+            PartitionMark::Unbounded,
+            refresh,
+        ))
+    }
+
     fn get_filter_converter(&self, refresh: &Refresh) -> Option<TimestampFilterConvert> {
         let schema = self.source_schema();
         self.build_high_water_converter(&schema, refresh)
@@ -3105,7 +3118,7 @@ impl RefreshTask {
     /// Static helper method to create a `DataFusion` context for refresh operations.
     /// This is separated from `refresh_df_context` to allow it to be called from async closures
     /// without requiring `self`, avoiding the need to create the context twice.
-    async fn create_refresh_df_context(
+    pub(super) async fn create_refresh_df_context(
         federated_provider: Arc<dyn TableProvider>,
         dataset_name: &TableReference,
         accelerator: &Arc<dyn TableProvider>,
