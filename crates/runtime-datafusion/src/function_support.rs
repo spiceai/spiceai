@@ -27,11 +27,16 @@ use arrow::datatypes::DataType;
 use arrow_tools::schema_evolution::is_widening_cast;
 use datafusion::{
     common::DFSchema,
-    logical_expr::{Expr, ExprSchemable as _, Operator, expr::WindowFunctionDefinition},
+    logical_expr::{
+        Expr, ExprSchemable as _, Operator, WindowFrameBound, WindowFrameUnits,
+        expr::WindowFunctionDefinition,
+    },
     scalar::ScalarValue,
 };
 use datafusion_table_providers::util::supported_functions::{ExpressionSupport, FunctionSupport};
 use runtime_udfs_api::{FunctionSupportBuilder, datafusion_nested_function_names};
+
+use crate::dialect::{is_text, is_written_alike_in_mysql, operand_type};
 
 /// The [`FunctionSupport`] for `DuckDB` connectors and accelerators: allows
 /// every function the `DuckDB` dialect can rewrite into native SQL (e.g.
@@ -606,34 +611,221 @@ fn sqlite_cast_is_faithful(from: &DataType, to: &DataType) -> bool {
     *from == DataType::Float32 && *to == DataType::Float64
 }
 
-/// MySQL-flavored deny-list as a value, for
-/// `MySQLTableFactory::with_function_support`.
+/// The functions of numbers `MySQL` evaluates the way `DataFusion` does.
+/// [`mysql_can_translate`] adds the functions that depend on their arguments. It is
+/// an allow-list, so a function nobody has checked against `MySQL` stays local.
+/// Checked on `MySQL` 9.7.
 ///
-/// Every Spice function, plus `btrim`, for the reason
-/// [`deny_spice_functions_for_sqlite_table_providers`] gives — `MySQL` answers a
-/// federated `trim` with `FUNCTION <db>.btrim does not exist`. Denying is the
-/// only faithful option here rather than merely the available one: `MySQL`'s
-/// `TRIM` has no two-argument form at all, and its `TRIM(BOTH chars FROM str)`
-/// strips repetitions of `chars` as a *string*, where `btrim` strips any
-/// character in it — so a rewrite would trade a failed query for wrong rows.
+/// Notable absences, each with a function of that name in `MySQL`:
 ///
-/// Arithmetic `MySQL` evaluates differently stays local too
-/// ([`crate::dialect::mysql_can_evaluate_expression`]): a cast from a
-/// fractional value into an integer and a decimal `/`, which `MySQL` rounds
-/// where `DataFusion` truncates, a `/` or `%` whose divisor might be zero,
-/// which `MySQL` answers with `NULL` where `DataFusion` fails the query, and a
-/// `DISTINCT` aggregate `MySQL` cannot parse, such as `stddev(DISTINCT x)`.
+/// * `greatest` and `least`: `MySQL` answers NULL when any argument is NULL,
+///   where `DataFusion` ignores the NULL.
+/// * `ln`, `log2`, `log10`, `sqrt`, `asin`, `acos` and `power`: outside the
+///   function's domain `MySQL` answers NULL or fails, where `DataFusion` answers
+///   `NaN` or fails. One-argument `log` is the natural logarithm there.
+/// * `ascii`: the first byte, where `DataFusion` answers the code point.
+/// * `lpad`, `rpad` and `repeat`: a negative length is NULL or a type Spice
+///   cannot read.
+/// * `md5`: `MySQL` 9.7 has it only as an optional component.
+/// * `regexp_like`: `MySQL` matches in the column's collation.
+/// * `from_unixtime`: NULL before 1970.
+/// * `version`: `MySQL` answers with its own version.
+const MYSQL_NUMERIC_FUNCTIONS: &[&str] = &[
+    "abs", "atan", "atan2", "cos", "degrees", "radians", "sin", "tan",
+];
+
+/// The functions of text `MySQL` evaluates the way `DataFusion` does. An argument
+/// of another type is not text yet when a query is federated, and `MySQL` writes
+/// it differently: `reverse(true)` is `1` there.
+const MYSQL_TEXT_FUNCTIONS: &[&str] = &["character_length", "lower", "replace", "reverse", "upper"];
+
+/// The `date_part` fields the unparser writes as an `EXTRACT` that `MySQL`
+/// reads alike.
+const MYSQL_DATE_PART_FIELDS: &[&str] = &["year", "month", "day", "hour", "minute", "second"];
+
+/// Whether `expr` is an integer literal of at least `least`.
+fn is_an_integer_from(expr: &Expr, least: i64) -> bool {
+    matches!(expr, Expr::Literal(ScalarValue::Int64(Some(value)), _) if *value >= least)
+}
+
+/// Whether this scalar call can be handed to `MySQL`: one of
+/// [`MYSQL_NUMERIC_FUNCTIONS`] or [`MYSQL_TEXT_FUNCTIONS`] over that type, or a call
+/// whose arguments `MySQL` reads alike.
 ///
-/// So does every `DataFusion` array, list and map function: `MySQL` has none of
-/// those types, so `range`, `make_array` and the rest fail there, and an
-/// `UNNEST` over one goes with them (`ERROR 1064 … near 'range(0, 100))'`).
+/// * `substr` counts a start below 1 from the end there, and answers `''` for 0.
+/// * `left` and `right` answer `''` for a negative count, where `DataFusion`
+///   drops that many characters from the other end.
+/// * `ltrim` and `rtrim` take no second argument.
+/// * `round` takes a tie in a `DOUBLE` to the nearest even number.
+/// * `ceil` and `floor` keep every digit of an integer, where `DataFusion` reads it
+///   as a float, which holds 53 bits.
+/// * `octet_length` and `bit_length` count the bytes of the column's character set,
+///   and Spice reads text as UTF-8.
+/// * `concat` and `concat_ws` write a float or a timestamp as other text, for the
+///   reason [`crate::dialect::mysql_can_evaluate_expression`] gives for a cast.
+/// * `nullif` compares text in the column's collation, and text with a number, or
+///   a decimal with a float, as `DOUBLE`.
+/// * `coalesce` of text and a number is text there, and of a decimal and a float a
+///   `DOUBLE`, where `DataFusion` answers a decimal.
+/// * `date_part` of the difference of two timestamps reads a number there.
+fn mysql_can_translate(
+    call: &datafusion::logical_expr::expr::ScalarFunction,
+    scope: Option<&DFSchema>,
+) -> bool {
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    let operand_is = |operand: &Expr, accepts: fn(&DataType) -> bool| {
+        operand_type(operand, scope).is_some_and(|data_type| accepts(&data_type))
+    };
+    let text = |operand: &Expr| operand_is(operand, is_text);
+    match (call.func.name(), call.args.as_slice()) {
+        ("substr", [value, start]) => text(value) && is_an_integer_from(start, 1),
+        ("substr", [value, start, length]) => {
+            text(value) && is_an_integer_from(start, 1) && is_an_integer_from(length, 0)
+        }
+        ("left" | "right", [value, count]) => text(value) && is_an_integer_from(count, 0),
+        ("ltrim" | "rtrim", [value]) => text(value),
+        ("round", [value] | [value, Expr::Literal(..)]) => operand_is(value, |data_type| {
+            data_type.is_decimal() || data_type.is_signed_integer()
+        }),
+        ("ceil" | "floor", [value]) => operand_is(value, |data_type| {
+            data_type.is_decimal() || data_type.is_floating()
+        }),
+        ("octet_length" | "bit_length", [value]) => operand_is(value, DataType::is_binary),
+        ("concat" | "concat_ws", args) => {
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|arg| operand_is(arg, is_written_alike_in_mysql))
+        }
+        ("nullif", [value, other]) => {
+            let (Some(value), Some(other)) =
+                (operand_type(value, scope), operand_type(other, scope))
+            else {
+                return false;
+            };
+            (value.is_integer() && other.is_integer()) || (value == other && !value.is_string())
+        }
+        ("coalesce", args) => {
+            let is_text_or_null =
+                |arg: &Expr| operand_is(arg, |data_type| is_text(data_type) || data_type.is_null());
+            args.iter().all(is_text_or_null)
+                || !(args.iter().any(text)
+                    || (args.iter().any(|arg| operand_is(arg, DataType::is_decimal))
+                        && args
+                            .iter()
+                            .any(|arg| operand_is(arg, DataType::is_floating))))
+        }
+        ("date_part", [Expr::Literal(field, _), source]) => {
+            field
+                .try_as_str()
+                .flatten()
+                .is_some_and(|field| names_one_of(field, MYSQL_DATE_PART_FIELDS))
+                && operand_is(source, |data_type| {
+                    matches!(
+                        data_type,
+                        DataType::Timestamp(..) | DataType::Date32 | DataType::Date64
+                    )
+                })
+        }
+        ("pi" | "random", _) => true,
+        ("length", [value]) => operand_is(value, |data_type| {
+            is_text(data_type) || data_type.is_binary()
+        }),
+        (name, args) if names_one_of(name, MYSQL_NUMERIC_FUNCTIONS) => {
+            args.iter().all(|arg| operand_is(arg, DataType::is_numeric))
+        }
+        (name, args) => names_one_of(name, MYSQL_TEXT_FUNCTIONS) && args.iter().all(text),
+    }
+}
+
+/// The aggregates `MySQL` evaluates the way `DataFusion` does. It is an
+/// allow-list, so an aggregate nobody has checked stays local.
+///
+/// `any_value` is absent, because `MySQL` does not aggregate for it: without a
+/// `GROUP BY` it answers a row for each row of the table. So are `bit_and`,
+/// `bit_or` and `bit_xor`, which answer an unsigned number, and not NULL over no
+/// rows.
+const MYSQL_AGGREGATES: &[&str] = &[
+    "avg",
+    "count",
+    "grouping",
+    "max",
+    "min",
+    "stddev",
+    "stddev_pop",
+    "sum",
+    "var",
+    "var_pop",
+];
+
+/// The window functions `MySQL` evaluates the way `DataFusion` does.
+const MYSQL_WINDOW_FUNCTIONS: &[&str] = &[
+    "cume_dist",
+    "dense_rank",
+    "first_value",
+    "last_value",
+    "percent_rank",
+    "rank",
+    "row_number",
+];
+
+/// Whether `MySQL` has this aggregate: one of [`MYSQL_AGGREGATES`], and not
+/// `count(a, b)`, which it takes only with `DISTINCT`.
+fn mysql_has_aggregate(name: &str, args: &[Expr], distinct: bool) -> bool {
+    names_one_of(name, MYSQL_AGGREGATES) && (name != "count" || distinct || args.len() <= 1)
+}
+
+/// `MySQL` has no `FILTER` clause.
+fn mysql_can_translate_aggregate(call: &datafusion::logical_expr::expr::AggregateFunction) -> bool {
+    call.params.filter.is_none()
+        && mysql_has_aggregate(call.func.name(), &call.params.args, call.params.distinct)
+}
+
+/// Whether this window call can be handed to `MySQL`, which runs its own
+/// aggregates over a window. An offset has to be a literal that is not negative,
+/// and `MySQL` has no `GROUPS` frame. The offset of a `RANGE` frame is text until the types
+/// of a plan are coerced, and `MySQL` cannot parse `'1' PRECEDING`.
+fn mysql_can_translate_window(call: &datafusion::logical_expr::expr::WindowFunction) -> bool {
+    let (name, args) = (call.fun.name(), call.params.args.as_slice());
+    let frame = &call.params.window_frame;
+    let has_an_offset =
+        [&frame.start_bound, &frame.end_bound]
+            .into_iter()
+            .any(|bound| match bound {
+                WindowFrameBound::Preceding(offset) | WindowFrameBound::Following(offset) => {
+                    !offset.is_null()
+                }
+                WindowFrameBound::CurrentRow => false,
+            });
+    match (name, args) {
+        _ if call.params.filter.is_some()
+            || frame.units == WindowFrameUnits::Groups
+            || (frame.units == WindowFrameUnits::Range && has_an_offset) =>
+        {
+            false
+        }
+        ("lag" | "lead", [_]) => true,
+        ("lag" | "lead", [_, offset, ..]) => is_an_integer_from(offset, 0),
+        ("ntile", [buckets]) => is_an_integer_from(buckets, 1),
+        ("nth_value", [_, position]) => is_an_integer_from(position, 1),
+        _ => names_one_of(name, MYSQL_WINDOW_FUNCTIONS) || mysql_has_aggregate(name, args, false),
+    }
+}
+
+/// MySQL-flavored function policy as a value, for
+/// `MySQLTableFactory::with_function_support`: only the calls
+/// `mysql_can_translate`, `mysql_can_translate_aggregate` and
+/// `mysql_can_translate_window` admit federate.
+///
+/// The expressions `MySQL` evaluates differently stay local too
+/// ([`crate::dialect::mysql_can_evaluate_expression`]).
 #[must_use]
 pub fn deny_spice_functions_for_mysql_table_providers() -> FunctionSupport {
     FunctionSupportBuilder::new()
-        .deny_also(
-            std::iter::once(crate::dialect::BTRIM_NAME.to_string())
-                .chain(datafusion_nested_function_names().iter().cloned()),
-        )
+        .deny_also(datafusion_nested_function_names().iter().cloned())
+        .scalar_call(Arc::new(mysql_can_translate))
+        .aggregate_call(Arc::new(mysql_can_translate_aggregate))
+        .window_call(Arc::new(mysql_can_translate_window))
         .expression(Arc::new(crate::dialect::mysql_can_evaluate_expression))
         .build()
 }
@@ -2240,6 +2432,287 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn mysql_federates_only_what_it_evaluates_alike() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.sql(
+            "CREATE TABLE t (id INT, i BIGINT, f DOUBLE, d DECIMAL(12, 3), s VARCHAR, ts TIMESTAMP, u BIGINT UNSIGNED, n INT UNSIGNED, m SMALLINT UNSIGNED)",
+        )
+        .await
+        .expect("the table plans")
+        .collect()
+        .await
+        .expect("the table is created");
+        let support = deny_spice_functions_for_mysql_table_providers();
+        for (select, sent) in [
+            ("substr(s, 1, 2)", true),
+            ("substr(s, 2)", true),
+            ("substr(s, 0, 2)", false),
+            ("substr(s, -1)", false),
+            ("substr(s, i)", false),
+            ("substr(s, 1, i)", false),
+            ("left(s, 2)", true),
+            ("left(s, -1)", false),
+            ("right(s, 0)", true),
+            ("right(s, i)", false),
+            ("ltrim(s)", true),
+            ("ltrim(s, 'x')", false),
+            ("btrim(s)", false),
+            ("upper(s)", true),
+            ("concat(s, 'x', i)", true),
+            ("concat(s, f)", false),
+            ("concat(s, ts)", false),
+            ("nullif(i, 5)", true),
+            ("nullif(s, 'x')", false),
+            ("nullif(i, s)", false),
+            ("coalesce(i, 0)", true),
+            ("coalesce(s, NULL)", true),
+            ("s = 'x'", true),
+            ("s = 5", false),
+            ("CAST(s AS INT)", false),
+            ("i = id", true),
+            ("ts > TIMESTAMP '2000-01-01'", true),
+            ("ts + INTERVAL '1 day'", true),
+            ("count(*) OVER (ORDER BY id ROWS 1 PRECEDING)", true),
+            ("count(*) OVER (ORDER BY id GROUPS 1 PRECEDING)", false),
+            ("coalesce(s, 'x')", true),
+            ("greatest(i, 3)", false),
+            ("least(i, 3)", false),
+            ("log(f)", false),
+            ("ln(f)", false),
+            ("md5(s)", false),
+            ("ascii(s)", false),
+            ("round(f)", false),
+            ("round(d, 1)", true),
+            ("round(i)", true),
+            ("round(i, -1)", true),
+            ("reverse(s)", true),
+            ("replace(s, 'a', 'b')", true),
+            ("abs(f)", true),
+            ("abs(i)", true),
+            ("ceil(d)", true),
+            ("ceil(f)", true),
+            ("octet_length(s)", false),
+            ("bit_length(s)", false),
+            ("length(s)", true),
+            ("CAST(CAST(ts AS DATE) AS INT)", false),
+            ("round(d, id)", false),
+            ("trunc(d, 1)", false),
+            ("date_part('year', ts)", true),
+            ("date_part('SECOND', ts)", true),
+            ("date_part('week', ts)", false),
+            ("date_part('quarter', ts)", false),
+            ("date_part('epoch', ts)", false),
+            ("date_part('day', ts - TIMESTAMP '2000-01-01')", false),
+            ("date_trunc('month', ts)", false),
+            ("to_char(ts, '%Y')", false),
+            ("s ~ 'x[0-9]'", false),
+            ("s ILIKE 'x'", false),
+            ("s LIKE 'x'", true),
+            ("CAST(i AS VARCHAR)", true),
+            ("CAST(d AS VARCHAR)", true),
+            ("CAST(f AS VARCHAR)", false),
+            ("CAST(ts AS VARCHAR)", false),
+            ("s || 'x'", true),
+            ("s || f", false),
+            ("i & 3", false),
+            ("TRY_CAST(i AS INT)", false),
+            ("CAST(i AS SMALLINT)", false),
+            ("CAST(i AS BOOLEAN)", false),
+            ("CAST(ts AS TIME)", false),
+            ("CAST(ts AS TIMESTAMP(3))", false),
+            ("CAST(i AS DECIMAL(38, 10))", true),
+            ("CAST(i AS DECIMAL(38, 31))", false),
+            ("CAST(i AS DECIMAL(18, 0))", false),
+            ("CAST(d AS DECIMAL(12, 3))", true),
+            ("CAST(d AS DECIMAL(12, 2))", true),
+            ("CAST(d AS DECIMAL(11, 2))", false),
+            ("CAST(f AS DECIMAL(12, 2))", false),
+            ("CAST(u AS BIGINT)", false),
+            ("CAST(u AS DECIMAL(20, 0))", true),
+            ("CAST(s AS DATE)", false),
+            ("CAST('2024-03-15' AS DATE)", true),
+            ("ts + INTERVAL '1 month 1 day'", false),
+            ("ts + INTERVAL '1 day 2 hours'", true),
+            ("i % 3", true),
+            ("(u % 2) - 1", false),
+            (
+                "count(*) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
+                false,
+            ),
+            (
+                "count(*) OVER (ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+                true,
+            ),
+            ("CAST(i AS INT)", true),
+            ("CAST(ts AS TIME) + INTERVAL '1 second'", false),
+            ("i | 8", false),
+            ("i >> 1", false),
+            ("ts - INTERVAL '1 day'", true),
+            ("ts - INTERVAL '1 second'", true),
+            ("CAST(ts AS DATE) - INTERVAL '1 day'", true),
+            ("CAST(ts AS DATE) + INTERVAL '1 month'", true),
+            ("ts - TIMESTAMP '2000-01-01'", false),
+            ("u", true),
+            ("u / 2", false),
+            ("i / 2", true),
+            ("row_number() OVER (ORDER BY id) / 2", false),
+            ("max(i)", true),
+            ("max(s)", false),
+            ("min(s) OVER (ORDER BY id)", false),
+            ("sum(i)", true),
+            ("sum(i) FILTER (WHERE id > 1)", false),
+            ("count(*)", true),
+            ("count(DISTINCT i)", true),
+            ("count(DISTINCT id, i)", true),
+            ("count(i, s)", false),
+            ("stddev(f)", true),
+            ("var_pop(f)", true),
+            ("any_value(i)", false),
+            ("bit_or(i)", false),
+            ("median(f)", false),
+            ("row_number() OVER (ORDER BY id)", true),
+            ("lag(i) OVER (ORDER BY id)", true),
+            ("lag(i, 1, 0) OVER (ORDER BY id)", true),
+            ("lag(i, 1, NULL) OVER (ORDER BY id)", true),
+            ("lag(s, 1, 'x') OVER (ORDER BY id)", true),
+            ("lag(s, 1, true) OVER (ORDER BY id)", false),
+            ("lag(d, 1, 0) OVER (ORDER BY id)", true),
+            ("lag(i, 1, id) OVER (ORDER BY id)", true),
+            (
+                "lag(CAST(d AS DECIMAL(20, 3)), 1, id) OVER (ORDER BY id)",
+                true,
+            ),
+            ("lead(id, 1, 2147483647) OVER (ORDER BY id)", true),
+            ("lag(n, 1, m) OVER (ORDER BY id)", true),
+            ("lag(m, 1, n) OVER (ORDER BY id)", false),
+            ("lead(i, -1) OVER (ORDER BY id)", false),
+            ("i * d", true),
+            ("i IN (SELECT id FROM t)", true),
+            ("d * d", true),
+            (
+                "CAST(d AS DECIMAL(30, 15)) * CAST(d AS DECIMAL(30, 15))",
+                true,
+            ),
+            (
+                "CAST(d AS DECIMAL(30, 15)) * CAST(d AS DECIMAL(31, 16))",
+                false,
+            ),
+            ("nth_value(i, 2) OVER (ORDER BY id)", true),
+            ("nth_value(i, -1) OVER (ORDER BY id)", false),
+            ("ntile(2) OVER (ORDER BY id)", true),
+            ("avg(i) OVER (ORDER BY id)", true),
+            ("count(i, s) OVER (ORDER BY id)", false),
+            ("median(f) OVER (ORDER BY id)", false),
+            ("sum(i) FILTER (WHERE id > 1) OVER (ORDER BY id)", false),
+        ] {
+            let sql = format!("SELECT {select} FROM t");
+            let plan = ctx
+                .sql(&sql)
+                .await
+                .expect("the query plans")
+                .into_unoptimized_plan();
+            let optimized = ctx.state().optimize(&plan).expect("the plan optimizes");
+            for plan in [plan, optimized] {
+                assert_eq!(pushes(&plan, &support), sent, "{sql}\n{plan}");
+            }
+        }
+        // The optimizer casts the operands of these to one type, which MySQL reads alike.
+        for select in [
+            "u - 100",
+            "i IN ('5', '6')",
+            "nullif(d, f)",
+            "CAST(id AS DATE)",
+            "CAST(830905 AS DATE)",
+            "CAST('070523' AS DATE)",
+            "d & 1",
+            "concat(s, u)",
+            "ceil(i)",
+            "floor(i)",
+            "reverse(s IS NULL)",
+            "CAST(ts AS DATE) - INTERVAL '1 second'",
+            "CAST(ts AS DATE) + 1",
+            "coalesce(i, s)",
+            "coalesce(d, f)",
+            "lag(i, 1, 0e0) OVER (ORDER BY id)",
+            "lag(id, 1, 2147483648) OVER (ORDER BY id)",
+            "lag(id, 1, i) OVER (ORDER BY id)",
+            "lag(d, 1, 1234567890) OVER (ORDER BY id)",
+            "d * CAST(id AS DECIMAL(40, 0))",
+            "i IN (SELECT s FROM t)",
+            "i NOT IN (SELECT s FROM t)",
+            "d = ANY (SELECT f FROM t)",
+        ] {
+            let plan = ctx
+                .sql(&format!("SELECT {select} FROM t"))
+                .await
+                .expect("the query plans")
+                .into_unoptimized_plan();
+            assert!(!pushes(&plan, &support), "{plan}");
+        }
+        for (group, sent) in [
+            ("id", true),
+            ("ROLLUP (id)", false),
+            ("ROLLUP (id, i)", false),
+            ("CUBE (id)", false),
+            ("GROUPING SETS ((id), ())", false),
+        ] {
+            let sql = format!("SELECT id, grouping(id), sum(i) FROM t GROUP BY {group}");
+            let plan = ctx
+                .sql(&sql)
+                .await
+                .expect("the query plans")
+                .into_unoptimized_plan();
+            assert_eq!(pushes(&plan, &support), sent, "{sql}");
+        }
+    }
+
+    /// A scan is asked about each of its filters with a schema that does not qualify
+    /// the columns, although the filters do.
+    #[test]
+    fn mysql_reads_the_type_of_a_qualified_column_in_a_scan_filter() {
+        let scope = DFSchema::try_from(Schema::new(vec![
+            Field::new("i", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ]))
+        .expect("schema");
+        let support = deny_spice_functions_for_mysql_table_providers();
+        for (filter, sent) in [
+            (
+                datafusion::functions::math::expr_fn::abs(col("t.i")).eq(lit(1)),
+                true,
+            ),
+            (
+                datafusion::functions::expr_fn::upper(col("t.s")).eq(lit("X")),
+                true,
+            ),
+            (
+                datafusion::functions::math::expr_fn::abs(col("t.missing")).eq(lit(1)),
+                false,
+            ),
+        ] {
+            assert_eq!(support.supports(&filter, Some(&scope)), sent, "{filter}");
+        }
+    }
+
+    /// A misspelled name would silently cost its function the pushdown.
+    #[test]
+    fn every_function_mysql_is_given_is_a_datafusion_function() {
+        let state = datafusion::prelude::SessionContext::new().state();
+        for name in super::MYSQL_NUMERIC_FUNCTIONS
+            .iter()
+            .chain(super::MYSQL_TEXT_FUNCTIONS)
+        {
+            assert!(state.scalar_functions().contains_key(*name), "{name}");
+        }
+        for name in super::MYSQL_AGGREGATES {
+            assert!(state.aggregate_functions().contains_key(*name), "{name}");
+        }
+        for name in super::MYSQL_WINDOW_FUNCTIONS {
+            assert!(state.window_functions().contains_key(*name), "{name}");
+        }
+    }
+
     /// A misspelled name would silently cost its function the pushdown.
     #[test]
     fn every_function_postgres_is_given_is_a_datafusion_function() {
@@ -2394,7 +2867,7 @@ mod tests {
             .order_by(vec![col("i").sort(false, true)])
             .build()
             .expect("ordered sum");
-        let lag_respecting_nulls = lag(col("i"), None, None)
+        let lag_respecting_nulls = lag(col("i"), Some(1), None)
             .order_by(vec![col("g").sort(true, false)])
             .build()
             .expect("lag respecting nulls");
@@ -2475,8 +2948,8 @@ mod tests {
             first_value, lag, last_value, lead, nth_value,
         };
         [
-            lag(col("i"), None, None),
-            lead(col("i"), None, None),
+            lag(col("i"), Some(1), None),
+            lead(col("i"), Some(1), None),
             first_value(col("i")),
             last_value(col("i")),
             nth_value(col("i"), 2),
