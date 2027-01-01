@@ -307,15 +307,14 @@ steps:
   - assert-log: { count: { 'already registered under': 1 } }
     eventually: 20s
     only: two-accounts
-  # The other one loads, with the rows of its own account. `files` can add a row with id 4.
+  # The other one loads, with the rows of its own account. `files` can add (4, eve) to the first.
   - http: { path: /v1/sql, body: "SELECT min(table_name) AS loaded, count(*) AS n FROM information_schema.tables WHERE table_name IN ('first', 'second')" }
     expect: { json: [{ pointer: /0/n, equals: 1 }] }
     capture: { loaded: /0/loaded }
     eventually: 20s
     only: two-accounts
-  - http: { path: /v1/sql, body: "SELECT '${captured.loaded}' AS loaded, string_agg(concat(id, \"Name\"), ',' ORDER BY id) AS found FROM ${captured.loaded} WHERE id <> 4" }
-    expect: { body-matches: '"first","found":"1ann,2bob,3cat"|"second","found":"8eve"' }
-    eventually: 20s
+  - http: { path: /v1/sql, body: "SELECT '${captured.loaded}' AS loaded, string_agg(concat(id, \"Name\"), ',' ORDER BY id) AS found FROM ${captured.loaded}" }
+    expect: { body-matches: '"first","found":"1ann,2bob,3cat(,4eve)?"|"second","found":"8eve"' }
     only: two-accounts
   - query: SELECT content FROM text_first
     expect: { rows: [[first account]] }
