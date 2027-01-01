@@ -1,0 +1,69 @@
+name: reload-shared-acceleration-folder
+duration: 5s
+description: >
+  `sales.orders` and `sales_orders` keep their Cayenne files in one folder,
+  `.spice/data/sales_orders/`. Editing one while `spiced` runs, or restarting,
+  recreates its acceleration and leaves the other's rows readable.
+
+sources:
+  lake: { kind: files }
+
+variants:
+  plain: {}
+  partitioned: { datasets: { '*': { acceleration: { partition_by: ['bucket(2, id)'] } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: reload-shared-acceleration-folder
+  runtime: { caching: { sql_results: { enabled: false } } }
+  datasets:
+    - from: 'file:${sources.lake.path}/a.csv'
+      name: sales.orders
+      params: { file_format: csv }
+      # Every row goes to a data file, none into the metastore.
+      acceleration: &acceleration { enabled: true, engine: cayenne, mode: file_create, refresh_mode: full, params: { cayenne_inline_max_rows: '0' } }
+    - { from: 'file:${sources.lake.path}/b.csv', name: sales_orders, params: { file_format: csv }, acceleration: *acceleration }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      lake: |
+        a.csv: "id,v\n1,a1\n2,a2\n"
+        b.csv: "id,v\n10,b10\n"
+        c.csv: "id,v\n20,c20\n"
+        d.csv: "id,v\n30,d30\n31,d31\n"
+  - start: {}
+  # Counted, not read: rows read once are served from memory, so a read here
+  # would hide that their file is gone.
+  - query: SELECT count(*) AS n FROM sales.orders
+    expect: { rows: [['2']] }
+  - query: SELECT count(*) AS n FROM sales_orders
+    expect: { rows: [['1']] }
+
+  - edit-spicepod:
+      datasets: { sales_orders: { from: 'file:${sources.lake.path}/c.csv' } }
+  - query: SELECT max(id) AS id FROM sales_orders
+    expect: { rows: [['20']] }
+    eventually: 20s
+  - query: SELECT id, v FROM sales.orders ORDER BY id
+    expect: { rows: [['1', a1], ['2', a2]] }
+
+  # The other way round.
+  - edit-spicepod:
+      datasets: { sales.orders: { from: 'file:${sources.lake.path}/d.csv' } }
+  - query: SELECT id, v FROM sales.orders ORDER BY id
+    expect: { rows: [['30', d30], ['31', d31]] }
+    eventually: 20s
+  - query: SELECT id, v FROM sales_orders
+    expect: { rows: [['20', c20]] }
+
+  - restart: {}
+  - query: SELECT id, v FROM sales.orders ORDER BY id
+    expect: { rows: [['30', d30], ['31', d31]] }
+    eventually: 20s
+  - query: SELECT id, v FROM sales_orders
+    expect: { rows: [['20', c20]] }
+    eventually: 20s
