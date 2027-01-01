@@ -123,6 +123,8 @@ steps:
     eventually: 60s
   - assert-status: { dataset: loaded, status: Error, message-contains: 'Unsupported type action is not enabled' }
     eventually: 60s
+  - http: { path: '/v1/datasets?status=true' }
+    expect: { status: 200, body-lacks: ['Not served'] }
   - assert-files: { unchanged-since: loaded }
     only: [file, file_create]
   - query: SELECT * FROM loaded ORDER BY id

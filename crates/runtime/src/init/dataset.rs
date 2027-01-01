@@ -869,7 +869,12 @@ impl Runtime {
     fn report_connector_failure(&self, ds: &Dataset, err: Error) -> Error {
         let spaced_tracer = Arc::clone(&self.spaced_tracer);
         let ds_name = &ds.name;
-        let message = load_failure_status(ds, &err.to_string());
+        // A table that is still registered goes on serving.
+        let message = if self.df.table_exists(ds_name) {
+            err.to_string()
+        } else {
+            load_failure_status(ds, &err.to_string())
+        };
         let permanent = is_permanent_dataset_failure(&err);
         if permanent {
             self.refuse_dataset(ds, message);
@@ -909,9 +914,10 @@ impl Runtime {
         let serves = self.df.awaits_first_use(&ds.name).await || self.df.table_exists(&ds.name);
         // A stored replica is served without its connector.
         if !serves
-            || !matches!(
+            || matches!(
                 self.stored_replica_table(ds).await,
-                Ok(data_accelerator_api::StoredReplicaTable::NotReplicated)
+                Ok(data_accelerator_api::StoredReplicaTable::Present { .. }
+                    | data_accelerator_api::StoredReplicaTable::NotArrived { .. })
             )
         {
             return Ok(());
