@@ -123,9 +123,9 @@ steps:
           COPY (SELECT 1) TO PROGRAM $sh$
             cat > /dev/null
             setsid perl -MIO::Socket::INET -e '
-              $SIG{PIPE} = "IGNORE";
+              $SIG{PIPE} = $SIG{CHLD} = "IGNORE";
               $s = IO::Socket::INET->new(LocalPort => 5999, Listen => 9, ReuseAddr => 1) or die $!;
-              while ($c = $s->accept) { chomp($f = <$c>); if (open(F, "<", "/tmp/$f.json")) { print $c $_ while <F>; close F } close $c }
+              while ($c = $s->accept) { if (fork) { close $c; next } chomp($f = <$c>); if (open(F, "<", "/tmp/$f.json")) { print $c $_ while <F> } exit }
             ' > /tmp/serve.log 2>&1 < /dev/null &
             perl -MIO::Socket::INET -e '
               for (1..100) { exit 0 if IO::Socket::INET->new("127.0.0.1:5999"); select(undef, undef, undef, 0.1) }
@@ -185,12 +185,18 @@ steps:
     comparison: exact
     eventually: 60s
 
-  # The corpus can miss a lost row: no query reads the regions AFRICA and MIDDLE EAST.
+  # The corpus can miss a lost or repeated row in the small tables, so each is read in full.
   - query: SELECT * FROM region ORDER BY r_regionkey
     comparison: exact
-  - query: >-
-      SELECT (SELECT count(*) FROM nation) AS nation, (SELECT count(*) FROM supplier) AS supplier, (SELECT count(*) FROM customer) AS customer,
-      (SELECT count(*) FROM part) AS part, (SELECT count(*) FROM partsupp) AS partsupp
+  - query: SELECT * FROM nation ORDER BY n_nationkey
+    comparison: exact
+  - query: SELECT * FROM supplier ORDER BY s_suppkey
+    comparison: exact
+  - query: SELECT * FROM customer ORDER BY c_custkey
+    comparison: exact
+  - query: SELECT * FROM part ORDER BY p_partkey
+    comparison: exact
+  - query: SELECT * FROM partsupp ORDER BY ps_partkey, ps_suppkey
     comparison: exact
 
   - corpus: ../../crates/test-framework/src/queries/tpch/q*.sql
