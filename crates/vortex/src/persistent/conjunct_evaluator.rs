@@ -57,6 +57,7 @@ use crate::convert::schema::calculate_physical_schema;
 use crate::persistent::opener::NaturalSplits;
 use crate::persistent::opener::bound_conjuncts;
 use crate::persistent::opener::contains_dynamic_filter;
+use crate::persistent::opener::full_file_splits;
 use crate::persistent::opener::natural_split_ranges_for_file;
 use crate::persistent::opener::open_vortex_file;
 use crate::persistent::opener::shared_layout_reader;
@@ -472,9 +473,10 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
         let bound: Arc<[BoundExpression]> = bound_conjuncts(&predicate).into();
         let splits = natural_split_ranges_for_file(&self.natural_split_ranges, &self.file, || {
             // The predicate is the only expression evaluated here. The default projection reads every field.
-            ScanBuilder::new(self.session.clone(), Arc::clone(&layout_reader))
-                .with_projection(predicate)
-                .full_file_splits()
+            full_file_splits(
+                ScanBuilder::new(self.session.clone(), Arc::clone(&layout_reader))
+                    .with_projection(predicate),
+            )
         })?;
 
         // Every natural split of the file, evaluated on the session's runtime as

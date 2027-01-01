@@ -70,6 +70,7 @@ use vortex::layout::LayoutReader;
 use vortex::layout::layouts::FilterArrayPin;
 use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::layout::scan::scan_builder::ScanBuilder;
+use vortex::layout::scan::split_by::{DEFAULT_MAX_SPLIT_ROWS, SplitBy};
 use vortex::mask::Mask;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
@@ -694,25 +695,28 @@ impl FileOpener for VortexOpener {
                 )
                 .map_err(|e| exec_datafusion_err!("Failed to create Vortex point read: {e}"))?
             } else {
-                let (row_range, splits) = if let Some(byte_range) = byte_range {
-                    let splits = natural_split_ranges_for_file(&natural_split_ranges, &file, || {
+                let file_splits = || {
+                    full_file_splits(
                         ScanBuilder::new(session.clone(), Arc::clone(&layout_reader))
                             .with_projection(bound_scan_projection.clone())
-                            .with_some_filter(filter.clone())
-                            .full_file_splits()
-                    })?;
+                            .with_some_filter(filter.clone()),
+                    )
+                };
+                let (row_range, row_boundaries) = if let Some(byte_range) = byte_range {
+                    let splits =
+                        natural_split_ranges_for_file(&natural_split_ranges, &file, file_splits)?;
                     let Some(rows) = split_aligned_row_range(byte_range, &splits) else {
                         return Ok(stream::empty().boxed());
                     };
-                    (Some(rows), Some(splits))
+                    (Some(rows), Some(Arc::clone(&splits.row_boundaries)))
                 } else {
                     // A whole file needs no alignment, but its evaluator may already have walked the layout.
-                    let splits = conjunct_evaluator.as_ref().and_then(|_| {
+                    let row_boundaries = conjunct_evaluator.as_ref().and_then(|_| {
                         natural_split_ranges
                             .get(&file.object_meta.location)
-                            .map(|entry| Arc::clone(entry.value()))
+                            .map(|entry| Arc::clone(&entry.value().row_boundaries))
                     });
-                    (None, splits)
+                    (None, row_boundaries)
                 };
 
                 // Drop a split whose zones cannot satisfy the filter before the scan is
@@ -749,6 +753,22 @@ impl FileOpener for VortexOpener {
                     }
                 }
 
+                // Rows that fit one batch cannot share their memory with a second one, and
+                // Vortex can find the few rows a plan names without walking the layout.
+                let one_batch = |plan: &VortexAccessPlan| {
+                    plan.named_rows().is_some_and(|rows| rows <= batch_size as u64)
+                };
+                let one_batch = planned_access_plan.is_some_and(one_batch)
+                    || runtime_access_plan.as_deref().is_some_and(one_batch);
+                let row_boundaries = if row_boundaries.is_none() && !one_batch {
+                    let splits = file_splits().map_err(|e| {
+                        exec_datafusion_err!("Failed to compute Vortex natural splits: {e}")
+                    })?;
+                    Some(splits.into())
+                } else {
+                    row_boundaries
+                };
+
                 // Built after the filter so we know whether there is one: a filtered scan
                 // discards splits whose mask comes back empty, and deferring projection setup
                 // keeps those splits from registering reads for the output columns. An
@@ -780,9 +800,8 @@ impl FileOpener for VortexOpener {
                 if let Some(row_range) = row_range {
                     scan_builder = scan_builder.with_row_range(row_range);
                 }
-                if let Some(splits) = splits {
-                    scan_builder = scan_builder
-                        .with_natural_splits(Arc::clone(&splits.row_boundaries));
+                if let Some(row_boundaries) = row_boundaries {
+                    scan_builder = scan_builder.with_natural_splits(row_boundaries);
                 }
 
                 // `DataFusion` pushes a limit into this scan only when no filter is left above
@@ -1318,6 +1337,24 @@ impl NaturalSplits {
             assignment_bytes,
         }
     }
+}
+
+/// Where `scan` cuts the file into the rows it decodes at once: at every chunk boundary, and
+/// at most [`DEFAULT_MAX_SPLIT_ROWS`] rows apart.
+///
+/// The default of Vortex also joins a short run of rows to the one before it. Such a run is
+/// decoded as one and handed out as several batches that share its buffers, and an operator
+/// that holds one of them reserves the memory of all.
+pub(super) fn full_file_splits<A: 'static + Send>(scan: ScanBuilder<A>) -> VortexResult<Vec<u64>> {
+    let chunks = scan.with_split_by(SplitBy::Layout).full_file_splits()?;
+    let starts = chunks.array_windows().flat_map(|&[start, end]| {
+        let parts = (end - start).div_ceil(DEFAULT_MAX_SPLIT_ROWS);
+        let rows = (end - start).div_ceil(parts);
+        (0..parts)
+            .map(move |part| start + part * rows)
+            .take_while(move |&row| row < end)
+    });
+    Ok(starts.chain(chunks.last().copied()).collect())
 }
 
 // The first opener or conjunct evaluator chooses the fields. Every partition must use its
