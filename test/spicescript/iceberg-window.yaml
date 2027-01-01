@@ -1,0 +1,136 @@
+name: iceberg-window
+duration: 7s
+description: >
+  Full and append refreshes keep rows inside an Iceberg time window.
+  SQL and refresh_sql keep the first microsecond after a nanosecond bound.
+
+sources:
+  ice: { kind: iceberg }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: iceberg-window
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/visits'
+      name: visits
+      params: ${sources.ice.params}
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/visits'
+      name: full_day
+      params: ${sources.ice.params}
+      time_column: seen
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_data_window: 1d }
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/visits'
+      name: full_ns
+      params: ${sources.ice.params}
+      time_column: seen
+      time_format: timestamptz
+      # Offset a day by 500 ns so a microsecond clock also exercises the cast.
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_data_window: 86400.0000005s }
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/visits'
+      name: append_ns
+      params: ${sources.ice.params}
+      time_column: seen
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_data_window: 86400.0000005s }
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/visits'
+      name: sql_implicit
+      params: ${sources.ice.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_sql: >-
+          SELECT * FROM sql_implicit WHERE seen >= arrow_cast('2024-01-01T00:00:00.000000500Z', 'Timestamp(Nanosecond, Some("UTC"))')
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/visits'
+      name: sql_explicit
+      params: ${sources.ice.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_sql: >-
+          SELECT * FROM sql_explicit WHERE arrow_cast(seen, 'Timestamp(Nanosecond, Some("UTC"))')
+            >= arrow_cast('2024-01-01T00:00:00.000000500Z', 'Timestamp(Nanosecond, Some("UTC"))')
+
+defaults:
+  expect: { oracle: ice }
+  query-timeout: 30s
+
+steps:
+  - source-exec:
+      ice: |
+        CREATE TABLE visits (id BIGINT, seen TIMESTAMPTZ);
+        INSERT INTO visits VALUES
+          (1, TIMESTAMPTZ '2024-01-01 00:00:00+00'),
+          (2, TIMESTAMPTZ '2024-01-01 00:00:00.000001+00'),
+          (3, CURRENT_TIMESTAMP);
+  - start: {}
+  - http: { path: '/v1/ready' }
+    expect: { status: 200 }
+  - query: SELECT id FROM visits ORDER BY id
+  - query: SELECT id FROM full_day ORDER BY id
+    oracle-sql: SELECT id FROM visits WHERE seen >= now() - INTERVAL '1 day' ORDER BY id
+  - query: SELECT id FROM full_ns ORDER BY id
+    oracle-sql: SELECT id FROM visits WHERE seen >= now() - INTERVAL '1 day' ORDER BY id
+  - query: SELECT id FROM append_ns ORDER BY id
+    oracle-sql: SELECT id FROM visits WHERE seen >= now() - INTERVAL '1 day' ORDER BY id
+  # With microsecond data, the first instant after midnight is 1 µs later.
+  - query: SELECT id FROM sql_implicit ORDER BY id
+    oracle-sql: SELECT id FROM visits WHERE seen > TIMESTAMPTZ '2024-01-01 00:00:00+00' ORDER BY id
+  - query: SELECT id FROM sql_explicit ORDER BY id
+    oracle-sql: SELECT id FROM visits WHERE seen > TIMESTAMPTZ '2024-01-01 00:00:00+00' ORDER BY id
+  - query: |
+      SELECT id FROM visits WHERE seen >= arrow_cast('2024-01-01T00:00:00.000001000Z', 'Timestamp(Nanosecond, Some("UTC"))')
+      ORDER BY id
+    expect: { rows: [[2], [3]] }
+  - query: |
+      SELECT id FROM visits WHERE seen >= arrow_cast('2024-01-01T00:00:00.000000500Z', 'Timestamp(Nanosecond, Some("UTC"))')
+      ORDER BY id
+    expect: { rows: [[2], [3]] }
+  - query: |
+      SELECT id FROM visits WHERE seen >= arrow_cast('2024-01-01T00:00:00.000000500Z', 'Timestamp(Nanosecond, Some("+00:00"))')
+      ORDER BY id
+    expect: { rows: [[2], [3]] }
+  - query: |
+      SELECT id FROM visits WHERE seen < arrow_cast('2024-01-01T00:00:00.000000500Z', 'Timestamp(Nanosecond, Some("UTC"))')
+      ORDER BY id
+    expect: { rows: [[1]] }
+  - query: |
+      SELECT id FROM visits WHERE arrow_cast(seen, 'Timestamp(Nanosecond, Some("UTC"))')
+        >= arrow_cast('2024-01-01T00:00:00.000001000Z', 'Timestamp(Nanosecond, Some("UTC"))')
+      ORDER BY id
+    expect: { rows: [[2], [3]] }
+  - query: |
+      SELECT id FROM visits WHERE arrow_cast(seen, 'Timestamp(Nanosecond, Some("UTC"))')
+        >= arrow_cast('2024-01-01T00:00:00.000000500Z', 'Timestamp(Nanosecond, Some("UTC"))')
+      ORDER BY id
+    expect: { rows: [[2], [3]] }
+  - query: |
+      SELECT id FROM visits WHERE arrow_cast(seen, 'Timestamp(Nanosecond, Some("UTC"))')
+        >= arrow_cast('2024-01-01T00:00:00.000000500Z', 'Timestamp(Nanosecond, Some("+00:00"))')
+      ORDER BY id
+    expect: { rows: [[2], [3]] }
+  - query: |
+      SELECT id FROM visits WHERE arrow_cast(seen, 'Timestamp(Nanosecond, Some("UTC"))')
+        < arrow_cast('2024-01-01T00:00:00.000000500Z', 'Timestamp(Nanosecond, Some("UTC"))')
+      ORDER BY id
+    expect: { rows: [[1]] }
+  - query: SELECT id FROM visits WHERE seen >= now() - INTERVAL '1 hour' ORDER BY id
+    expect: { rows: [[3]] }
+  - query: SELECT id FROM visits WHERE seen >= to_timestamp_nanos(1704067200000000500) ORDER BY id
+    expect: { rows: [[2], [3]] }
+  - refresh: full_ns
+  - query: SELECT id FROM full_ns ORDER BY id
+    oracle-sql: SELECT id FROM visits WHERE seen >= now() - INTERVAL '1 day' ORDER BY id
+  - source-exec:
+      ice: INSERT INTO visits VALUES (4, CURRENT_TIMESTAMP + INTERVAL '1 minute')
+  - refresh: append_ns
+  - query: SELECT id FROM append_ns ORDER BY id
+    oracle-sql: SELECT id FROM visits WHERE seen >= now() - INTERVAL '1 day' ORDER BY id

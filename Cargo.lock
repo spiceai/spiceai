@@ -10853,7 +10853,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=1856753a530ca5fa5ec5b89e4a015630a22b4830#1856753a530ca5fa5ec5b89e4a015630a22b4830"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -10912,7 +10912,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-glue"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=1856753a530ca5fa5ec5b89e4a015630a22b4830#1856753a530ca5fa5ec5b89e4a015630a22b4830"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10927,7 +10927,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=1856753a530ca5fa5ec5b89e4a015630a22b4830#1856753a530ca5fa5ec5b89e4a015630a22b4830"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -10950,7 +10950,7 @@ dependencies = [
 [[package]]
 name = "iceberg-datafusion"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=1856753a530ca5fa5ec5b89e4a015630a22b4830#1856753a530ca5fa5ec5b89e4a015630a22b4830"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10966,7 +10966,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=1856753a530ca5fa5ec5b89e4a015630a22b4830#1856753a530ca5fa5ec5b89e4a015630a22b4830"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10976,7 +10976,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=1856753a530ca5fa5ec5b89e4a015630a22b4830#1856753a530ca5fa5ec5b89e4a015630a22b4830"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10995,7 +10995,7 @@ dependencies = [
 [[package]]
 name = "iceberg_test_utils"
 version = "0.11.0"
-source = "git+https://github.com/spiceai/iceberg-rust.git?rev=f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad#f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad"
+source = "git+https://github.com/spiceai/iceberg-rust.git?rev=1856753a530ca5fa5ec5b89e4a015630a22b4830#1856753a530ca5fa5ec5b89e4a015630a22b4830"
 dependencies = [
  "iceberg",
  "tracing-subscriber",
