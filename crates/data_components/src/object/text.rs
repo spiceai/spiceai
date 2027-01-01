@@ -117,29 +117,26 @@ impl ObjectStoreTextTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Vec<ObjectMeta>> {
-        let mut object_stream = self
-            .ctx
-            .store
-            .list(self.ctx.prefix.clone().map(Path::from).as_ref())
-            .chunks(128);
+        // One at a time with a limit, so an error after the last row it wants fails no query.
+        // Filters are evaluated once per chunk, which is too slow for single objects.
+        let chunk = if limit.is_some() && filters.is_empty() {
+            1
+        } else {
+            128
+        };
+        let mut object_stream = self.ctx.list().ready_chunks(chunk);
 
         let mut all_metas = Vec::new();
 
-        while let Some(items) = object_stream.next().await {
-            if limit.is_some_and(|l| all_metas.len() >= l) {
-                break;
-            }
-
+        while limit.is_none_or(|limit| all_metas.len() < limit)
+            && let Some(items) = object_stream.next().await
+        {
             let metas = items
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| DataFusionError::Execution(format!("{e}")))?;
 
-            let filtered = filter_object_meta(filters, &metas)?
-                .into_iter()
-                .filter(|meta| self.ctx.filename_in_scan(meta))
-                .collect::<Vec<_>>();
-            all_metas.extend(filtered);
+            all_metas.extend(filter_object_meta(filters, &metas)?);
         }
 
         Ok(all_metas)

@@ -43,7 +43,7 @@ use datafusion::{
 
 use futures::Stream;
 use futures::StreamExt;
-use object_store::{ObjectMeta, ObjectStore, path::Path};
+use object_store::{ObjectMeta, ObjectStore};
 
 use super::ObjectStoreContext;
 use url::Url;
@@ -216,6 +216,7 @@ impl TableProvider for ObjectStoreMetadataTable {
         let projected_schema = project_schema(&self.schema(), projection)?;
         Ok(Arc::new(ObjectStoreMetadataExec::new(
             projected_schema,
+            projection.map(<[usize]>::to_vec),
             filters,
             limit,
             self.ctx.clone(),
@@ -235,6 +236,7 @@ impl TableProvider for ObjectStoreMetadataTable {
 
 pub struct ObjectStoreMetadataExec {
     projected_schema: SchemaRef,
+    projection: Option<Vec<usize>>,
     _filters: Vec<Expr>,
     limit: Option<usize>,
     properties: Arc<PlanProperties>,
@@ -301,7 +303,7 @@ impl ExecutionPlan for ObjectStoreMetadataExec {
     ) -> DataFusionResult<SendableRecordBatchStream> {
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
-            to_sendable_stream(self.ctx.clone(), self.limit), // TODO get prefix from filters
+            to_sendable_stream(self.ctx.clone(), self.projection.clone(), self.limit), // TODO get prefix from filters
         )))
     }
 }
@@ -309,12 +311,14 @@ impl ExecutionPlan for ObjectStoreMetadataExec {
 impl ObjectStoreMetadataExec {
     pub(crate) fn new(
         projected_schema: SchemaRef,
+        projection: Option<Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
         ctx: ObjectStoreContext,
     ) -> Self {
         Self {
             projected_schema: Arc::clone(&projected_schema),
+            projection,
             _filters: filters.to_vec(),
             limit,
             properties: Arc::new(PlanProperties::new(
@@ -330,20 +334,23 @@ impl ObjectStoreMetadataExec {
 
 fn to_sendable_stream(
     ctx: ObjectStoreContext,
+    projection: Option<Vec<usize>>,
     limit: Option<usize>,
 ) -> impl Stream<Item = DataFusionResult<RecordBatch>> + 'static {
     stream! {
-        let mut object_stream = ctx.store.list(ctx.prefix.clone().map(Path::from).as_ref());
+        let mut object_stream = ctx.list();
         let mut count = 0;
 
         while let Some(item) = object_stream.next().await {
             match item {
                 Ok(object_meta) => {
-
-                    if !ctx.filename_in_scan(&object_meta) {
-                    continue;
-                    }
-                    match ObjectStoreMetadataTable::to_record_batch(&[object_meta]) {
+                    let batch = ObjectStoreMetadataTable::to_record_batch(&[object_meta]).and_then(
+                        |batch| match &projection {
+                            Some(columns) => batch.project(columns),
+                            None => Ok(batch),
+                        },
+                    );
+                    match batch {
                         Ok(batch) => {
                             let n = batch.num_rows();
                             yield Ok(batch);
