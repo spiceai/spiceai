@@ -3166,6 +3166,62 @@ async fn the_writer_and_two_instances_merge_different_files_at_once() {
     assert_eq!(trio.outcomes(), [CompactionOutcome::Committed; 3]);
 }
 
+/// A merge the writer runs beside other instances and loses to a delete runs again with
+/// no further write or request (#18475).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_writers_share_lost_to_a_delete_is_retried() {
+    let mut trio = Trio::with_batches("small_files_share_lost", 8).await;
+    assert!(
+        trio.hand_out_within(Some(1)).await.is_none(),
+        "an instance asks, with room for no file"
+    );
+    let table = Arc::clone(&trio.writer.table);
+    assert!(table.other_instances_merge_small_files());
+    // The appends' maintenance would run a pass of its own.
+    let drained = table.flush_pending_maintenance().await;
+    drained.expect("drain the appends' maintenance");
+    table
+        .manifest_rebuild_pending
+        .store(false, Ordering::Release);
+    let seeded = trio.files().await;
+    *table.test_subset_rewrite_pre_scan_hook.lock() = Some(Box::new({
+        let (ctx, name) = (trio.writer.ctx.clone(), trio.name);
+        move || {
+            Box::pin(async move {
+                let delete = format!("DELETE FROM {name} WHERE id % 10 = 0");
+                let delete = ctx.sql(&delete).await.expect("plan the delete");
+                delete.collect().await.expect("delete");
+            })
+        }
+    }));
+    trio.expected.retain(|(id, _)| id % 10 != 0);
+    table
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_IDLE, Ordering::SeqCst);
+    let committed = table.compact_current_snapshot_small_files().await;
+    assert!(!committed.expect("a pass"), "the delete aborts the merge");
+    let mut outcomes = trio.outcomes();
+    let ran = tokio::time::timeout(Duration::from_secs(10), async {
+        while outcomes.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            outcomes.extend(trio.outcomes());
+        }
+    });
+    ran.await.expect("a merge follows the lost one");
+    assert_eq!(
+        outcomes,
+        [
+            CompactionOutcome::AbortedConcurrentChange,
+            CompactionOutcome::Committed
+        ]
+    );
+    assert!(
+        trio.files().await.is_disjoint(&seeded),
+        "it merged the files"
+    );
+    trio.assert_rows().await;
+}
+
 /// A delete the instance reads with the files is applied; the merged files do
 /// not hold its rows, and its vectors go with the inputs.
 #[tokio::test(flavor = "multi_thread")]

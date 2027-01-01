@@ -33715,6 +33715,22 @@ impl CayenneTableProvider {
             .store(true, Ordering::Release);
     }
 
+    /// How long after a small-file pass that ran for `ran` the next one is due, if it
+    /// asked for one or `lost` to a concurrent change.
+    fn next_small_file_pass(&self, committed: bool, lost: bool, ran: Duration) -> Option<Duration> {
+        let in_a_row = &self.lost_small_file_pass.in_a_row;
+        if committed {
+            in_a_row.store(0, Ordering::Release);
+        }
+        if self.small_file_pass_follows.swap(false, Ordering::AcqRel) {
+            return Some(Duration::ZERO);
+        }
+        lost.then(|| {
+            let in_a_row = in_a_row.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+            LostSmallFilePass::delay(in_a_row, ran)
+        })
+    }
+
     /// Schedule the write-driven pass after `delay`, unless one already waits.
     /// Closing maintenance ends the wait. The drain does not wait for it: it
     /// only claims a pass, which the drain does wait for.
@@ -33779,22 +33795,13 @@ impl CayenneTableProvider {
         // asks for none. Taken while the lock is held, so the signal is this pass's
         // own.
         let lost = self.lost_small_file_pass.lost.swap(false, Ordering::AcqRel);
-        if matches!(outcome, Ok(true)) {
-            self.lost_small_file_pass
-                .in_a_row
-                .store(0, Ordering::Release);
-        }
-        if outcome.is_ok() && self.small_file_pass_follows.swap(false, Ordering::AcqRel) {
-            drop(compaction_guard);
-            self.schedule_post_write_compaction();
-        } else if lost && outcome.is_ok() {
-            let in_a_row = self
-                .lost_small_file_pass
-                .in_a_row
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
-            drop(compaction_guard);
-            self.schedule_lost_pass_retry(LostSmallFilePass::delay(in_a_row, started.elapsed()));
+        let next = match outcome {
+            Ok(committed) => self.next_small_file_pass(committed, lost, started.elapsed()),
+            Err(_) => None,
+        };
+        drop(compaction_guard);
+        if let Some(delay) = next {
+            self.schedule_lost_pass_retry(delay);
         }
         outcome
     }

@@ -410,12 +410,15 @@ impl CayenneTableProvider {
         track(*ended.as_ref().unwrap_or(&CompactionOutcome::Failed));
         drop(own);
         let outcome = ended?;
-        if self.small_file_pass_follows.swap(false, Ordering::AcqRel) {
-            self.schedule_post_write_compaction();
+        let committed = outcome == CompactionOutcome::Committed;
+        let lost = self.lost_small_file_pass.lost.swap(false, Ordering::AcqRel)
+            || outcome == CompactionOutcome::AbortedConcurrentChange;
+        if let Some(delay) = self.next_small_file_pass(committed, lost, started.elapsed()) {
+            self.schedule_lost_pass_retry(delay);
         }
         Ok(match outcome {
             CompactionOutcome::DeclinedNotConfigured => None,
-            outcome => Some(outcome == CompactionOutcome::Committed),
+            _ => Some(committed),
         })
     }
 
