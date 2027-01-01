@@ -1,0 +1,64 @@
+name: otlp-ingest-wal-cursor-lock
+duration: 5s
+description: >
+  A writer that finds the ingest cursor locked retries without delivering
+  replay callbacks twice, then reads each acknowledged export exactly once.
+sources:
+  state: { kind: files, shared: true }
+  disk: { kind: sqlite }
+variants:
+  writer:
+    env:
+      SPICE_TEST_STAGED_INGEST_HOOK: enabled
+      SPICE_TEST_STAGED_BATCH_PAUSE: 'before_publish:1:5'
+      SPICED_LOG: 'info,runtime::otlp_staging=debug'
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-ingest-wal-cursor-lock
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - start: {}
+    only: writer
+  - background: { id: held, otlp-logs: { exports: 1, records: 2 } }
+    only: writer
+  - stop-background: held
+    only: writer
+  - assert-log: { contains: "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish" }
+    eventually: 5s
+    only: writer
+  - kill-spiced: {}
+    only: writer
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/hold-otlp-ingest-cursor.py start '${sources.state.path}'"
+    only: writer
+  - start: { ready: false }
+    only: writer
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/hold-otlp-ingest-cursor.py wait-failed-claim '${sources.state.path}'"
+    only: writer
+  - query: SELECT count(*) FROM otel_logs
+    expect-error: 'has not been recovered'
+    only: writer
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/hold-otlp-ingest-cursor.py release '${sources.state.path}'"
+    only: writer
+  - wait-ready: { timeout: 10s }
+    only: writer
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1']] }
+    only: writer
+    consistently: 8s
+  - query: SELECT count(*), count(DISTINCT body) FROM otel_logs
+    expect: { rows: [[2, 2]] }
+    only: writer

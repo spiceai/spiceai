@@ -1,0 +1,86 @@
+name: cayenne-idle-update-compaction
+duration: 39s
+description: >
+  After one UPDATE, the original rows and their replacements occupy too few
+  protected snapshots for a count-based merge. Periodic maintenance must
+  prune the key deletion index without waiting for another write. Compare
+  every row, including untouched rows and NULLs, with PostgreSQL.
+sources:
+  src: { kind: postgres }
+variants:
+  sqlite: { datasets: { orders: { acceleration: { params: { cayenne_metastore: sqlite } } } } }
+  cayenne-file-object-native: cayenne-file-object-native
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-idle-update-compaction
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      access: read_write
+      time_column: OrderId
+      time_format: unix_millis
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_check_interval: 1h
+        write_mode: acceleration
+        primary_key: OrderId
+        params:
+          cayenne_deletion_mode: key
+          cayenne_inline_max_rows: '0'
+          cayenne_compaction_background_interval_ms: '1000'
+          cayenne_compaction_trigger_protected_snapshots: '8'
+          cayenne_compaction_trigger_snapshot_age_ms: '10000'
+          cayenne_bake_deletion_index_trigger: '1'
+defaults:
+  expect: { oracle: src }
+steps:
+  - source-exec:
+      src: CREATE TABLE orders ("OrderId" bigint PRIMARY KEY, v bigint);
+  - start: {}
+  - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", CAST(value AS BIGINT) AS v FROM generate_series(1, 3000)'
+  - source-exec:
+      src: INSERT INTO orders SELECT g, g FROM generate_series(1, 3000) g;
+  - query: SELECT count(*), sum("OrderId") FROM orders
+  - mark-metrics: loaded
+  - spice-exec: 'UPDATE orders SET v = NULL WHERE "OrderId" BETWEEN 501 AND 2500'
+  - source-exec:
+      src: UPDATE orders SET v = NULL WHERE "OrderId" BETWEEN 501 AND 2500;
+  - query: SELECT "OrderId", v FROM orders ORDER BY "OrderId"
+  - wait-metric:
+      name: cayenne_deletion_index_len
+      labels: { table: orders }
+      above: 1999
+      timeout: 10s
+  # A compaction tick must first leave the recent snapshots alone.
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: orders, kind: bake, outcome: declined_no_candidates }
+      since: loaded
+      increases: true
+      timeout: 15s
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: orders, kind: bake, outcome: committed }
+      since: loaded
+      increased-at-most: 0
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: orders, kind: bake, outcome: committed }
+      since: loaded
+      increases: true
+      timeout: 30s
+  - wait-metric:
+      name: cayenne_deletion_index_len
+      labels: { table: orders }
+      below: 1
+      timeout: 10s
+  - query: SELECT "OrderId", v FROM orders ORDER BY "OrderId"
+  - restart: {}
+  - query: SELECT "OrderId", v FROM orders ORDER BY "OrderId"

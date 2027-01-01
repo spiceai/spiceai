@@ -128,6 +128,8 @@ impl ListingTableConnector for SFTP {
             vec!["port", "user", "pass", "client_timeout"],
         )));
 
+        listing::scope_dataset_store_url(&mut sftp_url, dataset, CONNECTOR_NAME)?;
+
         Ok(sftp_url)
     }
 }

@@ -201,9 +201,7 @@ impl FreshFileListingLayer {
 }
 
 fn redacted_listing_url(path: &ListingTableUrl) -> url::Url {
-    let mut redacted = <ListingTableUrl as AsRef<url::Url>>::as_ref(path).clone();
-    redacted.set_fragment(None);
-    redacted
+    runtime_object_store::registry::redacted_source_url(path.as_ref())
 }
 
 #[async_trait]
@@ -458,6 +456,11 @@ mod tests {
         );
         assert!(!display.contains('#'), "fragment remained in {display}");
         assert!(display.contains("s3://bucket/facts"), "{display}");
+        let scoped = ListingTableUrl::parse(
+            "s3+spice-5b2262617265222c2261225d-aa://bucket/facts/#key=fixture&secret=fixture-secret",
+        )
+        .expect("scoped URL");
+        assert_eq!(redacted_listing_url(&scoped).as_str(), "s3://bucket/facts/");
         assert!(
             <ListingTableUrl as AsRef<url::Url>>::as_ref(&path)
                 .fragment()
