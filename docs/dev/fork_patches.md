@@ -145,13 +145,8 @@ own section below — a count here would be one more thing to keep true by hand.
 
 `spiceai/spicebench` is also pinned as a git dependency but is not a fork — it is a
 Spice repository with no upstream, so nothing can drop a patch from it. It is excluded
-from the guard. So is `spiceai/spice-rs`, for the same reason. Both are pinned at a branch
-that only moves them to Arrow 60, and the guard does not check these two markers:
-
-- `spiceai/spice-rs` at `e4b7280ec01526e679e84a6ef0481ccb04ccdc64`, branch `sgrebnov/spiceai-60`
-  (TEMPORARY: fork PR to follow at finalization)
-- `spiceai/spicebench` at `fd65da90c436dc107669e62a7c3501c444d7729e`, branch `sgrebnov/arrow-60`
-  (TEMPORARY: fork PR to follow at finalization)
+from the guard. So is `spiceai/spice-rs`, for the same reason. Both are
+pinned at a commit on their `trunk`.
 
 `datafusion-functions-json` is no longer a fork. Its branch carried no Spice patch —
 only three upstream correctness fixes (upstream PRs #121, #124, #125) that had not
