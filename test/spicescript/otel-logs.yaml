@@ -1,18 +1,20 @@
 name: otel-logs
-duration: 3s
+duration: 2s
 tags: [macos-smoke]
 description: >
   A `from: otlp:logs` dataset stores OpenTelemetry logs posted to `/v1/logs` as
   OTLP JSON in Cayenne: a string body as is, a map body as JSON, an all-zero
   trace id as NULL, a record with no time at its observed time, and
-  `service.name` from the resource. A body that is not OTLP (`text/plain`) is
-  refused with 415 and stores nothing, and a traces export, which no dataset
-  stores, is refused with 501 naming the fix. The rows are served after a restart,
-  before any new export, whether the acceleration names `mode: file` or names no
-  mode: the acceleration is the only copy of the records, so it is stored in a
-  file either way. A second logs dataset with its acceleration disabled
-  fails to load with a message naming the fix, and so does a `sink` dataset
-  that still sets the retired `otlp_logs` param.
+  `service.name` from the resource. An OpenTelemetry event, a log record with
+  an event name, is stored with its name, its attributes and the span it
+  happened in, and a record that is not an event has no name. A body that is
+  not OTLP (`text/plain`) is refused with 415 and stores nothing, and a traces
+  export, which no dataset stores, is refused with 501 naming the fix. The rows
+  are served after a restart, before any new export, whether the acceleration
+  names `mode: file` or names no mode: the acceleration is the only copy of the
+  records, so it is stored in a file either way. A second logs dataset with
+  its acceleration disabled fails to load with a message naming the fix, and so
+  does a `sink` dataset that still sets the retired `otlp_logs` param.
 
 variants:
   mode-file: {}
@@ -50,7 +52,8 @@ steps:
         "scopeLogs":[{"scope":{"name":"app","version":"1.0"},"logRecords":[
         {"timeUnixNano":"1700000000000000000","observedTimeUnixNano":"1700000000500000000","severityNumber":9,"severityText":"INFO","body":{"stringValue":"order placed"},"traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174"},
         {"timeUnixNano":"1700000001000000000","severityNumber":13,"severityText":"WARN","body":{"kvlistValue":{"values":[{"key":"k","value":{"stringValue":"v"}}]}},"traceId":"00000000000000000000000000000000","spanId":"0000000000000000"},
-        {"observedTimeUnixNano":"1700000002000000000","severityNumber":17,"severityText":"ERROR","body":{"stringValue":"no time"}}
+        {"observedTimeUnixNano":"1700000002000000000","severityNumber":17,"severityText":"ERROR","body":{"stringValue":"no time"}},
+        {"timeUnixNano":"1700000003000000000","severityNumber":17,"severityText":"ERROR","eventName":"checkout.failed","body":{"stringValue":"payment declined"},"attributes":[{"key":"cart.id","value":{"stringValue":"7"}}],"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":"b7ad6b7169203331"}
         ]}]}]}
     expect: { status: 200 }
   # Not OTLP: refused, and nothing is stored.
@@ -79,7 +82,19 @@ steps:
         - [INFO, order placed, 5b8efff798038103d269b633813fc60c, eee19b7ec3c1b174, checkout, app, '1700000000000000000']
         - [WARN, '{"k":"v"}', null, null, checkout, app, '1700000001000000000']
         - [ERROR, no time, null, null, checkout, app, '1700000002000000000']
+        - [ERROR, payment declined, 0af7651916cd43dd8448eb211c80319c, b7ad6b7169203331, checkout, app, '1700000003000000000']
     eventually: 30s
+  # An event is a log record with an event name. Its name, attributes and span
+  # (not the first record's) are stored, and the three records that are not
+  # events have no name.
+  - query: >-
+      SELECT event_name, attributes, trace_id, span_id, CAST(timestamp AS BIGINT) AS ts
+      FROM otel_logs WHERE event_name IS NOT NULL
+    expect:
+      rows: &events
+        - [checkout.failed, '{"cart.id":"7"}', 0af7651916cd43dd8448eb211c80319c, b7ad6b7169203331, '1700000003000000000']
+  - query: SELECT count(*) FROM otel_logs WHERE event_name IS NULL
+    expect: { rows: [['3']] }
 
   # The stored rows are served after a restart, with no new export.
   - restart: {}
@@ -88,6 +103,10 @@ steps:
       CAST(timestamp AS BIGINT) AS ts
       FROM otel_logs ORDER BY timestamp
     expect: { rows: *logs }
+  - query: >-
+      SELECT event_name, attributes, trace_id, span_id, CAST(timestamp AS BIGINT) AS ts
+      FROM otel_logs WHERE event_name IS NOT NULL
+    expect: { rows: *events }
 
   # Only Cayenne stores logs: a logs dataset with acceleration disabled fails
   # to load, naming the fix, while the first one serves. A dataset that still
@@ -117,8 +136,8 @@ steps:
   - assert-status:
       dataset: otel_logs_param
       status: Error
-      message-contains: '`params.otlp_logs` is now `from: otlp:logs`. Use `from: otlp:logs`, `otlp:metrics` or `otlp:traces`. See: https://spiceai.org/docs/components/data-connectors/otlp'
+      message-contains: '`params.otlp_logs` is now `from: otlp:logs`. Use `from: otlp:logs`, `otlp:metrics`, `otlp:traces` or `otlp:profiles`. See: https://spiceai.org/docs/components/data-connectors/otlp'
     eventually: 30s
   - query: SELECT count(*) FROM otel_logs
-    expect: { rows: [['3']] }
+    expect: { rows: [['4']] }
     eventually: 30s

@@ -35,6 +35,8 @@ mod registry;
 mod slot;
 mod transactions;
 mod unit;
+#[cfg(test)]
+pub(crate) use registry::replayed_dataset_at;
 pub use registry::{
     CacheableFiles, CommittedFile, ObjectNativeCatalog, TableDeletionHolds, dataset_log_at,
     new_dataset_folder,
@@ -54,6 +56,9 @@ pub struct IndexRunFile<'a> {
     pub files: &'a [String],
     /// The run file's key, relative to the table's directory.
     pub run_key: &'a str,
+    /// The run file's size in bytes, for its retirement record when the run
+    /// is not registered; 0 when the caller does not know it.
+    pub size: u64,
 }
 
 /// One head log: a serial writer and its last acknowledged state. The catalog
@@ -94,11 +99,6 @@ struct Domain {
 struct OpenSummary {
     replayed: usize,
     lease: u64,
-}
-
-pub(crate) struct LocalTextSnapshot {
-    pub(crate) files: Vec<crate::metadata::SnapshotFile>,
-    pub(crate) runs: Vec<crate::metadata::IndexRunRecord>,
 }
 
 /// How this instance holds a log's head.
@@ -215,16 +215,25 @@ struct Unconfirmed {
     attempt: Option<object_store_occ::headlog::PreparedAttempt>,
 }
 
+/// Source of [`Inner::table_change_revision`] numbers: unique in this process,
+/// so a table's number never repeats across reads back or reopens.
+static NEXT_TABLE_CHANGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_table_change() -> u64 {
+    NEXT_TABLE_CHANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Inner {
     /// Shared with the state published for reads until the next change, which
     /// copies it first if it is still shared: a copy shares the state's
     /// collections, so it costs what the change touches, not the state's size.
     reader: Arc<DatasetStateReader>,
     head: Head,
-    /// Rises each time the committed state changes: a commit, records
-    /// followed from the writer, or the state read again. A table reloads
-    /// what it caches from the catalog when the revision differs from the one
-    /// it last loaded at (see [`crate::catalog::MetadataCatalog::follow_commits`]).
+    /// Rises when a change is buffered, records are followed from the writer, or
+    /// the state is read again. The commit of a buffered change does not raise it
+    /// again, so equal revisions can be of different committed states. A table
+    /// reloads what it caches from the catalog when the revision differs from the
+    /// one it last loaded at (see [`crate::catalog::MetadataCatalog::follow_commits`]).
     revision: u64,
     /// For the latest revisions a replica reached by following the writer,
     /// oldest first: the revision, and when the writer prepared the oldest
@@ -285,6 +294,9 @@ struct Inner {
     pending: Vec<Pending>,
     /// The changes the commit in flight carries, while the head writer is lent to it.
     in_flight: Option<group_commit::InFlight>,
+    /// The buffered changes whose scope lets them join a commit another flush
+    /// begins, by id, and until when ([`group_commit::Flush::Joining`]).
+    joining: std::collections::BTreeMap<u64, tokio::time::Instant>,
     /// The committed state, while [`Self::reader`] holds changes that have not
     /// committed yet; `None` when it holds none. Reads that readers share are
     /// served from it, so no reader sees a change before its commit.
@@ -293,6 +305,17 @@ struct Inner {
     outcomes: group_commit::BufferOutcomes,
     /// Commit every change when it is made, even inside a deferred scope.
     immediate: bool,
+    /// For each table, a number drawn from [`NEXT_TABLE_CHANGE`] when a change
+    /// to its rows, files or deletes last applied here
+    /// ([`Inner::table_change_revision`]).
+    table_changes: std::collections::HashMap<String, u64>,
+    /// Drawn when the state was last read back, so a table with no change
+    /// since then gets a number no earlier state had.
+    table_changes_base: u64,
+    /// While a one-change scope's task holds the state, the state without the
+    /// scope's held change, which [`Self::reader`] serves the scope instead;
+    /// put back when the lease drops, by a cancelled or panicking holder too.
+    held_base: Option<Arc<DatasetStateReader>>,
     /// Deletes the log's objects below its floor, off the commit path: at
     /// most one collection runs at a time, started after a checkpoint.
     collector: Arc<tokio::sync::Mutex<Collector>>,
@@ -680,6 +703,9 @@ pub(crate) fn replica_schema_unservable_message(dataset: &str, reason: &str) -> 
         "Failed to query dataset '{dataset}' (cayenne): its writer stored a schema this instance cannot widen to ({reason}), so the query fails rather than return columns that do not match it. Restart this instance to load the dataset with the stored schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
+
+#[cfg(test)]
+mod held_view_tests;
 
 #[cfg(test)]
 mod dropped_grace_tests {

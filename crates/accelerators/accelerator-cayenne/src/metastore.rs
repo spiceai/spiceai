@@ -33,6 +33,7 @@ use runtime_acceleration::acceleration::Mode;
 use runtime_acceleration::sidecar::{AcceleratorSidecar, OpenOption};
 use runtime_checkpoint_api::CheckpointError;
 use runtime_checkpoint_sqlite::SqliteSidecar;
+use runtime_component::ClusterRole;
 use runtime_state_location::{
     CheckAttempt, CheckError, LocationStore, StateFeature, StateLocationCheck, StateLocationRole,
     canonical_location,
@@ -289,10 +290,15 @@ impl CayenneAccelerator {
     /// new one is created there, and one only the object-native metastore holds is
     /// refused unless `mode: file_create` reloads it into SQLite.
     ///
-    /// Every dataset of a cluster scheduler or executor stays on SQLite under the
-    /// flag. A partitioned dataset in the object-native metastore keeps its
-    /// partitions in its one table, tagging each data file with its key; on SQLite
-    /// it keeps a child table per key.
+    /// On an object-store state location, the executors of a cluster share each
+    /// dataset through it as instances on one location do: the one holding its
+    /// writer lease writes all of it and the others serve it as replicas, and a
+    /// cluster scheduler opens none: it keeps an empty table on SQLite in its own
+    /// directory, which it neither loads nor reads. On a `file://` location, which
+    /// can be a different disk on each node, every dataset of a cluster scheduler
+    /// or executor stays on SQLite under the flag. A partitioned dataset in the
+    /// object-native metastore keeps its partitions in its one table, tagging each
+    /// data file with its key; on SQLite it keeps a child table per key.
     pub(super) async fn metastore_type_for(
         &self,
         source: &dyn AccelerationSource,
@@ -303,31 +309,24 @@ impl CayenneAccelerator {
             return Ok(Metastore::Sqlite);
         }
         let requested = Self::vnext_enabled(source)?;
-        // A cluster scheduler or executor keeps SQLite under the flag. The
-        // executors of a cluster share `runtime.state.location`, while the
-        // object-native metastore allows one writer per dataset log, so each
-        // executor would fence the others' commits.
-        let clustered = self.cluster_role.is_some();
+        // A cluster on a `file://` state location keeps SQLite under the flag: its
+        // executors may each see a different disk at that path, while the
+        // object-native metastore allows one writer per dataset log.
+        let clustered = self.clustered_on_local_location(source);
+        // A cluster scheduler opens no acceleration of a dataset or view: the
+        // runtime stands an empty table in for it, since its queries run on the
+        // executors. Should one ask anyway, it never opens the state location,
+        // where its executors share the dataset.
+        if !clustered && matches!(self.cluster_role, Some(ClusterRole::Scheduler)) {
+            return Ok(Metastore::Sqlite);
+        }
         let vnext = requested && !clustered;
         let recreated = source
             .acceleration()
             .is_some_and(|acceleration| acceleration.mode == Mode::FileCreate);
         let table_name = source.name().to_string();
         if vnext {
-            ensure_setting_supported(&table_name, object_native_data_unsupported(source))?;
-            ensure_state_location_is_shared(source).await?;
-            let location_supported = url::Url::parse(&object_native_location(source)?.location)
-                .is_ok_and(|location| {
-                    location_datasets_url(&location, &object_store::path::Path::default()).is_some()
-                });
-            ensure!(
-                location_supported,
-                InvalidConfigurationSnafu {
-                    detail: Arc::from(cayenne::metastore_layout::object_native_data_path_refusal(
-                        &table_name
-                    )),
-                }
-            );
+            ensure_object_native_supported(source).await?;
         }
         // With the flag on, a copy an earlier release kept in the SQLite metastore is
         // neither read nor written, not even opened (opening it writes its files):
@@ -341,19 +340,21 @@ impl CayenneAccelerator {
         // exception under the flag: its rows arrived by write and its source cannot give
         // them back, so a copy SQLite holds keeps serving from SQLite rather than leaving
         // those rows behind for an empty acceleration in the object-native metastore.
-        let keeps_written_rows = vnext
-            && source.acceleration().is_some_and(|acceleration| {
-                resolved_refresh_mode(source, acceleration) == RefreshMode::Disabled
-            });
-        if (!vnext || keeps_written_rows)
-            && path_exists(format!("{metadata_dir}/cayenne.db")).await
+        // A cluster executor on an object-store location shares its datasets through
+        // it, so it keeps no such copy: one left on its disk is not opened, as above, and
+        // serves again with the flag off. A cluster forwards no write that goes
+        // only to an acceleration, so no executor copy holds rows that arrived
+        // by write.
+        if vnext
             && self
-                .catalog_holds(metadata_dir, Metastore::Sqlite, source, &table_name)
+                .keeps_written_rows_on_sqlite(source, metadata_dir)
                 .await?
         {
-            if keeps_written_rows {
-                self.vnext_notice(&table_name, "keeps the SQLite Cayenne metastore although `runtime.params.cayenne_vnext` is enabled: its rows arrived by write rather than from its source, so the new metastore could not load them again.");
-            } else if requested {
+            self.vnext_notice(&table_name, "keeps the SQLite Cayenne metastore although `runtime.params.cayenne_vnext` is enabled: its rows arrived by write rather than from its source, so the new metastore could not load them again.");
+            return Ok(Metastore::Sqlite);
+        }
+        if !vnext && self.sqlite_holds(source, metadata_dir).await? {
+            if requested {
                 self.vnext_notice(&table_name, "uses the SQLite Cayenne metastore although `runtime.params.cayenne_vnext` is enabled, because the new metastore does not support cluster mode yet.");
             }
             return Ok(Metastore::Sqlite);
@@ -482,6 +483,71 @@ impl CayenneAccelerator {
             // this line is for the operator, like the auto-tuned config line.
             tracing::info!(target: "spiced::acceleration::cayenne", "Dataset '{dataset}' {outcome}");
         }
+    }
+
+    /// Whether this instance is a node of a cluster whose state location is not
+    /// an object store ([`state_location_is_object_store`]). A `file://` path
+    /// can be a different disk on each node, so its datasets stay on `SQLite`
+    /// and each executor keeps its own copy of its partitions.
+    pub(super) fn clustered_on_local_location(&self, source: &dyn AccelerationSource) -> bool {
+        self.cluster_role.is_some() && !state_location_is_object_store(&source.app())
+    }
+
+    /// Whether `source`'s acceleration keeps its metastore and data files in the
+    /// shared state location, as [`Self::metastore_type_for`] decides when the
+    /// dataset opens: a file-mode acceleration under
+    /// `runtime.params.cayenne_vnext` the object-native metastore can hold,
+    /// other than a caching population, which keeps them in this instance's own
+    /// directory, or a single instance's copy of written rows kept on `SQLite`.
+    /// On a cluster scheduler, which opens no acceleration, it is whether its
+    /// executors keep the dataset in the location.
+    pub(super) async fn keeps_state_in_location(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<bool> {
+        if !executors_share(source) || self.clustered_on_local_location(source) {
+            return Ok(false);
+        }
+        ensure_object_native_supported(source).await?;
+        let metadata_dir = self.metadata_dir_for(source.acceleration());
+        Ok(!self
+            .keeps_written_rows_on_sqlite(source, &metadata_dir)
+            .await?)
+    }
+
+    /// Whether `source` stays on the copy an earlier release kept in the `SQLite`
+    /// metastore under `runtime.params.cayenne_vnext`: a single instance's
+    /// dataset no refresh loads (refresh mode `disabled`, such as a `sink`),
+    /// whose rows arrived by write and which its source cannot give back. A
+    /// cluster executor keeps no such copy (see [`Self::metastore_type_for`]).
+    async fn keeps_written_rows_on_sqlite(
+        &self,
+        source: &dyn AccelerationSource,
+        metadata_dir: &str,
+    ) -> Result<bool> {
+        let written = self.cluster_role.is_none()
+            && source.acceleration().is_some_and(|acceleration| {
+                resolved_refresh_mode(source, acceleration) == RefreshMode::Disabled
+            });
+        Ok(written && self.sqlite_holds(source, metadata_dir).await?)
+    }
+
+    /// Whether the `SQLite` metastore in `metadata_dir` holds `source`'s table,
+    /// opening it only when its file exists.
+    async fn sqlite_holds(
+        &self,
+        source: &dyn AccelerationSource,
+        metadata_dir: &str,
+    ) -> Result<bool> {
+        Ok(path_exists(format!("{metadata_dir}/cayenne.db")).await
+            && self
+                .catalog_holds(
+                    metadata_dir,
+                    Metastore::Sqlite,
+                    source,
+                    &source.name().to_string(),
+                )
+                .await?)
     }
 
     async fn catalog_holds(
@@ -1088,12 +1154,16 @@ impl CayenneAccelerator {
             // With the flag off, only an instance that has opened the object-native
             // catalog (its local marker) asks the state location; any other flag-off
             // dataset is decided by one local check and never reads the location.
-            let vnext = Self::vnext_enabled(source)? && self.cluster_role.is_none();
+            let vnext = Self::vnext_enabled(source)?
+                && !matches!(self.cluster_role, Some(ClusterRole::Scheduler))
+                && !self.clustered_on_local_location(source);
             if !vnext && !path_exists(native_marker_dir(source)).await {
                 return Ok(false);
             }
             let location = object_native_location(source)?;
-            if shared_location_replica(source, &location, caches_locally(source))
+            // Executors of a cluster on a `file://` location run no check of it.
+            let unchecked = caches_locally(source) || self.clustered_on_local_location(source);
+            if shared_location_replica(source, &location, unchecked)
                 .await?
                 .is_some()
             {
@@ -1223,10 +1293,51 @@ pub(super) fn caches_locally(source: &dyn AccelerationSource) -> bool {
     })
 }
 
-/// The location holding `source`'s object-native catalog and data files: this
-/// instance's `.spice/data/.instance/` directory for a caching population
-/// ([`caches_locally`]), and the shared state location
-/// ([`effective_state_location`]) for any other acceleration.
+/// Whether the instances of a cluster share `source`'s acceleration through the
+/// state location: a file-mode acceleration under `runtime.params.cayenne_vnext`,
+/// other than a caching population ([`caches_locally`]), which each instance
+/// keeps for itself. Decided from the configuration alone: a cluster scheduler,
+/// which opens no acceleration, decides it as its executors do.
+pub(super) fn executors_share(source: &dyn AccelerationSource) -> bool {
+    source.is_file_accelerated()
+        && !caches_locally(source)
+        && matches!(
+            cayenne::vnext_enabled(&source.app().runtime.params),
+            Ok(true)
+        )
+}
+
+/// Whether `app`'s state location is an object store, which every node of a
+/// cluster reaches as one store. A `file://` location names a path on each
+/// node's own filesystem, which need not be one disk.
+pub(super) fn state_location_is_object_store(app: &app::App) -> bool {
+    effective_state_location(app).is_ok_and(|state| {
+        url::Url::parse(&state.location).is_ok_and(|location| location.scheme() != "file")
+    })
+}
+
+/// Refuses a file-mode acceleration the object-native metastore cannot hold
+/// under `runtime.params.cayenne_vnext`: a setting it does not support, or a
+/// state location it cannot keep data files in.
+async fn ensure_object_native_supported(source: &dyn AccelerationSource) -> Result<()> {
+    let table_name = source.name().to_string();
+    ensure_setting_supported(&table_name, object_native_data_unsupported(source))?;
+    ensure_state_location_is_shared(source).await?;
+    let location_supported =
+        url::Url::parse(&object_native_location(source)?.location).is_ok_and(|location| {
+            location_datasets_url(&location, &object_store::path::Path::default()).is_some()
+        });
+    ensure!(
+        location_supported,
+        InvalidConfigurationSnafu {
+            detail: Arc::from(cayenne::metastore_layout::object_native_data_path_refusal(
+                &table_name
+            )),
+        }
+    );
+    Ok(())
+}
+
 /// Refuses a `runtime.state.location` that is this instance's own state directory
 /// (`.spice/data/.instance/`), where the shared catalog and the instance's caching
 /// catalog would be the same catalog, opened by two writers with different access.
@@ -1322,6 +1433,10 @@ fn instance_state_location_refusal(location: &str) -> String {
     )
 }
 
+/// The location holding `source`'s object-native catalog and data files: this
+/// instance's `.spice/data/.instance/` directory for a caching population
+/// ([`caches_locally`]), and the shared state location
+/// ([`effective_state_location`]) for any other acceleration.
 pub(super) fn object_native_location(source: &dyn AccelerationSource) -> Result<StateLocation> {
     if !caches_locally(source) {
         return effective_state_location(&source.app());
@@ -1399,7 +1514,17 @@ fn open_failure(
     match problem {
         Some((problem, cause)) => Error::StateLocationUnusable {
             message: state_location_unusable_message(location, problem, &cause),
-            source,
+            // The store answered with a problem to correct, which a generic store error
+            // does not show: a caller that classifies the source would retry it as an
+            // outage. Expired credentials do keep their error, so that a load is retried
+            // until the identity refreshes them.
+            source: if problem != StateLocationProblem::ExpiredCredentials
+                && runtime_acceleration::is_transient_object_store_failure(source.as_ref())
+            {
+                cause.into()
+            } else {
+                source
+            },
         },
         None => Error::AccelerationInitializationFailed { source },
     }
@@ -1419,6 +1544,9 @@ enum StateLocationProblem {
     /// The location rejected the credentials `runtime.state.params` give: a wrong or
     /// expired key, or a bad signature.
     RejectedCredentials,
+    /// The credentials expired, which the identity `runtime.state.params` select may
+    /// correct by itself when it refreshes them.
+    ExpiredCredentials,
     /// The location accepted the credentials but denied the identity access to it, as a
     /// bucket policy, IAM policy or KMS key can.
     AccessDenied,
@@ -1438,10 +1566,12 @@ const MISSING_BUCKET_CODES: &[&str] = &["NoSuchBucket", "ContainerNotFound"];
 const REJECTED_CREDENTIALS_CODES: &[&str] = &[
     "SignatureDoesNotMatch",
     "InvalidAccessKeyId",
-    "ExpiredToken",
     "InvalidToken",
     "AuthenticationFailed",
 ];
+
+/// The error codes an object store answers when temporary credentials have expired.
+const EXPIRED_CREDENTIALS_CODES: &[&str] = &["ExpiredToken"];
 
 /// The error codes an object store answers when it denies an identity access.
 const ACCESS_DENIED_CODES: &[&str] = &["AccessDenied", "AuthorizationPermissionMismatch"];
@@ -1460,6 +1590,8 @@ fn problem_named_in(text: &str) -> Option<StateLocationProblem> {
         Some(StateLocationProblem::MissingBucket)
     } else if names(REJECTED_CREDENTIALS_CODES) {
         Some(StateLocationProblem::RejectedCredentials)
+    } else if names(EXPIRED_CREDENTIALS_CODES) {
+        Some(StateLocationProblem::ExpiredCredentials)
     } else if names(ACCESS_DENIED_CODES) {
         Some(StateLocationProblem::AccessDenied)
     } else {
@@ -1498,14 +1630,19 @@ fn state_location_problem(
                 object_store::Error::PermissionDenied { .. } => {
                     Some(problem_named_in(&answer).unwrap_or(StateLocationProblem::RefusedRequest))
                 }
+                // The client reports a refusal without an error kind of its own, such as
+                // S3's 400 for an expired token, as a generic error.
+                object_store::Error::Generic { .. } => problem_named_in(&answer),
                 _ => problem_named_in(&answer)
                     .filter(|problem| *problem == StateLocationProblem::MissingBucket),
             };
             return problem.map(|problem| (problem, text));
         }
-        // The probe that checks the store keeps the store's answer only as text.
-        if let Some(object_store_occ::headlog::Error::UnsuitableStore { reason }) =
-            error.downcast_ref::<object_store_occ::headlog::Error>()
+        // The probe that checks the store puts the store's answer in its text.
+        if let Some(
+            object_store_occ::headlog::Error::UnsuitableStore { reason }
+            | object_store_occ::headlog::Error::UnconfirmedStore { reason, .. },
+        ) = error.downcast_ref::<object_store_occ::headlog::Error>()
         {
             return problem_named_in(&answer_in(reason)).map(|problem| (problem, reason.clone()));
         }
@@ -1570,7 +1707,7 @@ fn state_location_unusable_message(
                 ),
             )
         }
-        StateLocationProblem::RejectedCredentials => (
+        StateLocationProblem::RejectedCredentials | StateLocationProblem::ExpiredCredentials => (
             "the location rejected the credentials in `runtime.state.params`".to_string(),
             if location.starts_with("s3://") || location.starts_with("s3a://") {
                 "Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`.".to_string()
@@ -1708,6 +1845,89 @@ fn ignored_obsolete_param_message(dataset: &str, param: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The load retries an open whose probe lost the store, and reports one whose probe
+    /// found the store unsuitable, or was refused, at once.
+    #[test]
+    fn an_open_whose_probe_lost_the_store_is_retried() {
+        use object_store_occ::headlog::Error as HeadLogError;
+
+        let reason = "could not confirm that the store enforces conditional writes: an update at the current version failed with: connection reset";
+        let unconfirmed = |source| HeadLogError::UnconfirmedStore {
+            reason: reason.to_string(),
+            source,
+        };
+        for (error, expected, retried) in [
+            (
+                unconfirmed(object_store::Error::Generic {
+                    store: "S3",
+                    source: "connection reset".into(),
+                }),
+                format!("Acceleration initialization failed: Invalid operation: {reason}"),
+                true,
+            ),
+            (
+                unconfirmed(object_store::Error::NotFound {
+                    path: "state/cayenne/v1/catalog/.probe".to_string(),
+                    source: "404 Not Found".into(),
+                }),
+                format!("Acceleration initialization failed: Invalid operation: {reason}"),
+                false,
+            ),
+            (
+                HeadLogError::UnsuitableStore {
+                    reason: "the store does not support conditional writes".to_string(),
+                },
+                "Acceleration initialization failed: Invalid operation: the store does not support conditional writes".to_string(),
+                false,
+            ),
+        ] {
+            let error = open_failure(
+                "s3://bucket/state/",
+                false,
+                cayenne::CatalogError::InvalidOperationCausedBy {
+                    source: Box::new(error),
+                },
+            );
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                runtime_acceleration::is_transient_object_store_failure(&error),
+                retried,
+                "{expected}"
+            );
+        }
+
+        // S3 answers a token it rejects with a 400, which the store client reports as a
+        // generic error. The answer names a setting to correct, so it is not retried,
+        // unless the token expired: the identity may refresh it.
+        for (code, retried) in [("InvalidToken", false), ("ExpiredToken", true)] {
+            let answer = format!("400 Bad Request: <Code>{code}</Code>");
+            let error = open_failure(
+                "s3://bucket/state/",
+                false,
+                cayenne::CatalogError::InvalidOperationCausedBy {
+                    source: Box::new(HeadLogError::UnconfirmedStore {
+                        reason: format!("could not write a probe object: {answer}"),
+                        source: object_store::Error::Generic {
+                            store: "S3",
+                            source: answer.into(),
+                        },
+                    }),
+                },
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("the location rejected the credentials in `runtime.state.params`"),
+                "{error}"
+            );
+            assert_eq!(
+                runtime_acceleration::is_transient_object_store_failure(&error),
+                retried,
+                "{error}"
+            );
+        }
+    }
 
     /// A missing bucket, rejected credentials and a denied identity each name the
     /// `runtime.state` setting to fix,
@@ -2327,7 +2547,9 @@ mod replica_open_tests {
         ));
     }
 
-    fn failed_attempts() -> [(String, object_store::Error); 3] {
+    /// Failed attempts of the startup check: what a dataset reports for each, and whether
+    /// its load retries it.
+    fn failed_attempts() -> [(String, object_store::Error, bool); 6] {
         let missing = object_store::Error::NotFound {
             path: "state/_spice/probe".into(),
             source: "404 Not Found: <Code>NoSuchBucket</Code>".into(),
@@ -2336,6 +2558,15 @@ mod replica_open_tests {
             path: "state/_spice/format.json".into(),
             source: "403 Forbidden: <Code>SignatureDoesNotMatch</Code>".into(),
         };
+        // S3 answers a token it rejects with a 400, which the store client reports as a
+        // generic error, as it does an outage. An expired one can be refreshed.
+        let refused = |code: &str| object_store::Error::Generic {
+            store: "S3",
+            source: format!("400 Bad Request: <Code>{code}</Code>").into(),
+        };
+        let expired = refused("ExpiredToken");
+        let invalid = refused("InvalidToken");
+        let no_bucket = refused("NoSuchBucket");
         let down = object_store::Error::Generic {
             store: "S3",
             source: "connection refused".into(),
@@ -2346,17 +2577,41 @@ mod replica_open_tests {
                     "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: its bucket 'bucket' does not exist, so datasets accelerated there cannot load. Create the bucket, or set `runtime.state.location` to a location in a bucket that exists. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {missing}"
                 ),
                 missing,
+                false,
             ),
             (
                 format!(
                     "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location rejected the credentials in `runtime.state.params`, so datasets accelerated there cannot load. Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {denied}"
                 ),
                 denied,
+                false,
+            ),
+            (
+                format!(
+                    "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location rejected the credentials in `runtime.state.params`, so datasets accelerated there cannot load. Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {expired}"
+                ),
+                expired,
+                true,
+            ),
+            (
+                format!(
+                    "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location rejected the credentials in `runtime.state.params`, so datasets accelerated there cannot load. Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {invalid}"
+                ),
+                invalid,
+                false,
+            ),
+            (
+                format!(
+                    "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: its bucket 'bucket' does not exist, so datasets accelerated there cannot load. Create the bucket, or set `runtime.state.location` to a location in a bucket that exists. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {no_bucket}"
+                ),
+                no_bucket,
+                false,
             ),
             (
                 "Acceleration initialization failed: Generic S3 error: connection refused"
                     .to_string(),
                 down,
+                true,
             ),
         ]
     }
@@ -2367,7 +2622,7 @@ mod replica_open_tests {
         let check = StateLocationCheck::new("s3://bucket/state/");
         let dataset = source(directory.path(), "orders", &check);
         let accelerator = CayenneAccelerator::new();
-        for (expected, error) in failed_attempts() {
+        for (expected, error, _) in failed_attempts() {
             check.retrying(CheckError::Store {
                 cause: format!("failed check: {error}"),
                 source: Arc::new(error),
@@ -2391,8 +2646,7 @@ mod replica_open_tests {
         let check = StateLocationCheck::new("s3://bucket/state/");
         let dataset = source(directory.path(), "orders", &check);
         let location = object_native_location(&dataset).expect("shared location");
-        for (expected, error) in failed_attempts() {
-            let outage = matches!(error, object_store::Error::Generic { .. });
+        for (expected, error, outage) in failed_attempts() {
             check.retrying(CheckError::Store {
                 cause: format!("failed check: {error}"),
                 source: Arc::new(error),

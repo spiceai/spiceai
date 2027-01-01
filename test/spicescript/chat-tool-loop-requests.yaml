@@ -18,7 +18,8 @@ description: >
   the tool call to the next round, and the client gets both rounds' text:
   separated by a paragraph break when streamed, and in the same order when
   not. A mock server stands in for the model, with a path per model so each
-  model's requests are its own.
+  model's requests are its own. A route shares the limited model's path.
+  It offers only SQL on the first round and no tools on the last.
 
 sources:
   api: { kind: mock-http }
@@ -45,6 +46,9 @@ spicepod:
     - from: openai:gpt-4o-mini
       name: m_limit
       params: { endpoint: '${sources.api.url}/limit/v1', openai_api_key: test, tools: auto, tool_recursion_limit: 1 }
+    - name: limited_route
+      route: { targets: [{ model: m_limit }] }
+      params: { system_prompt: Use SQL., tools: sql, tool_recursion_limit: 1 }
     # Only the `sql` tool, for the tool-call cap and for text beside a tool call.
     - from: openai:gpt-4o-mini
       name: m_text
@@ -203,7 +207,7 @@ steps:
 
   # `m_limit` streams: round 1 calls `sql`, and with `tool_recursion_limit: 1` round 2 is the last.
   # The client's request sends `tool_choice: auto` and no tools of its own.
-  - source-exec:
+  - source-exec: &limited_rounds
       api:
         - |+
           path: /limit/v1/chat/completions
@@ -245,7 +249,30 @@ steps:
     expect:
       rows:
         - ['[]']
-        - ['["get_current_datetime","get_readiness","list_datasets","search","sql","table_schema"]']
+        - &offered_tools ['["get_current_datetime","get_readiness","list_datasets","search","sql","table_schema"]']
+        - ['[]']
+  - source-exec: *limited_rounds
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "limited_route", "stream": true, "tool_choice": "auto", "messages": [{"role": "user", "content": "Count the orders."}]}'
+    expect:
+      status: 200
+      body-matches: '"content":"done"'
+  - source-query: { api: json /limit/v1/chat/completions /messages/0/content last }
+    expect: { rows: [['["Use SQL."]']] }
+  - source-query: { api: json /limit/v1/chat/completions /messages/*/role last }
+    expect: { rows: [['["system","user","assistant","tool"]']] }
+  - source-query: { api: json /limit/v1/chat/completions /tool_choice }
+    expect: { rows: [['[]'], ['["auto"]'], ['[]'], ['["auto"]'], ['[]']] }
+  - source-query: { api: json /limit/v1/chat/completions /tools/*/function/name }
+    expect:
+      rows:
+        - ['[]']
+        - *offered_tools
+        - ['[]']
+        - ['["sql"]']
         - ['[]']
   # The limit applied, so no warning says it is ignored.
   - assert-log: { lacks: ['Ignoring parameter `tool_recursion_limit`'] }

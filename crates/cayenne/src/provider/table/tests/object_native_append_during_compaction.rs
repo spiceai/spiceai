@@ -16,23 +16,33 @@ limitations under the License.
 
 //! In the object-native location an append writes each file once, at its final
 //! key, while the snapshot it started against is current. On a
-//! `deletion_mode: key` table the subset and the full rewrite replace the
-//! current snapshot without holding writers off, so one can commit while such
-//! an append is still writing (regression tests for #16957). Compaction must not
-//! wait for appends, nor appends for compaction: in these tests a write starts while each rewrite encodes and is
+//! `deletion_mode: key` table neither rewrite holds writers off, so one can
+//! commit while such an append is still writing (regression tests for #16957).
+//! The full rewrite replaces the current snapshot; the subset rewrite changes
+//! its files in place, and also commits beside an append that finished while it
+//! encoded (#17176). Compaction must not wait for appends, nor appends for
+//! compaction: in these tests a write starts while each rewrite encodes and is
 //! still in flight when the rewrite commits; the rewrite commits, then the write
-//! commits into the snapshot the rewrite published, and every row is there, now
-//! and after the table is reopened from the store.
+//! commits into the snapshot the rewrite left current, and every row is there,
+//! now and after the table is reopened from the store.
 
 use super::*;
+use crate::maintained_aggregate::{
+    MaintainedAggregateExpr, MaintainedAggregateFunction, MaintainedAggregateSpec,
+};
 use crate::metadata::{CdcDurability, DeletionMode, ObjectStoreConfig};
 use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
 use crate::provider::uncommitted_files::FinalKeyTarget;
 use arrow::array::Int64Array;
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, UnboundedMemoryPool,
+};
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion_table_providers::util::column_reference::ColumnReference;
 use object_store::memory::InMemory;
+
+mod held_update;
 
 const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
@@ -73,12 +83,18 @@ struct Placed {
     bucket: Arc<dyn ObjectStore>,
     data_url: String,
     provider: CayenneTableProvider,
+    /// The query memory pool the table runs on.
+    pool: Arc<LimitSetByTest>,
     /// The local directory of the table's datalake tier, if it has one.
     _datalake: Option<tempfile::TempDir>,
 }
 
 /// What a [`Placed`] table has besides what [`Placed::seeded`] gives it.
 #[derive(Clone, Copy, Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each field is an independent property of the fixture's table"
+)]
 struct Shape {
     /// A datalake tier in a local directory that one warm file fills, moved
     /// to only when a test asks.
@@ -90,6 +106,113 @@ struct Shape {
     /// Keeps small writes inline. The seed is flushed into the current
     /// snapshot.
     inline: bool,
+    /// A compaction pass picks at most two files, so a pick over the seed
+    /// leaves some of its files.
+    picks_two: bool,
+    /// Maintains [`count_and_sum_spec`], current once the seed is written.
+    aggregate: bool,
+    /// Its sort columns are inferred: its primary key.
+    inferred_sort: bool,
+    /// Has a secondary index on its key, which upserts validate through.
+    indexed: bool,
+    /// Its catalog uploads each record as an object of its own before the
+    /// head that names it, retrying a failed upload twice.
+    spills_records: bool,
+}
+
+/// `COUNT(*), SUM(v)` over the whole table.
+fn count_and_sum_spec() -> MaintainedAggregateSpec {
+    MaintainedAggregateSpec {
+        group_by: Vec::new(),
+        aggregates: vec![
+            MaintainedAggregateExpr {
+                function: MaintainedAggregateFunction::Count,
+                column: None,
+            },
+            MaintainedAggregateExpr {
+                function: MaintainedAggregateFunction::Sum,
+                column: Some("v".to_string()),
+            },
+        ],
+        filter: None,
+    }
+}
+
+/// `(count(*), sum(v))` as the table's maintained aggregate answers it, or
+/// `None` if a query has to scan.
+fn maintained_count_and_sum(provider: &CayenneTableProvider) -> Option<(i64, i64)> {
+    let output = Arc::new(Schema::new(vec![
+        Field::new("count", DataType::Int64, false),
+        Field::new("sum", DataType::Int64, true),
+    ]));
+    let epoch = provider.maintained_aggregate_epoch.load(Ordering::Acquire);
+    let served = provider
+        .maintained_aggregates
+        .batch_for_spec(&count_and_sum_spec(), epoch, output)
+        .expect("read the maintained aggregate")?;
+    let column = |i: usize| {
+        served
+            .column(i)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("an Int64 column")
+            .value(0)
+    };
+    Some((column(0), column(1)))
+}
+
+/// A memory pool that grants every request and reports the limit a test sets,
+/// none until then.
+#[derive(Debug, Default)]
+struct LimitSetByTest {
+    inner: UnboundedMemoryPool,
+    limit: ParkingMutex<Option<usize>>,
+}
+
+impl std::fmt::Display for LimitSetByTest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LimitSetByTest({:?})", *self.limit.lock())
+    }
+}
+
+impl MemoryPool for LimitSetByTest {
+    fn name(&self) -> &'static str {
+        "LimitSetByTest"
+    }
+
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.inner.register(consumer);
+    }
+
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.inner.unregister(consumer);
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.inner.shrink(reservation, shrink);
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::error::Result<()> {
+        self.inner.try_grow(reservation, additional)
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+
+    fn memory_limit(&self) -> MemoryLimit {
+        self.limit
+            .lock()
+            .map_or(MemoryLimit::Infinite, MemoryLimit::Finite)
+    }
 }
 
 impl Placed {
@@ -99,15 +222,44 @@ impl Placed {
 
     /// As [`Self::seeded`], with `shape`.
     async fn seeded_with(name: &'static str, shape: Shape) -> Self {
-        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let catalog = Self::open_catalog(&bucket).await;
+        Self::seeded_on(name, shape, Arc::new(InMemory::new())).await
+    }
+
+    /// As [`Self::seeded_with`], in `bucket`.
+    async fn seeded_on(name: &'static str, shape: Shape, bucket: Arc<dyn ObjectStore>) -> Self {
+        let catalog = if shape.spills_records {
+            ObjectNativeCatalog::open_or_create_at_with_config(
+                Arc::clone(&bucket),
+                ObjectStorePath::from(CATALOG_PREFIX),
+                LOCATION,
+                crate::metastore::object_native::NativeCatalogConfig {
+                    log: object_store_occ::headlog::HeadLogConfig {
+                        spill_above_bytes: 256,
+                        newest_payload_max_bytes: 0,
+                        ..object_store_occ::headlog::HeadLogConfig::default()
+                    },
+                    publish_attempts: 2,
+                    retry_delay: Duration::from_millis(10),
+                    ..crate::metastore::object_native::NativeCatalogConfig::default()
+                },
+            )
+            .await
+            .expect("open the object-native catalog")
+        } else {
+            Self::open_catalog(&bucket).await
+        };
         catalog.init().await.expect("init the catalog");
         let data_url = format!(
             "s3://bucket/{}/{}/data",
             catalog.datasets_prefix(),
             new_dataset_folder(name)
         );
-        let ctx = SessionContext::new();
+        let pool = Arc::new(LimitSetByTest::default());
+        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()
+            .expect("a runtime on the test's pool");
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
         let inline = VortexConfig::default();
         let mut vortex_config = VortexConfig {
             deletion_mode: DeletionMode::Key,
@@ -135,6 +287,13 @@ impl Placed {
             stream_publish_interval_ms: 0,
             ..VortexConfig::default()
         };
+        if shape.inferred_sort {
+            vortex_config.sort_columns = vec!["id".to_string()];
+            vortex_config.sort_columns_origin = crate::metadata::SortColumnsOrigin::Inferred;
+        }
+        if shape.picks_two {
+            vortex_config.compaction_max_files_per_pick = 2;
+        }
         let datalake = shape
             .datalake
             .then(|| tempfile::tempdir().expect("a datalake directory"));
@@ -145,6 +304,16 @@ impl Placed {
             vortex_config.cold_tier_background_interval_ms = 3_600_000;
         }
         let provider = Self::builder(&bucket, &data_url, Arc::new(catalog), &ctx)
+            .with_maintained_aggregates(if shape.aggregate {
+                vec![count_and_sum_spec()]
+            } else {
+                Vec::new()
+            })
+            .with_secondary_indexes(if shape.indexed {
+                vec![vec!["id".to_string()]]
+            } else {
+                Vec::new()
+            })
             .create(CreateTableOptions {
                 table_name: name.to_string(),
                 schema: schema(),
@@ -177,11 +346,18 @@ impl Placed {
                 .await
                 .expect("flush the seed's inline rows into the current snapshot");
         }
+        if shape.aggregate {
+            let _ = provider
+                .rebuild_maintained_aggregates_from_visible_state()
+                .await
+                .expect("build the maintained aggregate from the seed");
+        }
         Self {
             name,
             bucket,
-            data_url,
+            data_url: provider.table_path_str().to_string(),
             provider,
+            pool,
             _datalake: datalake,
         }
     }
@@ -236,6 +412,9 @@ impl Placed {
         let table = self.provider.clone_for_write();
         let source = table.get_current_snapshot_id();
         let generation = table.current_dir_generation.load(Ordering::Relaxed);
+        let credits = table
+            .new_files_since_last_compaction
+            .load(Ordering::Acquire);
         let files = table
             .list_snapshot_files_with_sizes(&source)
             .await
@@ -252,7 +431,9 @@ impl Placed {
                 total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
             };
             table
-                .rewrite_current_snapshot_small_file_subset(&candidate, &files, &source, generation)
+                .rewrite_current_snapshot_small_file_subset(
+                    &candidate, &files, &source, generation, credits,
+                )
                 .await
         })
     }
@@ -366,14 +547,23 @@ fn every_row() -> (i64, i64) {
     (rows, (0..rows).map(|id| id * 10).sum())
 }
 
+/// How a rewrite commits: a subset rewrite changes the snapshot's files in
+/// place, a full rewrite publishes a new snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Commits {
+    InPlace,
+    NewSnapshot,
+}
+
 /// Runs `rewrite` with an `INSERT` of [`racing_rows`] started from its
 /// pre-commit hook, so after the encode, and still writing when the rewrite
-/// commits. Requires that the rewrite commits without waiting for the
-/// `INSERT`, that the `INSERT` then commits, and that every row is there, now
+/// commits. Requires that the rewrite commits as `commits` says, without
+/// waiting for the `INSERT`, that the `INSERT` then commits, and that every row is there, now
 /// and after a reopen.
 async fn rewrite_with_an_insert_in_flight(
     placed: &Placed,
     rewrite: futures::future::BoxFuture<'static, Result<bool>>,
+    commits: Commits,
 ) {
     let provider = &placed.provider;
     let source = provider.get_current_snapshot_id();
@@ -396,17 +586,17 @@ async fn rewrite_with_an_insert_in_flight(
         .lock()
         .take()
         .expect("the INSERT started inside the rewrite");
-    assert_ne!(
-        provider.get_current_snapshot_id(),
-        source,
-        "precondition: the rewrite replaced the snapshot the INSERT started against"
+    assert_eq!(
+        provider.get_current_snapshot_id() == source,
+        commits == Commits::InPlace,
+        "precondition: the rewrite commits as {commits:?} against the snapshot the INSERT started in"
     );
 
     release.send(()).expect("the INSERT is still reading");
     insert
         .await
         .expect("the INSERT task ran")
-        .expect("the INSERT commits into the snapshot the rewrite published");
+        .expect("the INSERT commits into the snapshot the rewrite left current");
     assert_eq!(count_and_sum(provider).await, every_row(), "every row");
     assert_eq!(
         count_and_sum(&placed.reopen().await).await,
@@ -416,16 +606,16 @@ async fn rewrite_with_an_insert_in_flight(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_insert_commits_into_the_snapshot_a_subset_rewrite_published_while_it_wrote() {
+async fn an_insert_commits_into_the_snapshot_a_subset_rewrite_changed_in_place_while_it_wrote() {
     let placed = Placed::seeded("subset_vs_held_insert").await;
     let rewrite = placed.subset_rewrite().await;
-    rewrite_with_an_insert_in_flight(&placed, rewrite).await;
+    rewrite_with_an_insert_in_flight(&placed, rewrite, Commits::InPlace).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_insert_commits_into_the_snapshot_a_full_rewrite_published_while_it_wrote() {
     let placed = Placed::seeded("full_vs_held_insert").await;
-    rewrite_with_an_insert_in_flight(&placed, placed.full_rewrite()).await;
+    rewrite_with_an_insert_in_flight(&placed, placed.full_rewrite(), Commits::NewSnapshot).await;
 }
 
 /// A change-stream append writes its files, then publishes once its receipt
@@ -485,15 +675,15 @@ async fn change_stream_append_across_a_rewrite(name: &'static str, reload_meanwh
         .lock()
         .take()
         .expect("the append wrote inside the rewrite");
-    assert_ne!(
+    assert_eq!(
         provider.get_current_snapshot_id(),
         source,
-        "precondition: the rewrite replaced the snapshot the append started against"
+        "precondition: the rewrite changed the snapshot the append started against in place"
     );
     write
         .finish()
         .await
-        .expect("the append publishes into the snapshot the rewrite published");
+        .expect("the append publishes into the snapshot the rewrite changed");
     assert_eq!(count_and_sum(provider).await, every_row(), "every row");
     assert_eq!(
         count_and_sum(&placed.reopen().await).await,
@@ -827,6 +1017,1291 @@ async fn sorted_rows(provider: &CayenneTableProvider) -> Vec<(i64, i64)> {
         .collect()
 }
 
+/// The writes that finish while a subset rewrite of a key-delete table encodes.
+#[derive(Clone, Copy, Debug)]
+enum FinishedDuringTheEncode {
+    /// An `INSERT` of [`racing_rows`], which adds a file to the snapshot.
+    Append,
+    /// A `DELETE` of a row of a picked file and one of a file the pass leaves,
+    /// then an `INSERT` of the first key with another value, which a table
+    /// holding key deletes commits as a protected snapshot.
+    DeleteAndReinsert,
+}
+
+/// Runs a subset rewrite of a key-delete table during whose encode `writes`
+/// finish, and requires that it commits in place: the snapshot keeps its id,
+/// the two picked files leave it, the file the pass left stays, and every row
+/// reads as the writes left it, now, after a reopen, and after a full rewrite
+/// folds what remains. The expected rows are the writes applied in order.
+async fn subset_rewrite_with_writes_finished_during_its_encode(
+    name: &'static str,
+    writes: FinishedDuringTheEncode,
+) {
+    let placed = Placed::seeded(name).await;
+    let provider = &placed.provider;
+    let source = provider.get_current_snapshot_id();
+    let names = async || -> std::collections::BTreeSet<String> {
+        provider
+            .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+            .await
+            .expect("list the current snapshot")
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    };
+    // As `subset_rewrite` lists them: it picks the first two.
+    let listed: Vec<String> = provider
+        .list_snapshot_files_with_sizes(&source)
+        .await
+        .expect("list the seeded files")
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    let rewrite = placed.subset_rewrite().await;
+    let ran = Arc::new(AtomicBool::new(false));
+    let racer = provider.clone_for_write();
+    let racer_ran = Arc::clone(&ran);
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            match writes {
+                FinishedDuringTheEncode::Append => insert_batch(&racer, racing_rows()).await,
+                FinishedDuringTheEncode::DeleteAndReinsert => {
+                    let ctx = SessionContext::new();
+                    let gone = datafusion_expr::col("id").in_list(
+                        [5_i64, 105, 205]
+                            .into_iter()
+                            .map(datafusion_expr::lit)
+                            .collect(),
+                        false,
+                    );
+                    let plan = racer
+                        .delete_from(&ctx.state(), vec![gone])
+                        .await
+                        .expect("plan the DELETE");
+                    collect(plan, ctx.task_ctx()).await.expect("DELETE");
+                    let again = RecordBatch::try_new(
+                        schema(),
+                        vec![
+                            Arc::new(Int64Array::from(vec![5_i64])),
+                            Arc::new(Int64Array::from(vec![-1_i64])),
+                        ],
+                    )
+                    .expect("batch");
+                    // The fixture's table resolves no conflicts, so its seed stays in
+                    // the current snapshot as one file per append. The insert must
+                    // supersede the key's delete, as every write of a table with
+                    // conflict detection does.
+                    let mut upserting = racer.clone_for_write();
+                    upserting.table_metadata.on_conflict =
+                        Some(OnConflict::Upsert(ColumnReference::new(vec![
+                            "id".to_string(),
+                        ])));
+                    insert_batch(&upserting, again).await;
+                    assert!(
+                        !racer.protected_snapshots.load().is_empty(),
+                        "premise: the reinsert published a protected snapshot"
+                    );
+                }
+            }
+            racer_ran.store(true, Ordering::SeqCst);
+        })
+    }));
+
+    let committed = rewrite.await.expect("the rewrite runs");
+    assert!(
+        ran.load(Ordering::SeqCst),
+        "premise: the writes finished during the encode"
+    );
+    assert!(
+        committed,
+        "the rewrite commits although writes finished during its encode"
+    );
+    assert_eq!(
+        provider.get_current_snapshot_id(),
+        source,
+        "the rewrite commits in place"
+    );
+    let now = names().await;
+    assert!(
+        listed[..2].iter().all(|input| !now.contains(input)),
+        "the picked files left the snapshot: {listed:?} -> {now:?}"
+    );
+    assert!(
+        now.contains(&listed[2]),
+        "the file the pass left keeps its entry: {listed:?} -> {now:?}"
+    );
+
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    match writes {
+        FinishedDuringTheEncode::Append => {
+            expected = rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE);
+        }
+        FinishedDuringTheEncode::DeleteAndReinsert => {
+            expected.retain(|(id, _)| ![5, 105, 205].contains(id));
+            expected.push((5, -1));
+            expected.sort_unstable();
+        }
+    }
+    let count = i64::try_from(expected.len()).expect("fits");
+    assert_eq!(sorted_rows(provider).await, expected, "every row once");
+    assert_eq!(count_star(provider).await, count, "count(*)");
+    let reopened = placed.reopen().await;
+    assert_eq!(
+        sorted_rows(&reopened).await,
+        expected,
+        "every row once after a reopen"
+    );
+    reopened
+        .force_full_compaction()
+        .await
+        .expect("rewrite the reopened table whole");
+    assert_eq!(
+        sorted_rows(&reopened).await,
+        expected,
+        "every row once after a full rewrite"
+    );
+}
+
+/// Upserts one row through a clone of the fixture's table that resolves
+/// conflicts, which commits it as a protected snapshot and records a key
+/// tombstone for the version it supersedes.
+async fn upsert_row(provider: &CayenneTableProvider, id: i64, v: i64) {
+    let mut upserting = provider.clone_for_write();
+    upserting.table_metadata.on_conflict = Some(OnConflict::Upsert(ColumnReference::new(vec![
+        "id".to_string(),
+    ])));
+    let row = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(vec![id])),
+            Arc::new(Int64Array::from(vec![v])),
+        ],
+    )
+    .expect("batch");
+    insert_batch(&upserting, row).await;
+}
+
+/// Makes a small-file pass due over the current snapshot's files, whatever their
+/// size. Returns the target file size it replaced.
+async fn small_files_are_due(provider: &CayenneTableProvider) -> i64 {
+    // A tier qualifies by its bytes too: a quarter of the target file size.
+    let bytes: u64 = provider
+        .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+        .await
+        .expect("list the current snapshot")
+        .iter()
+        .map(|(_, size)| *size)
+        .sum();
+    let default_target = i64::try_from(provider.context.target_file_size_bytes()).expect("fits");
+    provider
+        .context
+        .set_compaction_picker(2, i64::try_from(bytes * 4).expect("fits"));
+    default_target
+}
+
+/// Runs the small-file pass itself, which picks its files and chooses between
+/// the subset and the full rewrite, with `during` run once it has encoded.
+/// Returns whether it committed.
+async fn small_file_pass(
+    provider: &CayenneTableProvider,
+    during: impl FnOnce(CayenneTableProvider) -> futures::future::BoxFuture<'static, ()>
+    + Send
+    + Sync
+    + 'static,
+) -> bool {
+    let default_target = small_files_are_due(provider).await;
+    due_small_file_pass(provider, default_target, during).await
+}
+
+/// [`small_file_pass`] with the picker as the caller set it, then the target file size set
+/// back to `default_target`.
+async fn due_small_file_pass(
+    provider: &CayenneTableProvider,
+    default_target: i64,
+    during: impl FnOnce(CayenneTableProvider) -> futures::future::BoxFuture<'static, ()>
+    + Send
+    + Sync
+    + 'static,
+) -> bool {
+    let ran = Arc::new(AtomicBool::new(false));
+    let hook_ran = Arc::clone(&ran);
+    let racer = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            during(racer).await;
+            hook_ran.store(true, Ordering::SeqCst);
+        })
+    }));
+    let committed = provider
+        .compact_current_snapshot_small_files()
+        .await
+        .expect("the pass runs");
+    provider
+        .context
+        .set_compaction_picker(1_000, default_target);
+    assert!(ran.load(Ordering::SeqCst), "premise: the pass encoded");
+    committed
+}
+
+/// Requires that `expected` is what the table reads now, after a reopen, and
+/// after a full rewrite folds its protected snapshots and key deletes.
+async fn reads_the_same_until_folded(placed: &Placed, expected: &[(i64, i64)]) {
+    let provider = &placed.provider;
+    assert_eq!(sorted_rows(provider).await, expected, "every row once");
+    assert_eq!(
+        count_star(provider).await,
+        i64::try_from(expected.len()).expect("fits"),
+        "count(*)"
+    );
+    let reopened = placed.reopen().await;
+    assert_eq!(sorted_rows(&reopened).await, expected, "after a reopen");
+    assert!(
+        reopened
+            .force_full_compaction()
+            .await
+            .expect("rewrite the reopened table whole"),
+        "premise: the full rewrite committed"
+    );
+    assert_eq!(
+        sorted_rows(&reopened).await,
+        expected,
+        "after a full rewrite"
+    );
+}
+
+/// A keyed table that holds protected snapshots merges its small files in
+/// place: the pass rewrites the two files it picked, not the table, and leaves
+/// the protected snapshots and the key tombstones as they are, also those
+/// written while it encoded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_file_pass_commits_in_place_beside_protected_snapshots() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_in_place_beside_protected", shape).await;
+    let provider = &placed.provider;
+    // One superseded key in each seeded file, so whichever two the pass picks
+    // it applies tombstones, and the file it leaves still needs one.
+    for id in [5, 105, 205] {
+        upsert_row(provider, id, -id).await;
+    }
+    let source = provider.get_current_snapshot_id();
+    let protected = provider.protected_snapshot_ids();
+    assert_eq!(protected.len(), 3, "premise: each upsert is protected");
+
+    let committed = small_file_pass(provider, |racer| {
+        Box::pin(async move {
+            for id in [6, 106, 206] {
+                upsert_row(&racer, id, -id).await;
+            }
+            // A second version of a key superseded before the pass began.
+            upsert_row(&racer, 5, -50).await;
+        })
+    })
+    .await;
+
+    assert!(committed, "the pass commits beside protected snapshots");
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    assert_eq!(
+        provider
+            .list_snapshot_files_with_sizes(&source)
+            .await
+            .expect("list")
+            .len(),
+        2,
+        "two of the three files became one"
+    );
+    let after = provider.protected_snapshot_ids();
+    assert!(
+        protected.iter().all(|id| after.contains(id)) && after.len() == 7,
+        "every protected snapshot stays: {protected:?} -> {after:?}"
+    );
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (id, v) in &mut expected {
+        match *id {
+            5 => *v = -50,
+            105 | 205 | 6 | 106 | 206 => *v = -*id,
+            _ => {}
+        }
+    }
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// After a pass committed in place, a file it wrote keeps the sequence range of
+/// the files it merged, so the seq-prefix bake, which prunes key tombstones,
+/// still declines while the current snapshot holds rows older than them. The
+/// merge of the protected snapshots, which prunes none, still runs, and no
+/// superseded row comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protected_maintenance_after_an_in_place_pass_brings_no_superseded_row_back() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_in_place_then_merge", shape).await;
+    let provider = &placed.provider;
+    // One key of each seeded file is superseded before the pass: too few
+    // protected snapshots for the table to merge them on its own beside it.
+    let superseded: Vec<i64> = (0..8)
+        .flat_map(|i| (0..SEEDED_WRITES).map(move |k| k * ROWS_PER_WRITE + i))
+        .collect();
+    let (before_pass, after_pass) =
+        superseded.split_at(usize::try_from(SEEDED_WRITES).expect("fits"));
+    for &id in before_pass {
+        upsert_row(provider, id, -id - 1).await;
+    }
+    assert!(
+        before_pass.len() < provider.protected_merge_min_inputs(),
+        "premise: no merge is due before the pass"
+    );
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert!(
+        !provider
+            .bake_seq_prefix_protected_snapshots()
+            .await
+            .expect("bake"),
+        "the bake declines while the current snapshot needs the tombstones"
+    );
+    for &id in after_pass {
+        upsert_row(provider, id, -id - 1).await;
+    }
+    // The upserts also make the table merge on its own, and only one merge at a
+    // time holds the compaction lock: ask until either has merged.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while provider.protected_snapshot_ids().len() >= superseded.len() {
+        assert!(Instant::now() < deadline, "the protected snapshots merge");
+        provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .expect("merge the protected snapshots");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (id, v) in &mut expected {
+        if superseded.contains(id) {
+            *v = -*id - 1;
+        }
+    }
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// The only file of the current snapshot is one a pass wrote, and it holds rows
+/// superseded while the pass encoded. It records the sequence range of the files
+/// it merged, so a bake with enough protected snapshots to merge still finds
+/// rows older than their tombstones, and prunes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bake_keeps_the_tombstones_of_rows_superseded_while_a_pass_encoded() {
+    const SUPERSEDED: [i64; 5] = [5, 6, 105, 106, 205];
+    let placed = Placed::seeded("keyed_bake_after_pass").await;
+    let provider = &placed.provider;
+    assert!(
+        SUPERSEDED.len() >= provider.bake_keep_recent_snapshots() + 2
+            && SUPERSEDED.len() < provider.protected_merge_min_inputs(),
+        "premise: enough protected snapshots for a bake, too few for a merge"
+    );
+    let source = provider.get_current_snapshot_id();
+    let range = |files: Vec<SnapshotFile>| {
+        (
+            files.iter().map(|file| file.min_sequence).min(),
+            files.iter().map(|file| file.max_sequence).max(),
+        )
+    };
+    let manifest = || async {
+        provider
+            .catalog
+            .get_snapshot_files(provider.table_id(), &source)
+            .await
+            .expect("read the manifest")
+    };
+    let inputs = range(manifest().await);
+    assert!(
+        small_file_pass(provider, |racer| {
+            Box::pin(async move {
+                for id in SUPERSEDED {
+                    upsert_row(&racer, id, -id).await;
+                }
+            })
+        })
+        .await
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let outputs = manifest().await;
+    assert_eq!(outputs.len(), 1, "premise: only the pass's output is left");
+    assert_eq!(range(outputs), inputs, "the range of the files it merged");
+    assert!(
+        !provider
+            .bake_seq_prefix_protected_snapshots()
+            .await
+            .expect("bake"),
+        "the bake declines"
+    );
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (id, v) in &mut expected {
+        if SUPERSEDED.contains(id) {
+            *v = -*id;
+        }
+    }
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// A bake that cannot read the current snapshot's manifest does not know
+/// whether the snapshot holds rows older than the tombstones, so it prunes
+/// none: pruned, the versions they hide would be read beside the newer ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bake_that_cannot_read_the_current_manifest_prunes_no_tombstone() {
+    const SUPERSEDED: [i64; 5] = [5, 6, 105, 106, 205];
+    let placed = Placed::seeded("keyed_bake_unreadable_manifest").await;
+    let provider = &placed.provider;
+    for id in SUPERSEDED {
+        upsert_row(provider, id, -id).await;
+    }
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (id, v) in &mut expected {
+        if SUPERSEDED.contains(id) {
+            *v = -*id;
+        }
+    }
+    assert_eq!(sorted_rows(provider).await, expected, "premise");
+    *provider.write_admission.test_unreadable_snapshot.lock() =
+        Some(provider.get_current_snapshot_id());
+    let baked = provider
+        .bake_seq_prefix_protected_snapshots()
+        .await
+        .expect("bake");
+    *provider.write_admission.test_unreadable_snapshot.lock() = None;
+    assert_eq!(sorted_rows(provider).await, expected, "each key once");
+    // A write after it, since a scan until then may reuse the view an earlier
+    // one captured with every tombstone.
+    insert_batch(provider, racing_rows()).await;
+    expected.extend(rows_in(
+        SEEDED_WRITES * ROWS_PER_WRITE..(SEEDED_WRITES + 1) * ROWS_PER_WRITE,
+    ));
+    assert_eq!(
+        sorted_rows(provider).await,
+        expected,
+        "each key once after the next write"
+    );
+    assert!(!baked, "the bake declines");
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// A pick of every file of a keyed table with no key delete pending commits in
+/// place beside an append that finished while it encoded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pick_of_every_file_commits_in_place_while_no_key_delete_is_pending() {
+    let placed = Placed::seeded("keyed_in_place_covering").await;
+    let provider = &placed.provider;
+    let source = provider.get_current_snapshot_id();
+    let committed = small_file_pass(provider, |racer| {
+        Box::pin(async move { insert_batch(&racer, racing_rows()).await })
+    })
+    .await;
+    assert!(committed, "the pass commits beside the finished append");
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let expected = rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE);
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// A pick of every file while key deletes are pending is the full rewrite,
+/// which drops the deletes it applies for the same encode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pick_of_every_file_drops_the_key_deletes_it_applies() {
+    let placed = Placed::seeded("keyed_covering_with_deletes").await;
+    let provider = &placed.provider;
+    upsert_row(provider, 5, -5).await;
+    assert!(provider.has_pending_deletions(), "premise: a key tombstone");
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Full
+    );
+    assert!(!provider.has_pending_deletions(), "the tombstone is gone");
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    expected[5].1 = -5;
+    assert_eq!(sorted_rows(provider).await, expected);
+}
+
+/// A pass committed in place writes the rows its inputs held, so the table's
+/// maintained aggregates still describe it: queries keep being answered from
+/// them. Only a rebuild, a scan of the whole table, brings back ones marked
+/// stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_pass_committed_in_place_keeps_the_maintained_aggregates_current() {
+    let shape = Shape {
+        picks_two: true,
+        aggregate: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_in_place_aggregates", shape).await;
+    let provider = &placed.provider;
+    let rows = SEEDED_WRITES * ROWS_PER_WRITE;
+    let expected = (rows, (0..rows).map(|id| id * 10).sum());
+    assert_eq!(
+        maintained_count_and_sum(provider),
+        Some(expected),
+        "premise: the maintained aggregate is current before the pass"
+    );
+    let source = provider.get_current_snapshot_id();
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    assert_eq!(maintained_count_and_sum(provider), Some(expected));
+    assert_eq!(count_and_sum(provider).await, expected, "as a scan counts");
+}
+
+/// A rebuild of the maintained aggregates that scanned the files a pass then
+/// merged installs what it counted: the pass changed the files, not the rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_aggregate_rebuild_that_scanned_before_an_in_place_pass_counts_every_row() {
+    let shape = Shape {
+        aggregate: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_in_place_rebuild", shape).await;
+    let provider = &placed.provider;
+    let source = provider.get_current_snapshot_id();
+    let rewrite = placed.subset_rewrite().await;
+    let committed = Arc::new(AtomicBool::new(false));
+    let hook_committed = Arc::clone(&committed);
+    *provider.test_post_maintained_aggregate_scan_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            hook_committed.store(rewrite.await.expect("the pass runs"), Ordering::SeqCst);
+        })
+    }));
+    let _ = provider
+        .rebuild_maintained_aggregates_from_visible_state()
+        .await
+        .expect("rebuild");
+    assert!(
+        committed.load(Ordering::SeqCst),
+        "premise: the pass committed"
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let scanned = count_and_sum(provider).await;
+    assert_eq!(scanned.0, SEEDED_WRITES * ROWS_PER_WRITE);
+    assert_eq!(maintained_count_and_sum(provider), Some(scanned));
+}
+
+/// Writes that land while a pass encodes change the maintained aggregates as
+/// they would without the pass: what a query is answered from never lacks them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintained_aggregates_never_lack_writes_that_landed_during_an_in_place_pass() {
+    let shape = Shape {
+        aggregate: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_in_place_aggregate_writes", shape).await;
+    let provider = &placed.provider;
+    assert!(
+        maintained_count_and_sum(provider).is_some(),
+        "premise: current before the pass"
+    );
+    assert!(
+        small_file_pass(provider, |racer| {
+            Box::pin(async move {
+                insert_batch(&racer, racing_rows()).await;
+                upsert_row(&racer, 5, -5).await;
+            })
+        })
+        .await
+    );
+    let (rows, sum) = every_row();
+    let expected = (rows, sum - 50 - 5);
+    assert_eq!(count_and_sum(provider).await, expected, "a scan");
+    let maintained = maintained_count_and_sum(provider);
+    assert!(
+        maintained.is_none_or(|served| served == expected),
+        "{maintained:?} served, {expected:?} in the table"
+    );
+    let _ = provider
+        .rebuild_maintained_aggregates_from_visible_state()
+        .await
+        .expect("rebuild");
+    assert_eq!(maintained_count_and_sum(provider), Some(expected));
+}
+
+/// Without a protected snapshot either, a pass over the memory ceiling drops
+/// the key deletes it applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_over_the_ceiling_drops_the_deletes_of_a_table_with_no_protected_snapshot() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_deletes_over_ceiling", shape).await;
+    let provider = &placed.provider;
+    let ctx = SessionContext::new();
+    let gone = datafusion_expr::col("id").in_list(
+        [5_i64, 105, 205]
+            .into_iter()
+            .map(datafusion_expr::lit)
+            .collect(),
+        false,
+    );
+    let plan = provider
+        .delete_from(&ctx.state(), vec![gone])
+        .await
+        .expect("plan the DELETE");
+    collect(plan, ctx.task_ctx()).await.expect("DELETE");
+    assert!(
+        provider.has_pending_deletions() && provider.protected_snapshot_ids().is_empty(),
+        "premise: key deletes and no protected snapshot"
+    );
+    *placed.pool.limit.lock() = Some(provider.pk_deletion_strategy.approx_resident_bytes());
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Full
+    );
+    assert!(
+        !provider.has_pending_deletions(),
+        "the tombstones are dropped"
+    );
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    expected.retain(|(id, _)| ![5, 105, 205].contains(id));
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// A small-file pass in place folds no protected snapshot, so the compaction
+/// trigger that ran it goes on to merge them. Ended there, a table whose
+/// appends keep a small-file pass due at every tick would never merge them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_trigger_merges_protected_snapshots_after_a_pass_in_place() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_trigger_merges_protected", shape).await;
+    let provider = &placed.provider;
+    // Claimed, so no write starts a pass of its own: only the call below runs one.
+    provider
+        .post_write_compaction_state
+        .store(COALESCED_TASK_RUNNING, Ordering::Release);
+    let count = provider.protected_merge_min_inputs().max(5);
+    let superseded: Vec<i64> = (0..i64::try_from(count).expect("fits")).collect();
+    for &id in &superseded {
+        upsert_row(provider, id, -id - 1).await;
+    }
+    assert_eq!(provider.protected_snapshot_ids().len(), count, "premise");
+    let source = provider.get_current_snapshot_id();
+    small_files_are_due(provider).await;
+    assert!(
+        crate::provider::compaction::CompactionRunner::run_compaction_trigger(provider)
+            .await
+            .expect("the trigger runs")
+    );
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let left = provider.protected_snapshot_ids().len();
+    assert!(left < count, "{left} of {count} protected snapshots left");
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (id, v) in &mut expected {
+        if superseded.contains(id) {
+            *v = -*id - 1;
+        }
+    }
+    // Released, since a reopen waits for the table's own passes to end.
+    provider
+        .post_write_compaction_state
+        .store(COALESCED_TASK_IDLE, Ordering::Release);
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// Key deletes over the memory ceiling are reclaimed by a full rewrite with no
+/// small file due. After one that left them over it, the next waits for the pace
+/// of whole-table reclaims, and a small-file pass meanwhile commits in place;
+/// after one that brought them under it, the next runs as soon as they are over
+/// it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_deletes_over_the_ceiling_are_reclaimed_at_the_whole_table_pace() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_ceiling_pace", shape).await;
+    let provider = &placed.provider;
+    provider
+        .post_write_compaction_state
+        .store(COALESCED_TASK_RUNNING, Ordering::Release);
+    for id in [5, 105, 205] {
+        upsert_row(provider, id, -id).await;
+    }
+    *placed.pool.limit.lock() = Some(provider.pk_deletion_strategy.approx_resident_bytes());
+    assert!(
+        provider.deletion_index_over_memory_ceiling()
+            && !provider.new_current_files_above_compaction_threshold(),
+        "premise: over the ceiling with no small-file pass due"
+    );
+    let pace = provider.context.whole_table_reclaim_pace();
+    pace.record(Duration::from_secs(3_600), Instant::now(), true);
+    assert!(
+        !provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the pass runs"),
+        "a reclaim that ran for an hour and left the index over just ended"
+    );
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert!(provider.has_pending_deletions(), "in place drops none");
+
+    pace.forget();
+    let started = Instant::now();
+    assert!(pace.due(started), "premise: nothing recorded");
+    assert!(
+        provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the reclaim runs"),
+        "the reclaim is due"
+    );
+    assert!(!pace.due(started), "the reclaim records the time it took");
+    assert!(!provider.has_pending_deletions(), "it drops the deletes");
+
+    for id in [6, 106, 206] {
+        upsert_row(provider, id, -id).await;
+    }
+    assert!(
+        provider.deletion_index_over_memory_ceiling() && !pace.due(started),
+        "premise: over the ceiling again within the pace"
+    );
+    // As if the reclaim had just ended after an hour, so only its outcome can make
+    // the next one due.
+    pace.record(Duration::from_secs(3_600), Instant::now(), false);
+    assert!(
+        provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the reclaim runs"),
+        "the last reclaim brought the index under the ceiling"
+    );
+    assert!(!provider.has_pending_deletions(), "it drops the deletes");
+    assert!(
+        pace.due_over_ceiling(started),
+        "a reclaim that brought the index under the ceiling records so"
+    );
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (id, v) in &mut expected {
+        if [5, 6, 105, 106, 205, 206].contains(id) {
+            *v = -*id;
+        }
+    }
+    // Released, since a reopen waits for the table's own passes to end.
+    provider
+        .post_write_compaction_state
+        .store(COALESCED_TASK_IDLE, Ordering::Release);
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// Neither scans nor writers wait while a keyed table's pass commits its record:
+/// an upsert commits, and a scan reads it once, both before the record is sent
+/// and between its commit and the pass's publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scans_and_upserts_finish_while_a_keyed_pass_commits_in_place() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_commit_blocks_no_scan", shape).await;
+    let provider = &placed.provider;
+    upsert_row(provider, 5, -5).await;
+    let expected = |superseded: &[i64]| {
+        let mut rows = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+        for (id, v) in &mut rows {
+            if superseded.contains(id) {
+                *v = -*id;
+            }
+        }
+        rows
+    };
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let upsert_and_scan = |id: i64| -> TestPostCaptureHook {
+        let racer = provider.clone_for_write();
+        let seen = seen_tx.clone();
+        Box::new(move || {
+            Box::pin(async move {
+                let read = tokio::time::timeout(Duration::from_secs(20), async {
+                    upsert_row(&racer, id, -id).await;
+                    sorted_rows(&racer).await
+                })
+                .await;
+                let _ = seen.send(read.ok());
+            })
+        })
+    };
+    *provider.test_in_place_before_buffer_hook.lock() = Some(upsert_and_scan(6));
+    *provider.test_in_place_committed_hook.lock() = Some(upsert_and_scan(106));
+    let source = provider.get_current_snapshot_id();
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    assert_eq!(
+        seen_rx.try_recv().expect("a scan before the commit"),
+        Some(expected(&[5, 6])),
+        "before the record is sent"
+    );
+    assert_eq!(
+        seen_rx.try_recv().expect("a scan after the commit"),
+        Some(expected(&[5, 6, 106])),
+        "between the commit and the publish"
+    );
+    reads_the_same_until_folded(&placed, &expected(&[5, 6, 106])).await;
+}
+
+/// Upserts `id` with no keyset cached, so the key index must answer. Returns the
+/// batches it answered.
+async fn upsert_through_index(provider: &CayenneTableProvider, id: i64, v: i64) -> u64 {
+    *provider.pk_keyset_cache.lock() = None;
+    let before = provider.indexed_upsert_batches();
+    upsert_row(provider, id, v).await;
+    provider.indexed_upsert_batches() - before
+}
+
+/// Upserts that validate through the key index find every stored key while a
+/// keyed table's pass replaces files in place: before its record is sent,
+/// between its commit and its publish, and once the files it wrote are current.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn indexed_upserts_find_every_key_while_a_keyed_pass_commits_in_place() {
+    let shape = Shape {
+        picks_two: true,
+        indexed: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_in_place_indexed", shape).await;
+    let provider = &placed.provider;
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    let new_key = SEEDED_WRITES * ROWS_PER_WRITE;
+
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    // A key of each seeded file, so the picked files hold two of them.
+    let upsert_each_file = |offset: i64| -> TestPostCaptureHook {
+        let racer = provider.clone_for_write();
+        let seen = seen_tx.clone();
+        Box::new(move || {
+            Box::pin(async move {
+                let mut answered = 0;
+                for file in 0..SEEDED_WRITES {
+                    let id = file * ROWS_PER_WRITE + offset;
+                    answered += upsert_through_index(&racer, id, -id).await;
+                }
+                let _ = seen.send((answered, sorted_rows(&racer).await));
+            })
+        })
+    };
+    *provider.test_in_place_before_buffer_hook.lock() = Some(upsert_each_file(6));
+    *provider.test_in_place_committed_hook.lock() = Some(upsert_each_file(7));
+    let source = provider.get_current_snapshot_id();
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+
+    let mut supersede = |offset: i64| {
+        for file in 0..SEEDED_WRITES {
+            let id = file * ROWS_PER_WRITE + offset;
+            expected[usize::try_from(id).expect("fits")].1 = -id;
+        }
+        expected.clone()
+    };
+    let (answered, read) = seen_rx.try_recv().expect("upserts before the commit");
+    assert_eq!(read, supersede(6), "before the record is sent");
+    assert_eq!(answered, 3, "the index answered before the record is sent");
+    let (_, read) = seen_rx.try_recv().expect("upserts after the commit");
+    assert_eq!(read, supersede(7), "between the commit and the publish");
+
+    let mut answered = 0;
+    for file in 0..SEEDED_WRITES {
+        let id = file * ROWS_PER_WRITE + 8;
+        answered += upsert_through_index(provider, id, -id).await;
+    }
+    answered += upsert_through_index(provider, new_key, -new_key).await;
+    assert_eq!(answered, 4, "the index covers the files the pass wrote");
+    let mut expected = supersede(8);
+    expected.push((new_key, -new_key));
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// `provider`'s object-native catalog.
+fn native(provider: &CayenneTableProvider) -> &ObjectNativeCatalog {
+    provider
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("an object-native catalog")
+}
+
+/// How many commits the log of `provider`'s dataset has made.
+async fn last_commit(provider: &CayenneTableProvider) -> u64 {
+    native(provider).test_last_commit(provider.table_id()).await
+}
+
+/// Runs a pass beside a write that buffers nothing, and `work` once the pass has
+/// left its record to join a commit for up to `joins_for`. Returns whether the
+/// pass committed, and what `work` returned.
+async fn pass_with_a_joining_record<T: Send + 'static>(
+    provider: &CayenneTableProvider,
+    joins_for: Duration,
+    work: impl FnOnce(CayenneTableProvider) -> futures::future::BoxFuture<'static, T> + Send + 'static,
+) -> (bool, T) {
+    *provider.test_in_place_commit_joins_for.lock() = Some(joins_for);
+    let writer = provider.clone_for_write();
+    let work = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !native(&writer).test_joining(writer.table_id()).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the pass leaves its record to join");
+        work(writer).await
+    });
+    let committed = small_file_pass(provider, |racer| {
+        Box::pin(async move {
+            drop(racer.admit_write().expect("a write beside the pass"));
+        })
+    })
+    .await;
+    (committed, work.await.expect("the work beside the pass"))
+}
+
+/// Longer than any test takes, so a pass that waits this long to join a commit
+/// ends its wait only by joining one.
+const JOINS_UNTIL_CARRIED: Duration = Duration::from_secs(60);
+
+/// A table whose small-file pass merges two of its files in place.
+async fn picks_two(name: &'static str) -> Placed {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with(name, shape).await;
+    placed
+        .provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the seed's maintenance");
+    placed
+}
+
+/// A keyed table's pass leaves its record for the next write's commit to carry,
+/// so a write that lands beside it does not wait for a commit of the pass's own:
+/// one commit carries both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_pass_in_place_commits_with_the_write_that_follows_it() {
+    let placed = picks_two("keyed_commit_joined").await;
+    let provider = &placed.provider;
+    let before = last_commit(provider).await;
+    let (committed, before_the_write) =
+        pass_with_a_joining_record(provider, JOINS_UNTIL_CARRIED, |writer| {
+            Box::pin(async move {
+                let commits = last_commit(&writer).await;
+                upsert_row(&writer, 5, -5).await;
+                commits
+            })
+        })
+        .await;
+    assert!(committed);
+    assert_eq!(
+        (
+            before_the_write - before,
+            last_commit(provider).await - before
+        ),
+        (0, 1),
+        "(commits before the upsert, commits once both landed)"
+    );
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    expected[5].1 = -5;
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// A write whose own changes have committed acknowledges without waiting for the
+/// record a keyed table's pass left to join a commit, and begins no commit for
+/// it. The pass commits the record itself once no write has carried it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledgement_does_not_commit_the_record_a_keyed_pass_left_to_join() {
+    let placed = picks_two("keyed_commit_not_awaited").await;
+    let provider = &placed.provider;
+    let source = provider.get_current_snapshot_id();
+    let before = last_commit(provider).await;
+    let (committed, acknowledged) =
+        pass_with_a_joining_record(provider, Duration::from_secs(5), |writer| {
+            Box::pin(async move {
+                writer
+                    .catalog
+                    .commit_pending_for(writer.table_id())
+                    .await
+                    .expect("acknowledge");
+                (
+                    last_commit(&writer).await,
+                    native(&writer).test_joining(writer.table_id()).await,
+                )
+            })
+        })
+        .await;
+    assert_eq!(
+        acknowledged,
+        (before, true),
+        "(commits once acknowledged, whether the pass's record was still joining)"
+    );
+    assert!(committed);
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    assert_eq!(
+        last_commit(provider).await - before,
+        1,
+        "the pass committed its record itself"
+    );
+    reads_the_same_until_folded(&placed, &rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE)).await;
+}
+
+/// A keyed table's pass with no write beside it commits at once: no commit is
+/// coming for its record to join, and maintenance queued behind it would wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_pass_with_no_write_beside_it_commits_at_once() {
+    let placed = picks_two("keyed_commit_alone").await;
+    let provider = &placed.provider;
+    *provider.test_in_place_commit_joins_for.lock() = Some(JOINS_UNTIL_CARRIED);
+    let before = last_commit(provider).await;
+    let committed = tokio::time::timeout(
+        JOINS_UNTIL_CARRIED / 2,
+        small_file_pass(provider, |_| Box::pin(async {})),
+    )
+    .await;
+    assert_eq!(
+        (committed.ok(), last_commit(provider).await - before),
+        (Some(true), 1)
+    );
+    reads_the_same_until_folded(&placed, &rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE)).await;
+}
+
+/// An overwrite that arrives while a keyed table's pass waits to join a commit
+/// carries the pass's record, which it applies after: the table holds only the
+/// overwrite's rows, there and after a reopen. The files the pass wrote were never
+/// live between two commits, so no commit retires them, and the orphan sweep
+/// deletes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overwrite_that_carries_a_keyed_passs_record_serves_only_its_rows() {
+    let placed = picks_two("keyed_overwrite_joining").await;
+    let provider = &placed.provider;
+    let before = last_commit(provider).await;
+    let source = provider.get_current_snapshot_id();
+    let (_, ()) = pass_with_a_joining_record(provider, JOINS_UNTIL_CARRIED, |writer| {
+        Box::pin(async move {
+            try_write(&writer, InsertOp::Overwrite, rows(1_000, 50))
+                .await
+                .expect("the overwrite commits");
+        })
+    })
+    .await;
+    assert_ne!(provider.get_current_snapshot_id(), source, "overwritten");
+    assert!(last_commit(provider).await > before, "premise: committed");
+    let expected = rows_in(1_000..1_050);
+    assert_eq!(sorted_rows(provider).await, expected);
+    let reopened = placed.reopen().await;
+    assert_eq!(sorted_rows(&reopened).await, expected, "after a reopen");
+    reopened.set_orphan_age_floor(Duration::ZERO);
+    let swept = reopened
+        .sweep_orphan_files_now()
+        .await
+        .expect("sweep the orphans");
+    assert!(
+        !swept.retired.is_empty(),
+        "premise: the pass's files were left to the sweep: {swept:?}"
+    );
+    reopened.reclaim_retired_snapshots_now().await;
+    let live: Vec<String> = reopened
+        .list_snapshot_files_with_sizes(&reopened.get_current_snapshot_id())
+        .await
+        .expect("list the current snapshot")
+        .into_iter()
+        .map(|(name, _)| name.rsplit('/').next().unwrap_or_default().to_string())
+        .collect();
+    let mut stored: Vec<String> =
+        futures::TryStreamExt::try_collect::<Vec<_>>(placed.bucket.list(None))
+            .await
+            .expect("list the bucket")
+            .into_iter()
+            .filter_map(|object| object.location.filename().map(str::to_string))
+            .filter(|name| name.ends_with(".vortex"))
+            .collect();
+    stored.sort_unstable();
+    let mut live = live;
+    live.sort_unstable();
+    assert_eq!(stored, live, "only the overwrite's files are left");
+    assert_eq!(sorted_rows(&reopened).await, expected, "after the sweep");
+}
+
+/// A query that arrives while a change batch is partly visible reads the table as
+/// it was captured before the batch. A keyed table's pass that commits in place
+/// meanwhile leaves that capture readable: it names the files the pass merged,
+/// which stay in storage for the data-file retention, and hides the rows the key
+/// deletes it captured name. So the query reads every row once, without waiting
+/// for the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_pass_in_place_leaves_the_capture_from_before_a_batch_readable() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_capture_before_batch", shape).await;
+    let provider = &placed.provider;
+    for id in [5, 105, 205] {
+        upsert_row(provider, id, -id).await;
+    }
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (id, v) in &mut expected {
+        if [5, 105, 205].contains(id) {
+            *v = -*id;
+        }
+    }
+    assert_eq!(sorted_rows(provider).await, expected, "premise");
+    let before = provider.capture_before_batch().await;
+    assert!(before.is_some(), "premise: captured before the batch");
+    let batch = provider.show_batch_whole(before).await;
+    let source = provider.get_current_snapshot_id();
+    let files = |provider: &CayenneTableProvider| {
+        let provider = provider.clone_for_write();
+        let source = source.clone();
+        async move {
+            provider
+                .list_snapshot_files_with_sizes(&source)
+                .await
+                .expect("list the current snapshot")
+                .len()
+        }
+    };
+    let files_before = files(provider).await;
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(
+        (
+            provider.get_current_snapshot_id() == source,
+            files(provider).await < files_before
+        ),
+        (true, true),
+        "premise: (committed in place, fewer files)"
+    );
+    let read = tokio::time::timeout(Duration::from_secs(10), sorted_rows(provider)).await;
+    assert_eq!(read.ok(), Some(expected.clone()), "while partly visible");
+    drop(batch);
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// An overwrite that replaces the snapshot while a keyed table's pass commits in
+/// place keeps the table: the pass's record is refused when the overwrite landed
+/// first, and changes nothing the overwrite serves when it landed second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overwrite_during_a_keyed_commit_in_place_serves_only_its_rows() {
+    for before_the_record in [true, false] {
+        let shape = Shape {
+            picks_two: true,
+            ..Shape::default()
+        };
+        let name = if before_the_record {
+            "keyed_overwrite_before_record"
+        } else {
+            "keyed_overwrite_after_record"
+        };
+        let placed = Placed::seeded_with(name, shape).await;
+        let provider = &placed.provider;
+        let racer = provider.clone_for_write();
+        let hook: TestPostCaptureHook = Box::new(move || {
+            Box::pin(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    try_write(&racer, InsertOp::Overwrite, rows(1_000, 50)),
+                )
+                .await
+                .expect("the overwrite does not wait for the pass")
+                .expect("the overwrite commits");
+            })
+        });
+        if before_the_record {
+            *provider.test_in_place_before_buffer_hook.lock() = Some(hook);
+        } else {
+            *provider.test_in_place_committed_hook.lock() = Some(hook);
+        }
+        let source = provider.get_current_snapshot_id();
+        assert_eq!(
+            small_file_pass(provider, |_| Box::pin(async {})).await,
+            !before_the_record,
+            "whether the pass committed"
+        );
+        assert_ne!(provider.get_current_snapshot_id(), source, "overwritten");
+        reads_the_same_until_folded(&placed, &rows_in(1_000..1_050)).await;
+    }
+}
+
+/// A pass committed in place drops no key tombstone. Where they hold more than
+/// their share of the query memory pool, a table with protected snapshots takes
+/// the full rewrite, which drops those it applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_over_the_deletion_memory_ceiling_drops_the_key_deletes_it_applies() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_over_ceiling", shape).await;
+    let provider = &placed.provider;
+    for id in [5, 105, 205] {
+        upsert_row(provider, id, -id).await;
+    }
+    let held = provider.pk_deletion_strategy.approx_resident_bytes();
+    *placed.pool.limit.lock() = Some(held);
+    assert!(
+        held > 0 && provider.deletion_index_over_memory_ceiling(),
+        "premise: the tombstones hold the whole of the pool's limit"
+    );
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Full
+    );
+    assert!(
+        !provider.has_pending_deletions(),
+        "the tombstones are dropped"
+    );
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (id, v) in &mut expected {
+        if [5, 105, 205].contains(id) {
+            *v = -*id;
+        }
+    }
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// Regression test for #17176: an append that finished during the encode made
+/// the pass discard its work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subset_rewrite_of_a_keyed_table_commits_in_place_beside_a_finished_append() {
+    subset_rewrite_with_writes_finished_during_its_encode(
+        "keyed_in_place_vs_append",
+        FinishedDuringTheEncode::Append,
+    )
+    .await;
+}
+
+/// The rows the pass wrote hold a key deleted after it read its inputs: the
+/// key's delete hides the old row there as it did in the input, and not the
+/// row inserted since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subset_rewrite_of_a_keyed_table_commits_in_place_beside_a_delete_and_a_reinsert() {
+    subset_rewrite_with_writes_finished_during_its_encode(
+        "keyed_in_place_vs_delete_reinsert",
+        FinishedDuringTheEncode::DeleteAndReinsert,
+    )
+    .await;
+}
+
 async fn replacement_with_a_followed_insert_open(
     name: &'static str,
     shared_catalog: bool,
@@ -853,9 +2328,9 @@ async fn replacement_with_a_followed_insert_open(
         "premise: the first provider's rewrite commits while the INSERT writes"
     );
     let rewritten = provider.get_current_snapshot_id();
-    assert_ne!(
+    assert_eq!(
         rewritten, source,
-        "premise: the rewrite replaced the snapshot"
+        "premise: the subset rewrite committed in place"
     );
     let quiesced_with_the_insert_open =
         tokio::time::timeout(Duration::from_secs(5), provider.quiesce())
@@ -930,9 +2405,12 @@ async fn replacement_with_a_followed_insert_open(
                 total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
             };
             let generation = replacement.current_dir_generation.load(Ordering::Relaxed);
+            let credits = replacement
+                .new_files_since_last_compaction
+                .load(Ordering::Acquire);
             replacement
                 .rewrite_current_snapshot_small_file_subset(
-                    &candidate, &files, &rewritten, generation,
+                    &candidate, &files, &rewritten, generation, credits,
                 )
                 .await
         }
@@ -1271,8 +2749,13 @@ async fn pass_with_an_insert_committed_meanwhile(
                 total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
             };
             let generation = passing.current_dir_generation.load(Ordering::Relaxed);
+            let credits = passing
+                .new_files_since_last_compaction
+                .load(Ordering::Acquire);
             passing
-                .rewrite_current_snapshot_small_file_subset(&candidate, &files, &source, generation)
+                .rewrite_current_snapshot_small_file_subset(
+                    &candidate, &files, &source, generation, credits,
+                )
                 .await
         }
         ReplacementPass::Datalake => passing.promote_warm_to_cold().await,
@@ -1313,7 +2796,8 @@ async fn pass_with_an_insert_committed_meanwhile(
             rows_after_reopen.len()
         ),
         (
-            false,
+            // Only the subset rewrite commits in place, beside the INSERT's file.
+            matches!(pass, ReplacementPass::Rewrite(ReplacementRewrite::Subset)),
             expected.len(),
             i64::try_from(expected.len()).expect("fits"),
             expected.len(),
@@ -1325,7 +2809,7 @@ async fn pass_with_an_insert_committed_meanwhile(
     );
     assert_eq!(
         rows_before_reload, expected,
-        "the rows the pass's provider serves once its pass is refused"
+        "the rows the pass's provider serves once its pass ends"
     );
     assert_eq!(
         rows_now, expected,
@@ -1372,6 +2856,11 @@ async fn datalake_move_with_a_late_write(name: &'static str, late: LateWrite) {
             datalake: true,
             upsert: matches!(late, LateWrite::ResolvedAppend),
             inline: matches!(late, LateWrite::Inline),
+            picks_two: false,
+            aggregate: false,
+            inferred_sort: false,
+            indexed: false,
+            spills_records: false,
         },
     )
     .await;
@@ -1462,6 +2951,11 @@ async fn a_move_to_the_datalake_lands_over_a_protected_snapshot_it_read() {
             datalake: true,
             upsert: true,
             inline: false,
+            picks_two: false,
+            aggregate: false,
+            inferred_sort: false,
+            indexed: false,
+            spills_records: false,
         },
     )
     .await;
@@ -1618,8 +3112,13 @@ async fn delete_on_the_replaced_provider_during_a_replacements_pass(
                 total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
             };
             let generation = replacement.current_dir_generation.load(Ordering::Relaxed);
+            let credits = replacement
+                .new_files_since_last_compaction
+                .load(Ordering::Acquire);
             replacement
-                .rewrite_current_snapshot_small_file_subset(&candidate, &files, &source, generation)
+                .rewrite_current_snapshot_small_file_subset(
+                    &candidate, &files, &source, generation, credits,
+                )
                 .await
         }
         ReplacementPass::Datalake => replacement.promote_warm_to_cold().await,
@@ -2157,6 +3656,56 @@ async fn a_replaced_provider_commits_no_maintenance() {
     );
     assert_eq!(rows_now, expected, "the rows the replacement serves");
     assert_eq!(rows_after_reopen, expected, "the rows after a reopen");
+}
+
+/// As above, for a rewrite that has read its rows when the take-over closes the
+/// provider's maintenance, so its commit is what the catalog refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_that_a_take_over_overtakes_commits_nothing() {
+    let placed = Arc::new(Placed::seeded("overtaken_rewrite_commits_nothing").await);
+    let (opened, mut replacement) = tokio::sync::oneshot::channel();
+    let overtaking = Arc::clone(&placed);
+    *placed.provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            // Unlike a reload, it does not wait for the rewrite to end.
+            let ctx = SessionContext::new();
+            let replacement = Placed::builder(
+                &overtaking.bucket,
+                &overtaking.data_url,
+                Arc::clone(&overtaking.provider.catalog),
+                &ctx,
+            )
+            .with_snapshot_dir_pins(overtaking.provider.snapshot_dir_pins())
+            .open(overtaking.name)
+            .await
+            .expect("open the replacement over the pins");
+            let snapshot = replacement.get_current_snapshot_id();
+            let _ = opened.send((replacement, snapshot));
+        })
+    }));
+    let rewritten = tokio::time::timeout(
+        Duration::from_secs(60),
+        placed.provider.force_full_compaction(),
+    )
+    .await
+    .expect("the overtaken rewrite ends");
+    let (replacement, snapshot_before) = replacement
+        .try_recv()
+        .expect("the rewrite reached its commit");
+    let error = rewritten.expect_err("the catalog refuses the rewrite's commit");
+    assert!(
+        error.to_string().contains(&format!(
+            "Table '{}' was reloaded while this change ran, so the change was not committed",
+            placed.name
+        )),
+        "{error}"
+    );
+    let expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    assert_eq!(sorted_rows(&replacement).await, expected, "the replacement");
+    replacement.quiesce().await;
+    let reopened = placed.reopen().await;
+    assert_eq!(reopened.get_current_snapshot_id(), snapshot_before);
+    assert_eq!(sorted_rows(&reopened).await, expected, "after a reopen");
 }
 
 /// A table without a primary key in `dir`, whose catalog is a `SQLite` file
@@ -2795,4 +4344,687 @@ async fn cancelled_delete_commit_then_writes(
         Some(expected),
         "the rows after a reopen, without the deleted ones"
     );
+}
+
+/// A keyed table's pass run inside a caller's deferred scope lets only its own
+/// record join a commit. The caller's change, buffered before the pass's record,
+/// is still what an acknowledgement outside the scope waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_pass_in_a_deferred_scope_leaves_the_scopes_change_awaited() {
+    let placed = picks_two("keyed_commit_nested").await;
+    let provider = &placed.provider;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let writer = provider.clone_for_write();
+    *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            // Run by the pass, so inside the caller's scope.
+            writer
+                .catalog
+                .increment_sequence_number(writer.table_id())
+                .await
+                .expect("buffer the scope's change");
+            let _ = tx.send(last_commit(&writer).await);
+        })
+    }));
+    // The work is spawned, so it acknowledges outside the caller's scope.
+    let (committed, commits) = crate::catalog::with_deferred_commits(pass_with_a_joining_record(
+        provider,
+        Duration::from_secs(5),
+        |other| {
+            Box::pin(async move {
+                let before = rx.await.expect("the pass reached its commit");
+                let buffered = last_commit(&other).await - before;
+                other
+                    .catalog
+                    .commit_pending_for(other.table_id())
+                    .await
+                    .expect("acknowledge");
+                (buffered, last_commit(&other).await - before)
+            })
+        },
+    ))
+    .await;
+    assert!(committed);
+    assert_eq!(
+        commits,
+        (0, 1),
+        "(commits before the acknowledgement, commits once it returned)"
+    );
+}
+
+/// `n` rows from id `start`, whose `v` descends as `id` ascends.
+fn descending_rows(start: i64, n: i64) -> RecordBatch {
+    let ids: Vec<i64> = (start..start + n).collect();
+    let values: Vec<i64> = ids.iter().map(|id| -id).collect();
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .expect("batch")
+}
+
+/// Has `scans` scans filter on `column`.
+fn filter_on(provider: &CayenneTableProvider, column: &str, scans: u64) {
+    for _ in 0..scans {
+        provider.filter_column_observations.record_filters(&[
+            datafusion::prelude::ident(column).eq(datafusion::prelude::lit(1_i64))
+        ]);
+    }
+}
+
+fn sorted_by(column: &str) -> FileLayout {
+    FileLayout {
+        columns: vec![column.to_string()],
+        order: FileOrder::Sort,
+    }
+}
+
+/// The layout each file of the current snapshot records, by file name.
+async fn recorded_layouts(provider: &CayenneTableProvider) -> Vec<Option<FileLayout>> {
+    provider
+        .catalog
+        .get_snapshot_files(
+            &provider.table_metadata.table_id,
+            &provider.get_current_snapshot_id(),
+        )
+        .await
+        .expect("read the manifest")
+        .into_iter()
+        .map(|file| file.layout)
+        .collect()
+}
+
+/// The rows as the current snapshot's one file stores them.
+async fn stored_rows(provider: &CayenneTableProvider) -> Vec<(i64, i64)> {
+    assert_eq!(
+        recorded_layouts(provider).await.len(),
+        1,
+        "premise: one file, so one stored order"
+    );
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    ctx.register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register");
+    let batches = ctx
+        .sql("SELECT id, v FROM t")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("scan");
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let column = |i: usize| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("an Int64 column")
+                    .clone()
+            };
+            let (ids, values) = (column(0), column(1));
+            (0..batch.num_rows()).map(move |row| (ids.value(row), values.value(row)))
+        })
+        .collect()
+}
+
+/// A keyed table with an inferred sort whose queries filter on `v`, laid out by `v` in
+/// place, and the rows it holds.
+async fn laid_out_by_v(name: &'static str) -> (Placed, Vec<(i64, i64)>) {
+    let placed = Placed::seeded_with(
+        name,
+        Shape {
+            inferred_sort: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+    let provider = &placed.provider;
+    insert_batch(provider, descending_rows(300, 100)).await;
+    filter_on(provider, "v", 1);
+    let source = provider.get_current_snapshot_id();
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let mut rows = rows_in(0..300);
+    rows.extend((300..400).map(|id| (id, -id)));
+    (placed, rows)
+}
+
+fn by_v(rows: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut rows = rows.to_vec();
+    rows.sort_unstable_by_key(|(_, v)| *v);
+    rows
+}
+
+/// A table with an inferred sort takes the layout its queries filter on in place, beside
+/// an append that finishes while the pass encodes (#17176): the pass commits, its files
+/// record the layout, and no row is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inferred_sort_table_is_laid_out_in_place_beside_an_append() {
+    let placed = Placed::seeded_with(
+        "layout_beside_append",
+        Shape {
+            inferred_sort: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+    let provider = &placed.provider;
+    filter_on(provider, "v", 1);
+    let source = provider.get_current_snapshot_id();
+    let committed = small_file_pass(provider, |racer| {
+        Box::pin(async move { insert_batch(&racer, racing_rows()).await })
+    })
+    .await;
+    assert!(committed, "the pass commits beside the finished append");
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let mut layouts = recorded_layouts(provider).await;
+    layouts.sort_by_key(Option::is_some);
+    assert_eq!(
+        layouts,
+        [None, Some(sorted_by("v"))],
+        "the append's, the pass's"
+    );
+    let expected = rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE);
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// A layout pass takes the files too large for an ordinary pass as well, beside an append
+/// that finishes while it encodes: none is left in the old layout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_pass_takes_the_files_an_ordinary_pass_leaves() {
+    let placed = inferred_sort_table("layout_settled_file").await;
+    let provider = &placed.provider;
+    insert_batch(provider, descending_rows(10_000, 50_000)).await;
+    assert!(provider.force_full_compaction().await.expect("rewrite"));
+    assert_eq!(recorded_layouts(provider).await, [Some(sorted_by("id"))]);
+    let list = async || {
+        provider
+            .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+            .await
+            .expect("list the current snapshot")
+    };
+    let settled = list().await[0].0.clone();
+    insert_batch(provider, descending_rows(60_000, 100)).await;
+    insert_batch(provider, descending_rows(60_100, 100)).await;
+
+    let files = list().await;
+    let small: u64 = files
+        .iter()
+        .filter(|(path, _)| *path != settled)
+        .map(|(_, size)| *size)
+        .sum();
+    let default_target = i64::try_from(provider.context.target_file_size_bytes()).expect("fits");
+    provider
+        .context
+        .set_compaction_picker(2, i64::try_from(small * 4).expect("fits"));
+    let picked = provider
+        .pick_small_file_candidates(&files, &provider.context.compaction_picker_config())
+        .expect("premise: the small files are due");
+    assert_eq!(picked.paths.len(), 2, "premise");
+    assert!(!picked.paths.contains(&settled.as_str()), "premise");
+
+    filter_on(provider, "v", MIN_HITS_TO_REPLACE_LAYOUT);
+    let source = provider.get_current_snapshot_id();
+    let committed = due_small_file_pass(provider, default_target, |racer| {
+        Box::pin(async move { insert_batch(&racer, racing_rows()).await })
+    })
+    .await;
+    assert!(committed);
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    assert!(
+        list().await.iter().all(|(path, _)| *path != settled),
+        "the settled file was rewritten"
+    );
+    let layouts = recorded_layouts(provider).await;
+    assert_eq!(
+        layouts.iter().filter(|layout| layout.is_none()).count(),
+        1,
+        "only the append's: {layouts:?}"
+    );
+    assert!(!layouts.contains(&Some(sorted_by("id"))), "{layouts:?}");
+    let mut expected = rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE);
+    expected.extend((10_000..60_200).map(|id| (id, -id)));
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// The files record the table's layout, so after a restart, before any query, a merge
+/// and a full rewrite both keep it, rather than return to the inferred order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_outlives_a_restart() {
+    let (placed, mut rows) = laid_out_by_v("layout_restart").await;
+    assert_eq!(stored_rows(&placed.provider).await, by_v(&rows));
+
+    let reopened = placed.reopen().await;
+    assert_eq!(recorded_layouts(&reopened).await, [Some(sorted_by("v"))]);
+    insert_batch(&reopened, descending_rows(400, 100)).await;
+    insert_batch(&reopened, descending_rows(500, 100)).await;
+    rows.extend((400..600).map(|id| (id, -id)));
+    assert!(small_file_pass(&reopened, |_| Box::pin(async {})).await);
+    assert_eq!(
+        reopened.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(recorded_layouts(&reopened).await, [Some(sorted_by("v"))]);
+    assert_eq!(stored_rows(&reopened).await, by_v(&rows), "a merge");
+
+    assert!(reopened.force_full_compaction().await.expect("rewrite"));
+    assert_eq!(recorded_layouts(&reopened).await, [Some(sorted_by("v"))]);
+    assert_eq!(stored_rows(&reopened).await, by_v(&rows), "a full rewrite");
+}
+
+/// After a restart the filter counts start again at zero: a few scans on another column
+/// leave the table's layout, and enough of them replace it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_yields_only_to_a_column_filtered_on_often() {
+    let (placed, rows) = laid_out_by_v("layout_replaced").await;
+    let reopened = placed.reopen().await;
+    let current = reopened.get_current_snapshot_id();
+    let due = async || {
+        reopened
+            .in_place_layout_due(&current)
+            .await
+            .expect("read the layout")
+    };
+    filter_on(&reopened, "id", MIN_HITS_TO_REPLACE_LAYOUT - 1);
+    assert_eq!(due().await, None, "too few scans to tell");
+    filter_on(&reopened, "id", 1);
+    assert_eq!(due().await, Some(sorted_by("id")));
+    filter_on(&reopened, "v", MIN_HITS_TO_REPLACE_LAYOUT);
+    assert_eq!(
+        due().await,
+        Some(FileLayout {
+            columns: vec!["id".to_string(), "v".to_string()],
+            order: FileOrder::Hilbert,
+        }),
+        "both columns, filtered on as often"
+    );
+    assert!(
+        reopened
+            .cluster_column_bounds(&[0, 1])
+            .iter()
+            .all(Option::is_some),
+        "a reopened table has the bounds its curve is scaled by"
+    );
+
+    insert_batch(&reopened, descending_rows(400, 100)).await;
+    insert_batch(&reopened, descending_rows(500, 100)).await;
+    let bounds = reopened.cluster_column_bounds(&[0, 1]);
+    assert!(small_file_pass(&reopened, |_| Box::pin(async {})).await);
+    assert_eq!(due().await, None, "the table has the layout");
+    // A Hilbert curve leaves each quadrant of its square once, for good.
+    let key = |value: i64| {
+        super::super::super::clustering::bound_key(
+            &ScalarValue::Int64(Some(value)),
+            &DataType::Int64,
+        )
+        .expect("a key")
+    };
+    let centre: Vec<u128> = bounds
+        .into_iter()
+        .map(|bounds| bounds.map(|(lo, hi)| u128::midpoint(lo, hi)))
+        .collect::<Option<_>>()
+        .expect("bounds");
+    let quadrants = |rows: &[(i64, i64)]| {
+        let mut visits: Vec<_> = rows
+            .iter()
+            .map(|row| (key(row.0) > centre[0], key(row.1) > centre[1]))
+            .collect();
+        visits.dedup();
+        visits
+    };
+    let revisits = |rows: &[(i64, i64)]| {
+        let visits = quadrants(rows);
+        let distinct: std::collections::HashSet<_> = visits.iter().collect();
+        visits.len() - distinct.len()
+    };
+    let mut unordered = by_v(&rows);
+    unordered.extend((400..600).map(|id| (id, -id)));
+    assert!(revisits(&unordered) > 0, "premise");
+    let stored = stored_rows(&reopened).await;
+    assert_eq!(revisits(&stored), 0, "stored along the curve");
+    assert!(
+        !stored.is_sorted_by_key(|(id, _)| *id) && !stored.is_sorted_by_key(|(_, v)| *v),
+        "stored by neither column"
+    );
+    let mut expected = rows;
+    expected.extend((400..600).map(|id| (id, -id)));
+    assert_eq!(sorted_rows(&reopened).await, expected);
+}
+
+/// Lookups by the primary key keep a table in the inferred order across a restart too: one
+/// stray filter does not re-sort it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_stray_filter_after_a_restart_leaves_a_table_sorted_by_its_key() {
+    let placed = Placed::seeded_with(
+        "layout_by_key",
+        Shape {
+            inferred_sort: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+    filter_on(&placed.provider, "id", MIN_HITS_TO_REPLACE_LAYOUT);
+    assert!(small_file_pass(&placed.provider, |_| Box::pin(async {})).await);
+    let reopened = placed.reopen().await;
+    assert_eq!(recorded_layouts(&reopened).await, [Some(sorted_by("id"))]);
+    filter_on(&reopened, "v", 1);
+    let due = reopened
+        .in_place_layout_due(&reopened.get_current_snapshot_id())
+        .await
+        .expect("read the layout");
+    assert_eq!(due, None);
+}
+
+/// A table with key deletes pending is laid out in place too, beside an upsert and a delete
+/// that finish while the pass encodes: superseded and deleted rows stay gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_with_key_deletes_pending_is_laid_out_in_place() {
+    let placed = Placed::seeded_with(
+        "layout_beside_deletes",
+        Shape {
+            inferred_sort: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+    let provider = &placed.provider;
+    upsert_row(provider, 5, 5_000).await;
+    assert!(provider.has_pending_deletions(), "premise");
+    filter_on(provider, "v", 1);
+    let source = provider.get_current_snapshot_id();
+    let committed = small_file_pass(provider, |racer| {
+        Box::pin(async move { upsert_row(&racer, 6, 6_000).await })
+    })
+    .await;
+    assert!(committed, "the pass commits beside the finished upsert");
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let layouts = recorded_layouts(provider).await;
+    assert!(
+        layouts.contains(&Some(sorted_by("v"))),
+        "laid out by the filtered column: {layouts:?}"
+    );
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    expected[5].1 = 5_000;
+    expected[6].1 = 6_000;
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// Lays out `placed`, whose key deletes are pending, in place, with `during` run once the
+/// pass has encoded, and requires that it reads `expected` then and after a reopen.
+async fn lays_out_beside_deletes(
+    placed: &Placed,
+    during: impl FnOnce(CayenneTableProvider) -> futures::future::BoxFuture<'static, ()>
+    + Send
+    + Sync
+    + 'static,
+    expected: &[(i64, i64)],
+) {
+    let provider = &placed.provider;
+    assert!(provider.has_pending_deletions(), "premise");
+    filter_on(provider, "v", 1);
+    let source = provider.get_current_snapshot_id();
+    assert!(small_file_pass(provider, during).await, "commits");
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    assert_eq!(sorted_rows(provider).await, expected);
+    assert_eq!(
+        count_star(provider).await,
+        i64::try_from(expected.len()).expect("fits")
+    );
+    let reopened = placed.reopen().await;
+    assert_eq!(sorted_rows(&reopened).await, expected, "after a reopen");
+    assert_eq!(
+        reopened.force_full_compaction().await.expect("rewrite"),
+        !expected.is_empty(),
+        "folds the protected snapshots and drops the tombstones, where there is a row to write"
+    );
+    assert_eq!(sorted_rows(&reopened).await, expected, "after a rewrite");
+    let again = placed.reopen().await;
+    assert_eq!(sorted_rows(&again).await, expected, "and a reopen of it");
+}
+
+async fn inferred_sort_table(name: &'static str) -> Placed {
+    Placed::seeded_with(
+        name,
+        Shape {
+            inferred_sort: true,
+            ..Shape::default()
+        },
+    )
+    .await
+}
+
+async fn delete_ids(provider: &CayenneTableProvider, ids: std::ops::Range<i64>) {
+    let id = || datafusion::prelude::col("id");
+    let filter = id()
+        .gt_eq(datafusion::prelude::lit(ids.start))
+        .and(id().lt(datafusion::prelude::lit(ids.end)));
+    try_delete(provider, filter).await.expect("delete");
+}
+
+/// Keys written and deleted before a layout pass and again while it encodes keep their last
+/// write: an upsert over an upsert, a delete, an upsert then a delete, and a delete then an
+/// upsert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_pass_keeps_the_last_write_of_each_key() {
+    let placed = inferred_sort_table("layout_last_write").await;
+    let provider = &placed.provider;
+    upsert_row(provider, 5, 5_000).await;
+    upsert_row(provider, 6, 6_000).await;
+    delete_ids(provider, 7..8).await;
+    delete_ids(provider, 8..9).await;
+    let during = |racer: CayenneTableProvider| -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            upsert_row(&racer, 5, 5_001).await;
+            delete_ids(&racer, 6..7).await;
+            upsert_row(&racer, 7, 7_001).await;
+            delete_ids(&racer, 9..10).await;
+            upsert_row(&racer, 10, 10_001).await;
+            delete_ids(&racer, 10..11).await;
+        })
+    };
+    let expected: Vec<_> = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE)
+        .into_iter()
+        .filter(|(id, _)| ![6, 8, 9, 10].contains(id))
+        .map(|(id, v)| match id {
+            5 => (id, 5_001),
+            7 => (id, 7_001),
+            _ => (id, v),
+        })
+        .collect();
+    lays_out_beside_deletes(&placed, during, &expected).await;
+}
+
+/// A layout pass over files whose rows are all deleted, before it reads them or while it
+/// encodes, brings none back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_pass_brings_back_no_row_of_a_table_deleted_whole() {
+    let every_id = 0..SEEDED_WRITES * ROWS_PER_WRITE;
+    let placed = inferred_sort_table("layout_deleted_before").await;
+    delete_ids(&placed.provider, every_id.clone()).await;
+    lays_out_beside_deletes(&placed, |_| Box::pin(async {}), &[]).await;
+
+    let placed = inferred_sort_table("layout_deleted_during").await;
+    delete_ids(&placed.provider, 0..1).await;
+    let during = move |racer: CayenneTableProvider| -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move { delete_ids(&racer, every_id).await })
+    };
+    lays_out_beside_deletes(&placed, during, &[]).await;
+}
+
+/// A layout is replaced only by one that prunes on a column it does not: a sort prunes on
+/// its first column, a curve on all of its columns.
+#[test]
+fn a_layout_is_replaced_for_the_columns_it_does_not_prune_on() {
+    let layout = |order, columns: &[&str]| FileLayout {
+        columns: columns.iter().map(ToString::to_string).collect(),
+        order,
+    };
+    let sort = |columns: &[&str]| layout(FileOrder::Sort, columns);
+    let curve = |columns: &[&str]| layout(FileOrder::Hilbert, columns);
+    let leads = |current: &FileLayout, wanted: &FileLayout, a: u64, b: u64| {
+        layout_leads(current, wanted, |column| match column {
+            "a" => a,
+            "b" => b,
+            _ => 0,
+        })
+    };
+    // Filters on the second column of a sort by both, alone and with the first.
+    assert!(leads(&sort(&["a", "b"]), &sort(&["b"]), 0, 64));
+    assert!(leads(&sort(&["a", "b"]), &curve(&["a", "b"]), 64, 64));
+    assert!(!leads(&sort(&["a", "b"]), &sort(&["a"]), 64, 0));
+    assert!(!leads(&sort(&["a", "b"]), &sort(&["b"]), 0, 63));
+    // The columns filtered on include one that cannot be on a curve, so the layout
+    // wanted is the one the table has.
+    assert!(!leads(&sort(&["a"]), &sort(&["a"]), 64, 64));
+    // One that would stop pruning on the current column must be filtered on far more.
+    assert!(!leads(&sort(&["b"]), &sort(&["a"]), 64, 64));
+    assert!(leads(&sort(&["b"]), &sort(&["a"]), 129, 64));
+    // Room for a second column, at least half as hot.
+    assert!(leads(&sort(&["a"]), &curve(&["a", "b"]), 128, 64));
+    assert!(!leads(&sort(&["a"]), &curve(&["a", "b"]), 129, 64));
+    // Already on the curve.
+    assert!(!leads(&curve(&["a", "b"]), &curve(&["b", "a"]), 64, 1_000));
+    assert!(!leads(&curve(&["a", "b"]), &sort(&["b"]), 0, 1_000));
+}
+
+/// After a layout pass fails, ordinary merges go first, twice as many for each failure in a
+/// row, whatever time has passed; one that does not fail starts the count again.
+#[test]
+fn ordinary_merges_run_after_a_failed_layout_pass() {
+    let pace = InPlaceLayoutPace::default();
+    let start = Instant::now();
+    let later = start + Duration::from_secs(3_600);
+    let skipped = || (0..200).take_while(|_| !pace.admits_pass(later)).count();
+    assert_eq!(skipped(), 0);
+    for expected in [1, 2, 4, 8, 16, 32, 64, 64] {
+        pace.record(Duration::from_secs(1), start, true);
+        assert_eq!(skipped(), expected);
+    }
+    pace.record(Duration::from_secs(1), start, false);
+    assert_eq!(skipped(), 0);
+    pace.record(Duration::from_secs(1), start, true);
+    assert_eq!(skipped(), 1);
+    pace.record(Duration::from_secs(1), start, false);
+    assert!(!pace.admits_pass(start + Duration::from_secs(8)), "paced");
+    assert!(pace.admits_pass(start + Duration::from_secs(9)));
+}
+
+/// A layout pass that loses its commit to an overwrite counts as one that failed, so
+/// ordinary merges go first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_merges_run_after_a_layout_pass_that_did_not_commit() {
+    let placed = inferred_sort_table("layout_overtaken").await;
+    let provider = &placed.provider;
+    filter_on(provider, "v", 1);
+    let racer = provider.clone_for_write();
+    *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            try_write(&racer, InsertOp::Overwrite, rows(1_000, 50))
+                .await
+                .expect("the overwrite commits");
+        })
+    }));
+    assert!(!small_file_pass(provider, |_| Box::pin(async {})).await);
+    let later = Instant::now() + Duration::from_secs(3_600);
+    assert!(!provider.in_place_layout_pace.admits_pass(later));
+    assert!(provider.in_place_layout_pace.admits_pass(later));
+    assert_eq!(sorted_rows(provider).await, rows_in(1_000..1_050));
+}
+
+/// Only a layout a pass can write replaces another: not one by a column whose name a sort
+/// reads as another column's, though it is the one filtered column a curve could use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layout_no_pass_can_write_is_never_due() {
+    let placed = inferred_sort_table("layout_unwritable").await;
+    let with_column = |name: &str| {
+        let mut provider = placed.provider.clone_for_write();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(name, DataType::Int64, false),
+            Field::new("digest", DataType::FixedSizeBinary(4), false),
+        ]));
+        provider.table_schema = Arc::new(ArcSwap::from_pointee(LiveSchema::new(schema)));
+        provider.filter_column_observations = Arc::default();
+        filter_on(&provider, name, 2 * MIN_HITS_TO_REPLACE_LAYOUT);
+        filter_on(&provider, "digest", MIN_HITS_TO_REPLACE_LAYOUT);
+        provider.observed_layout_replacing(Some(&sorted_by("id")))
+    };
+    assert_eq!(with_column("v"), Some(sorted_by("v")));
+    assert_eq!(with_column(" v "), None);
+}
+
+/// The table's layout is the one most bytes are in, and covers the table only with half
+/// of all its bytes, those of files that record no layout included.
+#[test]
+fn a_tables_layout_is_the_one_most_bytes_are_in() {
+    let of = |files: &[(Option<&str>, u64)]| {
+        table_layout_of(
+            files
+                .iter()
+                .map(|(column, bytes)| (column.map(sorted_by), *bytes)),
+        )
+    };
+    let layout = |column, covers_table| {
+        Some(TableLayout {
+            layout: sorted_by(column),
+            covers_table,
+        })
+    };
+    assert_eq!(of(&[]), None);
+    assert_eq!(of(&[(None, 10)]), None);
+    assert_eq!(of(&[(Some("a"), 5), (None, 5)]), layout("a", true));
+    assert_eq!(of(&[(Some("a"), 5), (None, 6)]), layout("a", false));
+    assert_eq!(
+        of(&[(Some("a"), 3), (Some("b"), 5), (Some("a"), 3)]),
+        layout("a", true)
+    );
+    assert_eq!(of(&[(Some("b"), 5), (Some("a"), 5)]), layout("a", true));
+    let curve = || FileLayout {
+        order: FileOrder::Hilbert,
+        ..sorted_by("a")
+    };
+    // A hash map's order differs from one map to the next, so one try could pass by luck.
+    for _ in 0..32 {
+        let tied = [(Some(curve()), 5), (Some(sorted_by("a")), 5)];
+        assert_eq!(table_layout_of(tied.into_iter()), layout("a", true));
+    }
+}
+
+/// A sort records its columns only where it sorts by them: a sort entry drops the space
+/// around a name, a column may be gone, and some types do not sort.
+#[test]
+fn a_sort_by_other_columns_than_it_names_is_not_a_layout() {
+    let map = DataType::Struct(vec![Field::new("k", DataType::Int64, true)].into());
+    let schema = Schema::new(vec![
+        Field::new("v", DataType::Int64, true),
+        Field::new(" v ", DataType::Int64, true),
+        Field::new("Attrs", map, true),
+    ]);
+    let sorts = |columns: &[&str]| {
+        let columns: Vec<String> = columns.iter().map(ToString::to_string).collect();
+        sorts_by_named_columns(&schema, &columns)
+    };
+    assert!(sorts(&["v"]));
+    assert!(!sorts(&[" v "]), "sorts by `v`");
+    assert!(!sorts(&["v", "gone"]));
+    assert!(!sorts(&["V"]), "names are case-sensitive");
+    assert!(!sorts(&["v DESC"]));
+    assert!(!sorts(&["Attrs"]));
+    assert!(!sorts(&[]));
 }

@@ -61,7 +61,7 @@ type DatafusionConfigurationCallback = fn(&mut DataFusion);
 const CAYENNE_FOOTER_CACHE_MB_PARAM: &str = "cayenne_footer_cache_mb";
 /// Puts new file-mode Cayenne datasets on the object-native metastore; read by
 /// the Cayenne accelerator.
-const CAYENNE_VNEXT_PARAM: &str = "cayenne_vnext";
+pub(crate) const CAYENNE_VNEXT_PARAM: &str = "cayenne_vnext";
 const CAYENNE_SEGMENT_CACHE_MB_PARAM: &str = "cayenne_segment_cache_mb";
 /// The size in MiB of the Cayenne warm tier for data in an `s3://`
 /// `runtime.state.location`; read by the Cayenne accelerator.
@@ -794,7 +794,11 @@ impl RuntimeBuilder {
         }
 
         let mut df = df_builder.build_async().await?;
-        df.state_location_check.clone_from(&state_location_check);
+        let shared_state_location_check = crate::state_location::SharedCheck::default();
+        if let Some(check) = &state_location_check {
+            let _ = shared_state_location_check.set(Arc::clone(check));
+        }
+        df.state_location_check = Arc::clone(&shared_state_location_check);
 
         if let Some(callback) = self.datafusion_configuration_fn {
             callback(&mut df);
@@ -863,11 +867,13 @@ impl RuntimeBuilder {
             telemetry_config: self.telemetry_config,
             http_api: self.http_api,
             snapshot_sources: Arc::default(),
-            state_location_check: state_location_check.clone(),
-            cayenne_vnext: spicepod_rt
-                .params
-                .get(CAYENNE_VNEXT_PARAM)
-                .is_some_and(|value| value == "enabled"),
+            state_location_check: shared_state_location_check,
+            cayenne_vnext: Arc::new(std::sync::atomic::AtomicBool::new(
+                spicepod_rt
+                    .params
+                    .get(CAYENNE_VNEXT_PARAM)
+                    .is_some_and(|value| value == "enabled"),
+            )),
             zero_data_retention: spicepod_rt.zero_data_retention,
         };
 
@@ -1318,9 +1324,10 @@ pub fn streams_cdc_changes(app: Option<&Arc<app::App>>) -> bool {
     })
 }
 
-/// Whether any dataset in `app` ingests OpenTelemetry logs or traces (`from: otlp:logs` or
-/// `from: otlp:traces`): many small concurrent appends, whose writes must keep running
-/// promptly while analytical queries take the CPU they leave.
+/// Whether any dataset in `app` ingests OpenTelemetry logs, traces or profiles
+/// (`from: otlp:logs`, `from: otlp:traces` or `from: otlp:profiles`): many small concurrent
+/// appends, whose writes must keep running promptly while analytical queries take the CPU
+/// they leave.
 #[must_use]
 pub fn ingests_otlp_records(app: Option<&Arc<app::App>>) -> bool {
     use crate::otlp_datasets::{OtlpSignal, dataset_signal};
@@ -1328,7 +1335,7 @@ pub fn ingests_otlp_records(app: Option<&Arc<app::App>>) -> bool {
         app.datasets.iter().any(|dataset| {
             matches!(
                 dataset_signal(dataset),
-                Some(OtlpSignal::Logs | OtlpSignal::Traces)
+                Some(OtlpSignal::Logs | OtlpSignal::Traces | OtlpSignal::Profiles)
             )
         })
     })
@@ -2575,7 +2582,7 @@ mod test {
             cayenne_workload(Some(&cayenne_test_app(vec![ds], vec![])))
         };
 
-        for from in ["otlp:logs", "otlp:metrics", "otlp:traces"] {
+        for from in ["otlp:logs", "otlp:metrics", "otlp:traces", "otlp:profiles"] {
             let unset = workload_for(from, None);
             assert!(
                 !unset.uses_cdc_tier() && unset.needs_compaction(),
@@ -2682,7 +2689,7 @@ mod test {
     }
 
     #[test]
-    fn ingests_otlp_records_detects_logs_and_traces_datasets() {
+    fn ingests_otlp_records_detects_logs_traces_and_profiles_datasets() {
         use spicepod::param::Params;
 
         assert!(!ingests_otlp_records(None));
@@ -2709,7 +2716,7 @@ mod test {
             vec![retired],
             vec![]
         ))));
-        for from in ["otlp:logs", "otlp:traces"] {
+        for from in ["otlp:logs", "otlp:traces", "otlp:profiles"] {
             assert!(
                 ingests_otlp_records(Some(&cayenne_test_app(vec![dataset(from)], vec![]))),
                 "{from}"

@@ -28,7 +28,7 @@ use arrow::array::RecordBatch;
 use crate::compare;
 use crate::script::{Defaults, Expect, ExplainStep, QueryStep, Script, Timing};
 
-use super::{Instance, POLL, Sources, at_place, max_wait, namespace, one_line};
+use super::{Instance, POLL, Sources, at_place, max_wait, namespace, one_line, settled};
 
 /// The SQL each federated scan in an `EXPLAIN` sends to its source: the last
 /// SQL a `VirtualExecutionPlan` line shows (its rewrites follow `base_sql`).
@@ -53,8 +53,20 @@ pub(super) fn sent_sql(plan: &str) -> Vec<String> {
         .collect()
 }
 
-/// Checks the text of a query's plan.
+/// Checks the text of a query's plan, retrying it as the step's timing says.
 pub(super) async fn explain(instance: &mut Instance, step: &ExplainStep) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        let attempt = explain_attempt(instance, step).await;
+        if let Some(outcome) = settled(step.timing, started, attempt) {
+            return outcome;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// One check of a query's plan.
+async fn explain_attempt(instance: &mut Instance, step: &ExplainStep) -> Result<()> {
     let keyword = if step.analyze {
         "EXPLAIN ANALYZE"
     } else {
@@ -538,7 +550,7 @@ async fn http_body(instance: &Instance, sql: &str, key: &crate::spiced::Key) -> 
                 ("content-type".into(), "text/plain".into()),
                 ("accept".into(), "application/json".into()),
             ],
-            Some(sql),
+            Some(sql.as_bytes()),
             key,
         )
         .await?;
@@ -616,7 +628,7 @@ async fn async_rows(
     let request = serde_json::json!({ "sql": sql, "parameters": parameters }).to_string();
     let (status, _, body) = instance
         .spiced
-        .http("POST", "/v1/queries", &json, Some(&request), &key)
+        .http("POST", "/v1/queries", &json, Some(request.as_bytes()), &key)
         .await?;
     ensure!(
         (200..300).contains(&status),

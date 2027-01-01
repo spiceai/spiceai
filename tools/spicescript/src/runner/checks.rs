@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
-use crate::script::{LogStep, MetricCondition, MetricWait, StatusStep};
+use crate::script::{ExecutorLogs, LogStep, MetricCondition, MetricWait, StatusStep};
 
 use super::{Instance, POLL, Sources, namespace, one_line, settled};
 
@@ -36,16 +36,39 @@ pub(super) type FileMarks = BTreeMap<String, (u64, u64)>;
 /// `mark-files` leaves out.
 const HARNESS_WRITTEN: &[&str] = &["spicepod.yaml", "spiced.log"];
 
+/// The paths in `dir`, a directory under `root`. None when `dir` is gone: a
+/// running instance removes directories while the tree is read.
+fn list_dir(dir: &std::path::Path, root: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+    let list = || -> std::io::Result<Vec<std::path::PathBuf>> {
+        std::fs::read_dir(dir)?
+            .map(|entry| Ok(entry?.path()))
+            .collect()
+    };
+    match list() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && dir != root => Ok(Vec::new()),
+        listed => listed.with_context(|| format!("Failed to list {}", dir.display())),
+    }
+}
+
+/// The size and digest of the file at `path`, or `None` when it is gone: a
+/// running instance renames and removes files after they were listed.
+fn mark_file(path: &std::path::Path) -> Result<Option<(u64, u64)>> {
+    use std::hash::{DefaultHasher, Hasher};
+    let contents = match std::fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        read => read.with_context(|| format!("Failed to read {}", path.display()))?,
+    };
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&contents);
+    Ok(Some((contents.len() as u64, hasher.finish())))
+}
+
 /// The size and digest of every file under `dir`, but the harness's own.
 pub(super) fn mark_files(dir: &std::path::Path) -> Result<FileMarks> {
-    use std::hash::{DefaultHasher, Hasher};
     let mut marks = FileMarks::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {
-        for entry in std::fs::read_dir(&next)
-            .with_context(|| format!("Failed to list {}", next.display()))?
-        {
-            let path = entry?.path();
+        for path in list_dir(&next, dir)? {
             if path.is_dir() {
                 pending.push(path);
                 continue;
@@ -57,14 +80,9 @@ pub(super) fn mark_files(dir: &std::path::Path) -> Result<FileMarks> {
             if HARNESS_WRITTEN.contains(&relative.as_str()) {
                 continue;
             }
-            let contents = std::fs::read(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?;
-            let mut hasher = DefaultHasher::new();
-            hasher.write(&contents);
-            let size = std::fs::metadata(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?
-                .len();
-            marks.insert(relative, (size, hasher.finish()));
+            if let Some(mark) = mark_file(&path)? {
+                marks.insert(relative, mark);
+            }
         }
     }
     Ok(marks)
@@ -85,10 +103,7 @@ pub(super) fn assert_files(
     let mut dirs = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {
-        for entry in std::fs::read_dir(&next)
-            .with_context(|| format!("Failed to list {}", next.display()))?
-        {
-            let path = entry?.path();
+        for path in list_dir(&next, dir)? {
             if path.is_dir() {
                 if let Ok(relative) = path.strip_prefix(dir) {
                     dirs.push(format!("{}/", relative.to_string_lossy()));
@@ -116,11 +131,10 @@ pub(super) fn assert_files(
         }
     }
     if let Some(marked) = unchanged {
-        let now = mark_files(dir)?;
         for (file, then) in marked {
-            match now.get(file) {
+            match mark_file(&dir.join(file))? {
                 None => problems.push(format!("{file} is gone")),
-                Some(current) if current != then => {
+                Some(current) if current != *then => {
                     problems.push(format!(
                         "{file} changed ({} bytes, then {})",
                         current.0, then.0
@@ -141,30 +155,69 @@ pub(super) fn assert_files(
     Ok(format!("{} files", files.len()))
 }
 
-/// Checks `spiced.log`, or the log of the executor `step` names, against `step`, retrying as
-/// its timing asks.
+/// Checks `spiced.log` against `step`, retrying as its timing asks; with
+/// `executors`, the executors' logs as well or instead.
 pub(super) async fn assert_log(instance: &Instance, step: &LogStep) -> Result<String> {
-    let log = match step.executor {
-        None => instance.spiced.log_path(),
-        Some(index) => instance
+    let executor_logs = || -> Result<Vec<std::path::PathBuf>> {
+        ensure!(
+            !instance.executors.is_empty(),
+            "`assert-log` on executors' logs needs a cluster (`defaults.cluster`)"
+        );
+        Ok(instance
             .executors
-            .get(index)
-            .with_context(|| {
-                format!(
-                    "`assert-log` names executor {index}, and the instance has {} executors",
-                    instance.executors.len()
-                )
-            })?
-            .log_path(),
+            .iter()
+            .map(crate::spiced::Spiced::log_path)
+            .collect())
+    };
+    let (paths, together) = match &step.executors {
+        ExecutorLogs::None => (vec![instance.spiced.log_path()], false),
+        ExecutorLogs::Each => {
+            let mut paths = vec![instance.spiced.log_path()];
+            paths.extend(executor_logs()?);
+            (paths, false)
+        }
+        ExecutorLogs::Sum => (executor_logs()?, true),
+        ExecutorLogs::One(r) => {
+            let n = super::executors::resolve(instance, r).await?;
+            (vec![instance.executors[n].log_path()], false)
+        }
     };
     let started = Instant::now();
     loop {
-        let result = check_log(&log, step);
+        let result = if together {
+            check_logs_together(&paths, step)
+        } else {
+            paths
+                .iter()
+                .map(|path| check_log(path, step))
+                .collect::<Result<Vec<_>>>()
+                .map(|shown| shown.join(", "))
+        };
         if let Some(outcome) = settled(step.timing, started, result) {
             return outcome;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// Checks the lines of every log in `paths` as one log.
+fn check_logs_together(paths: &[std::path::PathBuf], step: &LogStep) -> Result<String> {
+    let mut text = String::new();
+    for path in paths {
+        text.push_str(
+            &std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read {}", path.display()))?,
+        );
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    let shown: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    check_text(
+        &text,
+        &format!("the executors' logs ({})", shown.join(", ")),
+        step,
+    )
 }
 
 /// The most matched lines a failed log check lists.
@@ -193,8 +246,13 @@ fn with_listed(problem: String, matched: &[&str]) -> String {
 pub(super) fn check_log(path: &std::path::Path, step: &LogStep) -> Result<String> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
+    check_text(&raw, &path.display().to_string(), step)
+}
+
+/// Checks a log's text, `raw`, named `name` in a failure.
+fn check_text(raw: &str, name: &str, step: &LogStep) -> Result<String> {
     // `spiced` colors its log; patterns are written against the plain text.
-    let text = strip_ansi(&raw);
+    let text = strip_ansi(raw);
     let lines: Vec<&str> = text.lines().collect();
     let mut problems = Vec::new();
     if step.clean {
@@ -244,7 +302,7 @@ pub(super) fn check_log(path: &std::path::Path, step: &LogStep) -> Result<String
         } else {
             format!("{} log problems", problems.len())
         },
-        path.display(),
+        name,
         problems.join("\n")
     );
     Ok(format!("{} lines", lines.len()))
@@ -345,6 +403,15 @@ fn parse_sample(line: &str) -> Option<(&str, BTreeMap<String, String>, &str)> {
     Some((name, labels, value))
 }
 
+/// The scheduler's cluster scrape when the step names an executor, else `/metrics`.
+async fn scrape(instance: &Instance, cluster: bool) -> Result<String> {
+    if cluster {
+        instance.spiced.cluster_metrics().await
+    } else {
+        instance.spiced.metrics().await
+    }
+}
+
 /// Polls `/metrics` until the condition holds. With `drive`, writes new data
 /// to the source each round, and gives up after the rounds rather than a time.
 pub(super) async fn wait_metric(
@@ -353,11 +420,35 @@ pub(super) async fn wait_metric(
     sources: &Sources,
 ) -> Result<String> {
     let started = Instant::now();
-    let read = |text: &str, name: &str| metric_value(text, name, &w.labels);
+    let mut labels = w.labels.clone();
+    // Executor series are only in the scheduler's cluster scrape, labelled
+    // with the executor's instance identity.
+    let cluster = match &w.executor {
+        Some(r) => {
+            let n = super::executors::resolve(instance, r).await?;
+            let node = instance.executors[n]
+                .instance_id()
+                .with_context(|| format!("executor {n} has no `SPICE_INSTANCE_ID`"))?
+                .to_string();
+            labels.insert("node_id".into(), node);
+            labels.insert("node_role".into(), "executor".into());
+            true
+        }
+        None => false,
+    };
+    let labels = labels;
+    let read = |text: &str, name: &str| metric_value(text, name, &labels);
     let (rise, since) = rise_since(&w.condition);
     let baseline = match since {
-        Some(mark) => mark_baseline(&instance.metric_marks, mark, &w.name, &w.labels)?,
-        None => read(&instance.spiced.metrics().await?, &w.name).unwrap_or(0.0),
+        Some(mark) if cluster => mark_baseline(
+            &instance.metric_marks,
+            &super::steps::cluster_mark(mark),
+            &w.name,
+            &labels,
+        )
+        .with_context(|| format!("no `mark-metrics: {mark}` with executors before this step"))?,
+        Some(mark) => mark_baseline(&instance.metric_marks, mark, &w.name, &labels)?,
+        None => read(&scrape(instance, cluster).await?, &w.name).unwrap_or(0.0),
     };
     let mut round = 0u32;
     let mut last_drive = Instant::now();
@@ -379,7 +470,7 @@ pub(super) async fn wait_metric(
             sources.get(&drive.source)?.exec(&namespace, &sql).await?;
             last_drive = Instant::now();
         }
-        let text = instance.spiced.metrics().await?;
+        let text = scrape(instance, cluster).await?;
         let value = read(&text, &w.name);
         let met = match (&w.condition, value) {
             (MetricCondition::IncreasedAtMost { amount, since }, v) => {
@@ -575,9 +666,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        check_log, mark_baseline, metric_value, rise_since, rise_text, rose_at_most, status_failure,
+        assert_files, check_log, mark_baseline, mark_files, metric_value, rise_since, rise_text,
+        rose_at_most, status_failure,
     };
-    use crate::script::{Action, LineCount, LogStep, Script, Timing};
+    use crate::script::{Action, ExecutorLogs, LineCount, LogStep, Script, Timing};
 
     /// The rename known failure's ledger entry, judged against what its script's `assert-status`
     /// step reports: its cause, with the dataset in error and the runtime not ready, is expected;
@@ -722,12 +814,12 @@ mod tests {
         std::fs::write(&path, log).expect("write the log");
         let regex = |p: &str| regex::Regex::new(p).expect("regex");
         let step = |lacks: Vec<regex::Regex>, count: Vec<(regex::Regex, LineCount)>| LogStep {
-            executor: None,
             clean: false,
             allow: Vec::new(),
             contains: Vec::new(),
             lacks,
             count,
+            executors: ExecutorLogs::None,
             timing: Timing::Once,
         };
         let rebuild = check_log(
@@ -866,6 +958,39 @@ mod tests {
         assert_eq!(
             rise_text("reads", Some(2.5), 0.5, None),
             "reads = 2.5 (+2 since the step started)"
+        );
+    }
+
+    /// A symbolic link to nothing is listed and cannot be read, like a file a
+    /// running instance renamed after it was listed.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_goes_away_while_the_files_are_read_fails_no_check() {
+        let root = tempfile::tempdir().expect("instance directory");
+        std::fs::write(root.path().join("kept"), "one").expect("write a file");
+        std::os::unix::fs::symlink("gone", root.path().join("head#1")).expect("link to nothing");
+
+        let marks = mark_files(root.path()).expect("mark the files that can be read");
+        assert_eq!(marks.keys().collect::<Vec<_>>(), ["kept"]);
+        assert_files(root.path(), &[], &[], &[], Some(&marks)).expect("the marked file is there");
+    }
+
+    #[test]
+    fn a_marked_file_that_changed_or_is_gone_fails_the_check() {
+        let root = tempfile::tempdir().expect("instance directory");
+        for file in ["changed", "gone", "kept"] {
+            std::fs::write(root.path().join(file), "one").expect("write a file");
+        }
+        let marks = mark_files(root.path()).expect("mark the files");
+        std::fs::write(root.path().join("changed"), "two").expect("change a file");
+        std::fs::remove_file(root.path().join("gone")).expect("remove a file");
+
+        let problems = assert_files(root.path(), &[], &[], &[], Some(&marks))
+            .expect_err("two files are not as they were")
+            .to_string();
+        assert!(
+            problems.starts_with("changed changed (3 bytes, then 3); gone is gone --- under "),
+            "{problems}"
         );
     }
 }

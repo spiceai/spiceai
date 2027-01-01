@@ -14,13 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The datasets that store OpenTelemetry signals: `from: otlp:logs`, `from: otlp:metrics` and
-//! `from: otlp:traces`.
+//! The datasets that store OpenTelemetry signals: `from: otlp:logs`, `from: otlp:metrics`,
+//! `from: otlp:traces` and `from: otlp:profiles`.
 //!
 //! Each signal has one store: a fixed schema whose columns are the OTLP fields, with attributes
 //! as JSON objects, so a new attribute key never changes it. Every dataset of a signal receives
 //! every record of every export of that signal, over OTLP/gRPC on the Flight port and OTLP/HTTP
-//! (`/v1/logs`, `/v1/metrics`, `/v1/traces`).
+//! (`/v1/logs`, `/v1/metrics`, `/v1/traces`, `/v1development/profiles`).
 //!
 //! A dataset's `columns:` keeps only the store columns it lists, in its order. The columns
 //! that identify a record (its time, and for metrics its series) cannot be left out.
@@ -50,8 +50,10 @@ use util::warn_once;
 use crate::Runtime;
 use crate::component::dataset::acceleration::{Acceleration, Engine, Mode};
 use crate::opentelemetry_logs::{LOGS_STORE_SCHEMA, LOGS_TIME_COLUMN};
+use crate::opentelemetry_profiles::{PROFILES_STORE_SCHEMA, PROFILES_TIME_COLUMN};
 use crate::opentelemetry_store::{METRICS_STORE_SCHEMA, OTLP_METRICS_PARAM};
 use crate::opentelemetry_traces::{TRACES_STORE_SCHEMA, TRACES_TIME_COLUMN};
+use crate::staged_ingest::AppendFailure;
 
 /// The `otlp` connector's name, as in `from: otlp:<signal>`.
 pub use runtime_acceleration::acceleration::OTLP_CONNECTOR;
@@ -69,11 +71,12 @@ pub enum OtlpSignal {
     Logs,
     Metrics,
     Traces,
+    Profiles,
 }
 
 impl OtlpSignal {
     /// Every signal, in the order messages list them.
-    pub const ALL: [Self; 3] = [Self::Logs, Self::Metrics, Self::Traces];
+    pub const ALL: [Self; 4] = [Self::Logs, Self::Metrics, Self::Traces, Self::Profiles];
 
     /// The signal a `from: otlp:<path>` names; `None` for any other path.
     #[must_use]
@@ -88,6 +91,7 @@ impl OtlpSignal {
             Self::Logs => "logs",
             Self::Metrics => "metrics",
             Self::Traces => "traces",
+            Self::Profiles => "profiles",
         }
     }
 
@@ -98,6 +102,7 @@ impl OtlpSignal {
             Self::Logs => Arc::clone(&LOGS_STORE_SCHEMA),
             Self::Metrics => Arc::clone(&METRICS_STORE_SCHEMA),
             Self::Traces => Arc::clone(&TRACES_STORE_SCHEMA),
+            Self::Profiles => Arc::clone(&PROFILES_STORE_SCHEMA),
         }
     }
 
@@ -109,6 +114,7 @@ impl OtlpSignal {
             Self::Logs => &[LOGS_TIME_COLUMN],
             Self::Metrics => &["time_unix_nano", "series_hash"],
             Self::Traces => &[TRACES_TIME_COLUMN],
+            Self::Profiles => &[PROFILES_TIME_COLUMN],
         }
     }
 
@@ -119,6 +125,7 @@ impl OtlpSignal {
             Self::Logs => (LOGS_TIME_COLUMN, "timestamptz"),
             Self::Metrics => ("time_unix_nano", "unix_nanos"),
             Self::Traces => (TRACES_TIME_COLUMN, "timestamptz"),
+            Self::Profiles => (PROFILES_TIME_COLUMN, "timestamptz"),
         }
     }
 }
@@ -235,7 +242,8 @@ fn missing_column_message(column: &str) -> String {
 }
 
 /// The sentence listing the accepted `from` values, ending E4.
-const USE_A_SIGNAL: &str = "Use `from: otlp:logs`, `otlp:metrics` or `otlp:traces`.";
+const USE_A_SIGNAL: &str =
+    "Use `from: otlp:logs`, `otlp:metrics`, `otlp:traces` or `otlp:profiles`.";
 
 /// E4, for a dataset that sets the retired `params.otlp_logs`.
 #[must_use]
@@ -1227,7 +1235,9 @@ impl SignalStore {
     ///
     /// # Errors
     ///
-    /// `UNAVAILABLE`, which exporters retry, when a dataset did not store the export.
+    /// `UNAVAILABLE`, which exporters retry, when a dataset did not store the export, and
+    /// `UNIMPLEMENTED`, which they do not, when this node cannot write a dataset at all (a
+    /// cluster scheduler, which holds no acceleration data).
     pub(crate) async fn store(
         &self,
         targets: &[StoreTarget],
@@ -1262,15 +1272,24 @@ impl SignalStore {
         // takes instead of doing that work while every append queued behind it waits. Only a
         // direct write takes a prepared payload, matched by its batches' buffers, so each set
         // of columns is prepared once.
-        if let Some(engine) = df.as_ref().and_then(|df| df.accelerator_engine.as_ref()) {
+        if let Some(df) = df.as_ref()
+            && let Some(engine) = df.accelerator_engine.as_ref()
+        {
             let mut prepared: Vec<&Option<Vec<usize>>> = Vec::new();
             for (target, projected, stages) in &writes {
-                if !stages && !prepared.contains(&&target.projection) {
+                if !stages
+                    && !prepared.contains(&&target.projection)
+                    && crate::staged_ingest::writes_here(
+                        df,
+                        &crate::otlp_staging::staged_name(&target.table),
+                    )
+                {
                     engine.prepare_append(projected);
                     prepared.push(&target.projection);
                 }
             }
         }
+        let writer_deadline = tokio::time::Instant::now() + crate::staged_ingest::WRITER_WAIT;
         for (target, projected, stages) in writes {
             let table = &target.table;
             if stages && let Some(df) = df.as_ref() {
@@ -1303,29 +1322,46 @@ impl SignalStore {
             // one that stores another since the export was routed refuses the write, and the
             // retry is routed by what the dataset stores now.
             let written = match df.as_ref() {
-                Some(df) => df
-                    .write_data_storing(
+                Some(df) => {
+                    crate::staged_ingest::append(
+                        df,
                         table,
-                        runtime_query_engine::query_engine::DataUpdate {
-                            schema: target.schema(),
-                            data: projected,
-                            update_type: UpdateType::Append,
-                        },
+                        target.schema(),
+                        projected,
                         self.signal,
+                        writer_deadline,
                     )
                     .await
-                    .map_err(|e| e.to_string()),
+                }
                 None => self
                     .datafusion
                     .write_data(table, target.schema(), projected, UpdateType::Append)
                     .await
-                    .map_err(|e| e.to_string()),
+                    .map_err(AppendFailure::from),
             };
-            if let Err(e) = written {
+            if let Err(failure) = written {
                 let dataset = table.to_quoted_string();
-                tracing::warn!(
-                    "Failed to write OpenTelemetry {name} to dataset '{dataset}', so the export was refused and the exporter will retry it. Cause: {e}"
-                );
+                match failure {
+                    // Exporters do not retry `UNIMPLEMENTED`, and a retry cannot succeed here.
+                    AppendFailure::Unsupported(reason) => {
+                        warn_once!(
+                            self.once_tracer,
+                            "{}",
+                            format!(
+                                "OpenTelemetry {name} dataset '{dataset}' cannot store exports: {reason}"
+                            )
+                        );
+                        return Err(Status::unimplemented(format!(
+                            "The OpenTelemetry {name} dataset '{dataset}' cannot store this export: {reason}"
+                        )));
+                    }
+                    AppendFailure::Here(cause) => tracing::warn!(
+                        "Failed to write OpenTelemetry {name} to dataset '{dataset}', so the export was refused and the exporter will retry it. Cause: {cause}"
+                    ),
+                    AppendFailure::Elsewhere(cause) => tracing::warn!(
+                        "Failed to store OpenTelemetry {name} in dataset '{dataset}' through the instance that writes it, so the export was refused and the exporter will retry it. Cause: {cause}"
+                    ),
+                }
                 return Err(Status::unavailable(format!(
                     "Failed to write to the OpenTelemetry {name} dataset '{dataset}'; retry the export"
                 )));
@@ -1383,7 +1419,7 @@ mod tests {
                 .expect("the dataset keeps its acceleration")
                 .mode
         };
-        for from in ["otlp:logs", "otlp:metrics", "otlp:traces"] {
+        for from in ["otlp:logs", "otlp:metrics", "otlp:traces", "otlp:profiles"] {
             assert_eq!(built(from, None), Mode::File, "from: {from}");
             assert_eq!(
                 built(from, Some(SpecMode::Memory)),
@@ -1403,6 +1439,11 @@ mod tests {
             Some(Ok(OtlpSignal::Metrics))
         );
         assert_eq!(signal_of_from("otlp:traces"), Some(Ok(OtlpSignal::Traces)));
+        assert_eq!(
+            signal_of_from("otlp:profiles"),
+            Some(Ok(OtlpSignal::Profiles))
+        );
+        assert_eq!(signal_of_from("otlp:profile"), Some(Err(())));
         // The connector and the signal split as every `from` does, at the first `://`, `:`
         // or `/`, as the dataset's source and path do.
         assert_eq!(signal_of_from("otlp/traces"), Some(Ok(OtlpSignal::Traces)));
@@ -1890,11 +1931,11 @@ mod tests {
     fn messages_name_the_fix() {
         assert_eq!(
             retired_logs_param_message(),
-            "`params.otlp_logs` is now `from: otlp:logs`. Use `from: otlp:logs`, `otlp:metrics` or `otlp:traces`. See: https://spiceai.org/docs/components/data-connectors/otlp"
+            "`params.otlp_logs` is now `from: otlp:logs`. Use `from: otlp:logs`, `otlp:metrics`, `otlp:traces` or `otlp:profiles`. See: https://spiceai.org/docs/components/data-connectors/otlp"
         );
         assert_eq!(
             unknown_signal_message("otlp:spans"),
-            "`from: otlp:spans` names no OpenTelemetry signal. Use `from: otlp:logs`, `otlp:metrics` or `otlp:traces`. See: https://spiceai.org/docs/components/data-connectors/otlp"
+            "`from: otlp:spans` names no OpenTelemetry signal. Use `from: otlp:logs`, `otlp:metrics`, `otlp:traces` or `otlp:profiles`. See: https://spiceai.org/docs/components/data-connectors/otlp"
         );
         assert_eq!(
             acceleration_required_message(OtlpSignal::Traces),

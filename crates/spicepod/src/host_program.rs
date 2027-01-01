@@ -244,7 +244,7 @@ mod tests {
         let stdio_tool: Tool = from_yaml("from: mcp:docker\nname: fetch\n");
         let remote_tool: Tool = from_yaml("from: mcp:https://mcp.example.com/mcp\nname: remote\n");
         let builtin_tool: Tool = from_yaml("from: sql\nname: sql\n");
-        let worker: Worker = from_yaml("name: w\n");
+        let worker: Worker = from_yaml("name: w\nsql: SELECT 1\n");
         let built_function: Function = from_yaml(
             "name: score\nfrom: wasm\nsignature:\n  args: []\n  returns: int64\nparams:\n  module: ./score.wasm\nbuild:\n  command: cargo build --release\n",
         );

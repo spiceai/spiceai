@@ -931,25 +931,136 @@ pub(super) mod tests {
     /// `generation_lock` has already revoked the previous owner, delegating
     /// everything else to the engine it wraps.
     pub(in crate::init) struct FlakyInitAccelerator {
+        /// Whether this instance writes the accelerations another one wrote.
+        writes: parking_lot::Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
         inner: Arc<dyn DataAccelerator>,
         remaining_init_failures: AtomicUsize,
         init_calls: AtomicUsize,
+        takeover: Option<Arc<Takeover>>,
+        /// Given instead of the engine's own once set.
+        pub(in crate::init) role: parking_lot::Mutex<Option<data_accelerator_api::WriterRole>>,
+    }
+
+    /// Where a [`Takeover`] comes, relative to the open of the first table.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::init) enum TakeoverAt {
+        DuringOpen,
+        BeforeRoleIsRead,
+        /// Once the table is being built as the writer's, before its role is
+        /// watched.
+        AfterRoleIsRead,
+        /// Once the table's tasks run, before it is registered.
+        WhileRegistering,
+    }
+
+    /// Has this instance stop writing the first table's dataset and write it
+    /// again at once, as when it retakes a lease that lapsed.
+    #[derive(Debug)]
+    pub(in crate::init) struct Takeover {
+        at: TakeoverAt,
+        done: std::sync::atomic::AtomicBool,
+        role_read: std::sync::atomic::AtomicBool,
+        opened: parking_lot::Mutex<Vec<Arc<dyn TableProvider>>>,
+    }
+
+    impl Takeover {
+        pub(in crate::init) fn new(at: TakeoverAt) -> Arc<Self> {
+            Arc::new(Self {
+                at,
+                done: std::sync::atomic::AtomicBool::new(false),
+                role_read: std::sync::atomic::AtomicBool::new(false),
+                opened: parking_lot::Mutex::default(),
+            })
+        }
+
+        /// For each table opened, whether it takes writes now, and whether it
+        /// runs maintenance.
+        pub(in crate::init) fn opened(&self) -> Vec<(bool, bool)> {
+            self.opened
+                .lock()
+                .iter()
+                .map(|table| {
+                    let table = Self::cayenne(table);
+                    (table.write_gate().allows(), !table.is_maintenance_closed())
+                })
+                .collect()
+        }
+
+        fn cayenne(table: &Arc<dyn TableProvider>) -> &cayenne::CayenneTableProvider {
+            spice_table::find_concrete(table.as_ref(), spice_table::LayerWalk::Write)
+                .expect("a Cayenne table")
+        }
+
+        /// Runs while a table is built and not registered yet, long enough for
+        /// a reload its tasks ask for to begin.
+        pub(in crate::init) async fn registering(&self) {
+            const LONG_ENOUGH: std::time::Duration = std::time::Duration::from_millis(300);
+            let first = self.opened.lock().first().map(Arc::clone);
+            if let Some(table) = first
+                && self.at == TakeoverAt::WhileRegistering
+                && !self.done.swap(true, Ordering::SeqCst)
+            {
+                let gate = Self::cayenne(&table).write_gate();
+                gate.set(false);
+                tokio::time::sleep(LONG_ENOUGH).await;
+                gate.set(true);
+            }
+            tokio::time::sleep(LONG_ENOUGH).await;
+        }
+
+        fn reached(&self, at: TakeoverAt) {
+            let opened = self.opened.lock();
+            if let Some(table) = opened.first()
+                && self.at == at
+                && !self.done.swap(true, Ordering::SeqCst)
+            {
+                let gate = Self::cayenne(table).write_gate();
+                gate.set(false);
+                gate.set(true);
+            }
+        }
     }
 
     impl FlakyInitAccelerator {
         pub(in crate::init) fn new(inner: Arc<dyn DataAccelerator>) -> Self {
             Self {
+                writes: parking_lot::Mutex::default(),
                 inner,
                 remaining_init_failures: AtomicUsize::new(0),
                 init_calls: AtomicUsize::new(0),
+                takeover: None,
+                role: parking_lot::Mutex::default(),
             }
         }
 
-        fn fail_next_init(&self) {
+        /// Refuses every `init`, as a `mode: file_create` while another instance writes
+        /// the acceleration, until the returned sender says that this one does.
+        pub(in crate::init) fn written_by_another_instance(
+            &self,
+        ) -> tokio::sync::watch::Sender<bool> {
+            let (sender, writes) = tokio::sync::watch::channel(false);
+            *self.writes.lock() = Some(writes);
+            sender
+        }
+
+        /// Set while another instance writes the accelerations.
+        fn awaited_writer(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+            self.writes
+                .lock()
+                .clone()
+                .filter(|writes| !*writes.borrow())
+        }
+
+        pub(in crate::init) fn with_takeover(mut self, takeover: Arc<Takeover>) -> Self {
+            self.takeover = Some(takeover);
+            self
+        }
+
+        pub(in crate::init) fn fail_next_init(&self) {
             self.remaining_init_failures.store(1, Ordering::SeqCst);
         }
 
-        fn init_calls(&self) -> usize {
+        pub(in crate::init) fn init_calls(&self) -> usize {
             self.init_calls.load(Ordering::SeqCst)
         }
     }
@@ -1169,9 +1280,23 @@ pub(super) mod tests {
             runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
         ) -> std::result::Result<Arc<dyn TableProvider>, Box<dyn std::error::Error + Send + Sync>>
         {
-            self.inner
+            let table = self
+                .inner
                 .create_external_table(cmd, source, partition_by, runtime_env)
-                .await
+                .await?;
+            if let Some(takeover) = &self.takeover {
+                takeover.opened.lock().push(Arc::clone(&table));
+                takeover.reached(TakeoverAt::DuringOpen);
+            }
+            Ok(table)
+        }
+
+        fn hand_over_to_next_table(
+            &self,
+            source: &dyn AccelerationSource,
+            previous: &Arc<dyn TableProvider>,
+        ) -> Box<dyn std::any::Any + Send + Sync> {
+            self.inner.hand_over_to_next_table(source, previous)
         }
 
         async fn sidecar(
@@ -1182,6 +1307,11 @@ pub(super) mod tests {
             Arc<dyn runtime_acceleration::sidecar::AcceleratorSidecar>,
             runtime_checkpoint_api::CheckpointError,
         > {
+            if let Some(takeover) = &self.takeover
+                && takeover.role_read.load(Ordering::SeqCst)
+            {
+                takeover.reached(TakeoverAt::AfterRoleIsRead);
+            }
             self.inner.sidecar(source, open_option).await
         }
 
@@ -1201,6 +1331,12 @@ pub(super) mod tests {
             if consume_one(&self.remaining_init_failures) {
                 return Err("accelerator unavailable".into());
             }
+            if self.awaited_writer().is_some() {
+                return Err(Box::new(data_accelerator_api::RecreateAwaitsWriter {
+                    dataset: source.name().to_string(),
+                    engine: self.name(),
+                }));
+            }
             self.inner.init(source).await
         }
 
@@ -1208,11 +1344,42 @@ pub(super) mod tests {
             &self,
             source: &dyn AccelerationSource,
         ) -> Option<data_accelerator_api::WriterRole> {
-            self.inner.writer_role(source).await
+            if let Some(role) = self.role.lock().clone() {
+                return Some(role);
+            }
+            if let Some(takeover) = &self.takeover {
+                takeover.reached(TakeoverAt::BeforeRoleIsRead);
+            }
+            if let Some(writes) = self.awaited_writer() {
+                return Some(data_accelerator_api::WriterRole {
+                    read_replica_of: None,
+                    writes,
+                    writer: tokio::sync::watch::channel(None).1,
+                    reopens: tokio::sync::watch::channel(0).1,
+                });
+            }
+            let role = self.inner.writer_role(source).await;
+            if let Some(takeover) = &self.takeover
+                && !takeover.opened.lock().is_empty()
+            {
+                takeover.role_read.store(true, Ordering::SeqCst);
+            }
+            role
         }
 
         fn recreate_awaits_writer(&self, source: &dyn AccelerationSource) -> bool {
             self.inner.recreate_awaits_writer(source)
+        }
+
+        fn executors_share(&self, source: &dyn AccelerationSource) -> bool {
+            self.inner.executors_share(source)
+        }
+
+        async fn location_state(
+            &self,
+            source: &dyn AccelerationSource,
+        ) -> Vec<runtime_state_location::StateFeature> {
+            self.inner.location_state(source).await
         }
 
         async fn shared_location_id(

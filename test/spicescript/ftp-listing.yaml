@@ -1,0 +1,152 @@
+name: ftp-listing
+duration: 10s
+description: >
+  A folder on an FTP server returns the rows of every file below it, whichever way
+  the server names what it lists and whether or not it gives a file's size in ASCII
+  mode. Neither a link that leads nowhere nor a session the server ends hides any file.
+
+sources:
+  # The user name picks how the server answers:
+  # plain: NLST puts the directory in front of each name, and SIZE always works (vsftpd).
+  # strict: SIZE is refused in ASCII, the type a session starts in (ProFTPD, pyftpdlib).
+  # bare: NLST gives each name without its directory (pyftpdlib).
+  # brief: as plain, but the server ends a session that asks for a second folder.
+  ftp:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    ports: [2121, 30001, 30002, 30003, 30004, 30005, 30006]
+    command:
+      - python
+      - -c
+      - |
+        import os, socket, threading, time
+
+        ROOT, PORT = "/srv", 2121
+        # Data ports: (listened on in the container, advertised to the client).
+        free = [(30001, ${port.30001}), (30002, ${port.30002}), (30003, ${port.30003}), (30004, ${port.30004}),
+                (30005, ${port.30005}), (30006, ${port.30006})]
+        lock = threading.Condition()
+
+        def serve(c):
+            f, user, binary, rest, pasv, slot, listed = c.makefile("rb"), "", False, 0, None, None, 0
+            say = lambda s: c.sendall((s + "\r\n").encode())
+            def release():
+                nonlocal pasv, slot
+                if pasv: pasv.close(); pasv = None
+                if slot:
+                    with lock: free.append(slot); lock.notify()
+                    slot = None
+            def send(data):
+                say("150 Opening data connection")
+                d, _ = pasv.accept()
+                try: d.sendall(data)
+                except OSError: pass
+                d.close(); release()
+                say("226 Transfer complete")
+            say("220 ready")
+            try:
+                for line in f:
+                    cmd, _, arg = line.decode().rstrip("\r\n").partition(" ")
+                    cmd, path = cmd.upper(), os.path.join(ROOT, arg)
+                    if cmd == "USER": user = arg; say("331 password")
+                    elif cmd == "PASS": say("230 ok")
+                    elif cmd == "TYPE": binary = arg.upper().startswith("I"); say("200 ok")
+                    elif cmd == "NOOP": say("200 ok")
+                    elif cmd == "PASV":
+                        release()
+                        with lock:
+                            while not free: lock.wait()
+                            slot = free.pop()
+                        pasv = socket.socket(); pasv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        pasv.bind(("0.0.0.0", slot[0])); pasv.listen(1)
+                        say(f"227 Entering Passive Mode (127,0,0,1,{slot[1] >> 8},{slot[1] & 255})")
+                    elif cmd == "NLST":
+                        listed += 1
+                        if user == "brief" and listed > 1: say("421 Session limit reached"); break
+                        if os.path.isdir(path):
+                            pre = "" if user == "bare" or not arg else arg.rstrip("/") + "/"
+                            send("".join(f"{pre}{n}\r\n" for n in sorted(os.listdir(path))).encode())
+                        elif os.path.exists(path): send(((os.path.basename(arg) if user == "bare" else arg) + "\r\n").encode())
+                        else:
+                            # Take the client's data connection before another session can have
+                            # the port: Docker's proxy may deliver it late.
+                            pasv.accept()[0].close(); release(); say("550 No such file or directory")
+                    elif cmd in ("SIZE", "MDTM", "RETR") and not os.path.isfile(path): say("550 Not a regular file")
+                    elif cmd == "SIZE":
+                        say("550 SIZE not allowed in ASCII mode" if user == "strict" and not binary else f"213 {os.path.getsize(path)}")
+                    elif cmd == "MDTM": say("213 " + time.strftime("%Y%m%d%H%M%S", time.gmtime(os.path.getmtime(path))))
+                    elif cmd == "REST": rest = int(arg); say("350 ok")
+                    elif cmd == "RETR":
+                        with open(path, "rb") as h: h.seek(rest); rest = 0; send(h.read())
+                    elif cmd == "ABOR": say("226 ok")
+                    elif cmd == "QUIT": say("221 bye"); break
+                    else: say("502 not implemented")
+            except OSError: pass
+            finally: release(); c.close()
+
+        s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", PORT)); s.listen(64)
+        while True: threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+    ready: python -c "import socket; socket.create_connection(('127.0.0.1', 2121), 1).close()"
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: ftp-listing
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: ftp://127.0.0.1/orders/
+      name: plain
+      params: { file_format: csv, ftp_user: plain, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
+    - from: ftp://127.0.0.1/orders/
+      name: strict
+      params: { file_format: csv, ftp_user: strict, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
+    - from: ftp://127.0.0.1/orders/
+      name: bare
+      params: { file_format: csv, ftp_user: bare, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
+    - from: ftp://127.0.0.1/orders/
+      name: brief
+      params: { file_format: csv, ftp_user: brief, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
+    - from: ftp://127.0.0.1/same/
+      name: same_name
+      params: { file_format: csv, ftp_user: bare, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
+    - from: ftp://127.0.0.1/orders/
+      name: strict_loaded
+      params: { file_format: csv, ftp_user: strict, ftp_pass: pw, ftp_port: '${sources.ftp.port.2121}' }
+      acceleration: { enabled: true, engine: cayenne, refresh_mode: full }
+
+steps:
+  - source-exec:
+      ftp: |
+        mkdir -p /srv/orders/2026/east /srv/orders/2026/west /srv/orders/2026/empty
+        ln -s nowhere /srv/orders/2026/broken
+        printf 'id,amount\n1,10\n2,20\n' > /srv/orders/2026/east/a.csv
+        printf 'id,amount\n3,30\n4,40\n5,50\n' > /srv/orders/2026/west/b.csv
+        printf 'id,amount\n6,60\n' > /srv/orders/top.csv
+        # The only entry of the folder has the folder's own name.
+        mkdir -p /srv/same/same
+        printf 'id,amount\n8,80\n' > /srv/same/same/d.csv
+  - start: {}
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM plain
+    expect: { rows: [['6', '210']] }
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM strict
+    expect: { rows: [['6', '210']] }
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM bare
+    expect: { rows: [['6', '210']] }
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM brief
+    expect: { rows: [['6', '210']] }
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM same_name
+    expect: { rows: [['1', '80']] }
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM strict_loaded
+    expect: { rows: [['6', '210']] }
+
+  # A file added in a nested folder is read by the next query and the next refresh.
+  - source-exec:
+      ftp: printf 'id,amount\n7,70\n' > /srv/orders/2026/empty/c.csv
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM bare
+    expect: { rows: [['7', '280']] }
+  - refresh: strict_loaded
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM strict_loaded
+    expect: { rows: [['7', '280']] }

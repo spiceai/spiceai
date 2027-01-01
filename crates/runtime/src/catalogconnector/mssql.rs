@@ -39,17 +39,24 @@ pub const PREFIX: &str = "mssql";
 
 #[derive(Debug, Snafu)]
 pub enum Error {
-    #[snafu(display("Missing required parameter: '{parameter}'. Specify a value."))]
+    #[snafu(display(
+        "Missing required parameter: `{parameter}`. Set it, or set `mssql_connection_string` instead. For details, visit: https://spiceai.org/docs/components/catalogs/mssql#params"
+    ))]
     MissingParameter { parameter: String },
 
-    #[snafu(display("Invalid connection string: {source}"))]
+    #[snafu(display(
+        "Invalid value for `mssql_connection_string`. Specify an ADO.NET connection string, such as 'Server=host,1433;Database=db;User Id=user;Password=password'. For details, visit: https://spiceai.org/docs/components/catalogs/mssql#params. Cause: {source}"
+    ))]
     InvalidConnectionString { source: tiberius::error::Error },
 
-    #[snafu(display("Invalid port value: {port}"))]
-    FailedToParsePort { port: String },
-
-    #[snafu(display("Invalid parameter value for '{parameter}'"))]
-    InvalidParameterValue { parameter: String },
+    #[snafu(display(
+        "Invalid value '{value}' for `mssql_{parameter}`. Specify {expected}. For details, visit: https://spiceai.org/docs/components/catalogs/mssql#params"
+    ))]
+    InvalidParameterValue {
+        parameter: &'static str,
+        value: String,
+        expected: &'static str,
+    },
 }
 
 pub const PARAMETERS: &[ParameterSpec] = &[
@@ -112,8 +119,10 @@ impl MssqlCatalog {
 
         if let Some(port_str) = params.get("port").expose().ok() {
             let port = port_str.parse::<u16>().map_err(|_| {
-                FailedToParsePortSnafu {
-                    port: port_str.to_string(),
+                InvalidParameterValueSnafu {
+                    parameter: "port",
+                    value: port_str,
+                    expected: "a port number from 1 to 65535",
                 }
                 .build()
             })?;
@@ -134,6 +143,8 @@ impl MssqlCatalog {
                 }
                 _ => InvalidParameterValueSnafu {
                     parameter: "encrypt",
+                    value: val,
+                    expected: "'true', 'false', 'require' or 'disable'",
                 }
                 .fail()?,
             }
@@ -149,6 +160,8 @@ impl MssqlCatalog {
                 "false" => (),
                 _ => InvalidParameterValueSnafu {
                     parameter: "trust_server_certificate",
+                    value: val,
+                    expected: "'true' or 'false'",
                 }
                 .fail()?,
             }
@@ -162,6 +175,10 @@ impl MssqlCatalog {
 impl CatalogConnector for MssqlCatalog {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn writes_unsupported(&self, catalog: &Catalog) -> Option<String> {
+        Some(super::connector_only_reads(catalog))
     }
 
     fn parameters(&self) -> Option<&Parameters> {
@@ -193,7 +210,11 @@ impl CatalogConnector for MssqlCatalog {
 
         let pool = Arc::new(pool);
 
-        let catalog_provider = Arc::new(MssqlCatalogProvider::new(pool, table_selector(catalog)));
+        let catalog_provider = Arc::new(MssqlCatalogProvider::new(
+            catalog.name.clone(),
+            pool,
+            table_selector(catalog),
+        ));
 
         catalog_provider
             .refresh()
@@ -259,31 +280,21 @@ mod tests {
         );
         assert_eq!(
             err.to_string(),
-            format!("Missing required parameter: '{expected}'. Specify a value.")
+            format!(
+                "Missing required parameter: `{expected}`. Set it, or set `mssql_connection_string` instead. For details, visit: https://spiceai.org/docs/components/catalogs/mssql#params"
+            )
         );
     }
 
-    fn expect_invalid_parameter_value(params: &Parameters, expected: &str) {
-        let err = MssqlCatalog::create_config(params)
-            .expect_err("create_config should reject an unrecognized parameter value");
-        assert!(
-            matches!(&err, Error::InvalidParameterValue { parameter } if parameter == expected),
-            "expected InvalidParameterValue for '{expected}', got {err:?}"
-        );
+    fn expect_invalid_value(extra: (&'static str, &'static str), message: &str) {
+        let err = MssqlCatalog::create_config(&required_params_with(extra))
+            .expect_err("create_config should reject a value the parameter does not take");
         assert_eq!(
             err.to_string(),
-            format!("Invalid parameter value for '{expected}'")
+            format!(
+                "{message} For details, visit: https://spiceai.org/docs/components/catalogs/mssql#params"
+            )
         );
-    }
-
-    fn expect_failed_to_parse_port(params: &Parameters, expected: &str) {
-        let err = MssqlCatalog::create_config(params)
-            .expect_err("create_config should reject a port that is not a u16");
-        assert!(
-            matches!(&err, Error::FailedToParsePort { port } if port == expected),
-            "expected FailedToParsePort for '{expected}', got {err:?}"
-        );
-        assert_eq!(err.to_string(), format!("Invalid port value: {expected}"));
     }
 
     #[test]
@@ -307,6 +318,21 @@ mod tests {
                 "auth: SqlServer(SqlServerAuth { user: \"sa\", password: \"<HIDDEN>\" })"
             ),
             "the connection string's 'User Id' should authenticate, got {debug}"
+        );
+    }
+
+    #[test]
+    fn test_create_config_from_an_invalid_connection_string() {
+        let params = make_params(vec![(
+            "connection_string",
+            "Server=tcp:localhost,port;User Id=sa;Password=hunter2;",
+        )]);
+        let message = MssqlCatalog::create_config(&params)
+            .expect_err("a port that is not a number should be rejected")
+            .to_string();
+        assert_eq!(
+            message,
+            "Invalid value for `mssql_connection_string`. Specify an ADO.NET connection string, such as 'Server=host,1433;Database=db;User Id=user;Password=password'. For details, visit: https://spiceai.org/docs/components/catalogs/mssql#params. Cause: Error parsing an integer: invalid digit found in string"
         );
     }
 
@@ -348,8 +374,10 @@ mod tests {
 
     #[test]
     fn test_create_config_invalid_port() {
-        let params = required_params_with(("port", "not_a_number"));
-        expect_failed_to_parse_port(&params, "not_a_number");
+        expect_invalid_value(
+            ("port", "not_a_number"),
+            "Invalid value 'not_a_number' for `mssql_port`. Specify a port number from 1 to 65535.",
+        );
     }
 
     #[test]
@@ -394,8 +422,10 @@ mod tests {
 
     #[test]
     fn test_create_config_invalid_encrypt() {
-        let params = required_params_with(("encrypt", "invalid"));
-        expect_invalid_parameter_value(&params, "encrypt");
+        expect_invalid_value(
+            ("encrypt", "Maybe"),
+            "Invalid value 'Maybe' for `mssql_encrypt`. Specify 'true', 'false', 'require' or 'disable'.",
+        );
     }
 
     #[test]
@@ -422,8 +452,10 @@ mod tests {
 
     #[test]
     fn test_create_config_invalid_trust_server_certificate() {
-        let params = required_params_with(("trust_server_certificate", "maybe"));
-        expect_invalid_parameter_value(&params, "trust_server_certificate");
+        expect_invalid_value(
+            ("trust_server_certificate", "yes"),
+            "Invalid value 'yes' for `mssql_trust_server_certificate`. Specify 'true' or 'false'.",
+        );
     }
 
     #[test]
@@ -460,8 +492,10 @@ mod tests {
 
     #[test]
     fn test_create_config_port_overflow() {
-        let params = required_params_with(("port", "99999"));
-        expect_failed_to_parse_port(&params, "99999");
+        expect_invalid_value(
+            ("port", "99999"),
+            "Invalid value '99999' for `mssql_port`. Specify a port number from 1 to 65535.",
+        );
 
         // The largest u16 is the last accepted port.
         let params = required_params_with(("port", "65535"));

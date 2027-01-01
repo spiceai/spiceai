@@ -1,0 +1,48 @@
+name: Install the AWS CLI
+description: >-
+  Install the AWS CLI release pinned in .github/ci-cache/pins.json, checked against its
+  SHA-256, into a new directory of the job's own. Linux also adds it to PATH. An
+  aws already on the runner is never what the job runs. The pin and the helper come from
+  this action's own copy of the repository, so a workflow called at @trunk installs trunk's
+  pin whatever commit it checked out.
+
+outputs:
+  executable:
+    description: Absolute path of this job's verified AWS CLI.
+    value: ${{ steps.install.outputs.executable }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install the AWS CLI
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="$(mktemp -d "${RUNNER_TEMP:?RUNNER_TEMP is not set}/awscli.XXXXXX")"
+        platform="$(uname -s)-$(uname -m)"
+        if [[ "$platform" == Darwin-arm64 ]]; then
+          bash "$GITHUB_ACTION_PATH/../../scripts/fetch_pinned.sh" awscli-macos "$dir/aws.pkg"
+          # Expand only. Running the installer would modify every job on this Mac.
+          /usr/sbin/pkgutil --expand-full "$dir/aws.pkg" "$dir/src"
+          rm "$dir/aws.pkg"
+          bin="$dir/src/aws-cli.pkg/Payload/aws-cli"
+          "$bin/aws" --version
+          echo "executable=$bin/aws" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [[ "$platform" != Linux-x86_64 ]]; then
+          echo "::error::install-aws-cli supports the pinned Linux x86_64 build and macOS arm64. Got $platform."
+          exit 1
+        fi
+        if ! command -v unzip >/dev/null; then
+          bash "$GITHUB_ACTION_PATH/../../scripts/apt_get_update.sh"
+          sudo apt-get install -y unzip
+        fi
+        bash "$GITHUB_ACTION_PATH/../../scripts/fetch_pinned.sh" awscli "$dir/awscliv2.zip"
+        unzip -q "$dir/awscliv2.zip" -d "$dir/src"
+        "$dir/src/aws/install" --install-dir "$dir/aws-cli" --bin-dir "$dir/bin"
+        rm -rf "$dir/awscliv2.zip" "$dir/src"
+        echo "$dir/bin" >> "$GITHUB_PATH"
+        "$dir/bin/aws" --version
+        echo "executable=$dir/bin/aws" >> "$GITHUB_OUTPUT"

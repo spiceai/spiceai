@@ -1,0 +1,138 @@
+name: openai-embeddings-observability
+duration: 11s
+description: >
+  What an `openai:` embedding model reports about each request. `/v1/embeddings`
+  returns the provider's own vectors and token counts, as floats and as base64,
+  and passes on the reason when the provider refuses. Each request adds one to
+  `embeddings_requests` under the model and encoding it names, and a refused one
+  also to `embeddings_failures`. runtime.task_history records each as a
+  `text_embed` task, and the one a query's `embed()` makes is a child of that
+  query. A mock server stands in for the provider and answers with token counts
+  no other request uses, so each number traces back to one answer.
+
+sources:
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: openai-embeddings-observability
+  embeddings:
+    - from: openai:text-embedding-3-small-mock
+      name: m
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+    # A second model of the same provider, whose endpoint refuses once loaded.
+    - from: openai:text-embedding-3-small-mock
+      name: refused
+      params: { endpoint: '${sources.api.url}/refused/v1', openai_api_key: test }
+  datasets:
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: docs
+      params: { file_format: csv }
+
+steps:
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n1,marker-column\n"
+  - source-exec:
+      api:
+        - |
+          path: /v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[1.5,-2]}],"usage":{"prompt_tokens":11,"total_tokens":12}}'
+        - |
+          path: /refused/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[1.5,-2]}],"usage":{"prompt_tokens":1,"total_tokens":1}}'
+  - start: {}
+  - mark-metrics: before
+
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "m", "input": "marker-float", "user": "marker-user", "dimensions": 2}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /data, length: 1 }
+        - { pointer: /data/0/embedding/0, equals: 1.5 }
+        - { pointer: /data/0/embedding/1, equals: -2.0 }
+        - { pointer: /usage/prompt_tokens, equals: 11 }
+        - { pointer: /usage/total_tokens, equals: 12 }
+
+  # The provider's base64 is the little-endian 32-bit floats 1.5 and -2.
+  - source-exec:
+      api:
+        - |
+          path: /v1/embeddings
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":"AADAPwAAAMA="}],"usage":{"prompt_tokens":13,"total_tokens":14}}'
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "m", "input": ["marker-base64"], "encoding_format": "base64"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/embedding, equals: AADAPwAAAMA= }
+        - { pointer: /usage/prompt_tokens, equals: 13 }
+        - { pointer: /usage/total_tokens, equals: 14 }
+
+  - source-exec:
+      api:
+        - |
+          path: /refused/v1/embeddings
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-reason: the input is too long","type":"invalid_request_error","param":null,"code":null}}'
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "refused", "input": "marker-refused"}'
+    expect: { body-contains: 'marker-reason: the input is too long' }
+
+  # `embed()` of a constant, which the planner evaluates, and of a column.
+  - query: SELECT array_element(embed('marker-query', 'm'), 1) AS e0
+    expect: { rows: [['1.5']] }
+  - query: SELECT array_element(embed(body, 'm'), 1) AS e0 FROM docs
+    expect: { rows: [['1.5']] }
+
+  - wait-metric: { name: embeddings_requests, labels: { model: m, encoding_format: base64 }, increased-by: 1, since: before, timeout: 30s }
+  # The float request and the two that `embed()` makes.
+  - wait-metric: { name: embeddings_requests, labels: { model: m, encoding_format: float }, increased-by: 3, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_requests, labels: { model: refused }, increased-by: 1, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_failures, labels: { model: refused }, increased-by: 1, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_failures, labels: { model: m }, increased-at-most: 0, since: before }
+  - wait-metric: { name: embeddings_internal_request_duration_ms_count, labels: { model: m, encoding_format: base64 }, increased-by: 1, since: before, timeout: 30s }
+
+  # What the caller chose is in the task, and in no metric's labels.
+  - wait-metric: { name: embeddings_requests, labels: { user: marker-user }, absent: true, timeout: 30s }
+  - query: >-
+      SELECT input, labels['model'] AS model, labels['user'] AS caller, labels['dimensions'] AS dimensions,
+        labels['encoding_format'] AS encoding, labels['outputs_produced'] AS vectors,
+        strpos(error_message, 'marker-reason') > 0 AS reason
+      FROM runtime.task_history
+      WHERE task = 'text_embed' AND (input LIKE '%marker-float%' OR input LIKE '%marker-base64%' OR input LIKE '%marker-refused%')
+      ORDER BY start_time
+    eventually: 30s
+    expect:
+      rows:
+        - ['"marker-float"', m, marker-user, '2', null, '1', null]
+        - ['["marker-base64"]', m, null, null, base64, '1', null]
+        - ['"marker-refused"', refused, null, null, null, null, 'true']
+
+  - query: >-
+      SELECT c.input, p.task AS parent, strpos(p.input, 'embed(') > 0 AS its_query, c.error_message IS NULL AS ok
+      FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE c.task = 'text_embed' AND (c.input LIKE '%marker-query%' OR c.input LIKE '%marker-column%')
+      ORDER BY c.start_time
+    eventually: 30s
+    expect:
+      rows:
+        - ['"marker-query"', sql_query, 'true', 'true']
+        - ['["marker-column"]', sql_query, 'true', 'true']

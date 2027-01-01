@@ -17,13 +17,16 @@ limitations under the License.
 //! When a keyless table in the object-native location owes a small-file pass:
 //! the catalog's count of committed files by size decides, so a table opened
 //! over a backlog merges it with no new write, and a snapshot a pass found
-//! nothing to merge in is not listed again until its files change.
+//! nothing to merge in is not listed again until its files change, and
+//! files that a merge wrote back as it read them sit out picks.
 
 use super::*;
 use crate::metadata::ObjectStoreConfig;
 use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
 use arrow::array::Int64Array;
 use object_store::memory::InMemory;
+
+mod held_update_row_count;
 
 const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
@@ -152,7 +155,7 @@ impl Keyless {
         Self {
             name,
             bucket,
-            data_url,
+            data_url: provider.table_path_str().to_string(),
             provider,
         }
     }
@@ -680,4 +683,693 @@ async fn tiny_files_do_not_hide_a_tables_larger_small_files() {
         sorted_ids(provider).await,
         (0..LARGER * LARGER_ROWS + 2 * TINY_ROWS).collect::<Vec<i64>>()
     );
+}
+
+/// 32 MiB of rows of 16 `BIGINT`s, where a write's first file ends: 8 times the
+/// 4 MiB target, uncompressed.
+const FIRST_FILE_ROWS: i64 = 262_144;
+
+/// The files of [`written_back_quartet`].
+const WRITTEN_BACK_FILES: i64 = 4;
+
+/// The four files a merge writes back as it reads them: a sorted keyless table
+/// in the object-native location of `bucket`, whose four Mid files hold id
+/// ranges that do not overlap and together qualify their tier.
+async fn written_back_quartet(
+    name: &'static str,
+    bucket: Arc<dyn ObjectStore>,
+) -> (CayenneTableProvider, String) {
+    let catalog = Keyless::open_catalog(&bucket).await;
+    catalog.init().await.expect("init the catalog");
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let columns = std::iter::once("id".to_string()).chain((1..16).map(|i| format!("v{i}")));
+    let schema = Arc::new(Schema::new(
+        columns
+            .map(|name| Field::new(name, DataType::Int64, false))
+            .collect::<Vec<_>>(),
+    ));
+    let provider = Keyless::builder(
+        &bucket,
+        &data_url,
+        Arc::new(catalog),
+        &SessionContext::new(),
+    )
+    .create(CreateTableOptions {
+        table_name: name.to_string(),
+        schema: Arc::clone(&schema),
+        primary_key: Vec::new(),
+        on_conflict: None,
+        base_path: data_url.clone(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            sort_columns: vec!["id".to_string()],
+            inline_max_rows: 0,
+            target_vortex_file_size_mb: 4,
+            write_concurrency: Some(1),
+            delta_encoding: crate::metadata::DeltaEncoding::Level(7),
+            compaction_trigger_files: 2,
+            compaction_max_files_per_pick: 2,
+            compaction_background_interval_ms: 3_600_000,
+            stream_publish_interval_ms: 0,
+            ..VortexConfig::default()
+        },
+    })
+    .await
+    .expect("create the keyless table");
+    let held = provider.compaction_lock.write().await;
+    for file in 0..WRITTEN_BACK_FILES {
+        let ids = file * FIRST_FILE_ROWS..(file + 1) * FIRST_FILE_ROWS;
+        // Only `v1` takes space once encoded, more of it in each file.
+        let mut columns: Vec<arrow::array::ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(ids.clone())),
+            Arc::new(Int64Array::from_iter_values(ids.map(|id| {
+                let mixed = id.wrapping_mul(6_364_136_223_846_793_005);
+                (mixed ^ (mixed >> 29)) & ((1_i64 << (42 + file)) - 1)
+            }))),
+        ];
+        let rows = usize::try_from(FIRST_FILE_ROWS).expect("fits");
+        columns.extend(
+            (2..16).map(|v| Arc::new(Int64Array::from(vec![v; rows])) as arrow::array::ArrayRef),
+        );
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+        insert_batch(&provider, batch).await;
+    }
+    release_compaction_quiet(&provider, held).await;
+    let tiers = provider.context.compaction_picker_config().tiers;
+    let live = live_files(&provider).await;
+    assert_eq!(live.len(), 4);
+    assert!(
+        live.iter()
+            .all(|(_, size)| (tiers.small_max_bytes..tiers.mid_max_bytes).contains(size))
+            && live.iter().map(|(_, size)| size).sum::<u64>() >= tiers.target_file_size,
+        "precondition: Mid files that qualify their tier: {live:?}"
+    );
+    (provider, data_url)
+}
+
+/// A merge whose rows are cut into the files it read changes nothing, and is not
+/// repeated: of a sorted table's four Mid files, whose id ranges do not overlap,
+/// the two it wrote back sit out the next pick, and the two it left do not
+/// qualify the tier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_that_writes_its_files_back_is_not_repeated() {
+    let (provider, _) = written_back_quartet("written_back_pair", Arc::new(InMemory::new())).await;
+    let mut commits = 0;
+    while commits < 6 && pass(&provider).await {
+        commits += 1;
+    }
+    assert_eq!(commits, 1);
+    let ids = sorted_ids(&provider).await;
+    assert!(ids.into_iter().eq(0..WRITTEN_BACK_FILES * FIRST_FILE_ROWS));
+}
+
+/// A merge records the files it wrote back only once its commit in place is
+/// known to have landed: when the record lands with its answer lost, once the
+/// log reads back that it landed; not when another writer overtakes it, and not
+/// while no read of the log answers whether it landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_records_the_files_it_wrote_back_only_once_its_commit_lands() {
+    use datafusion_expr::{col, lit};
+    use object_store_sim::Op;
+    use object_store_sim::fault::{Fault, FaultStore};
+    fn is_head(path: &ObjectStorePath) -> bool {
+        path.as_ref().ends_with("/head")
+    }
+    // One id in each of the four files, so a delete of them names whichever
+    // files the merge picked.
+    let deleted: Vec<i64> = (0..WRITTEN_BACK_FILES)
+        .map(|f| f * FIRST_FILE_ROWS)
+        .collect();
+    for (case, name, outcome_expected, records) in [
+        ("accepted", "written_back_accepted", Some(true), true),
+        ("answer lost", "written_back_answer_lost", Some(true), true),
+        ("overtaken", "written_back_overtaken", Some(false), false),
+        ("unresolved", "written_back_unresolved", None, false),
+    ] {
+        let store = Arc::new(FaultStore::new(
+            Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+        ));
+        let bucket = Arc::clone(&store) as Arc<dyn ObjectStore>;
+        let (provider, data_url) = written_back_quartet(name, Arc::clone(&bucket)).await;
+        assert!(
+            !provider.returned_files.lock().any_sits_out(),
+            "{case}: precondition: no file sits out before the pass"
+        );
+        let name_of = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        let before: HashSet<String> = live_files(&provider)
+            .await
+            .iter()
+            .map(|(path, _)| name_of(path))
+            .collect();
+        // Armed once the pass has encoded, so the faults meet the commit of its
+        // record and no earlier write of the pass.
+        let seen = Arc::new(AtomicUsize::new(usize::MAX));
+        let hook_store = Arc::clone(&store);
+        let hook_seen = Arc::clone(&seen);
+        *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                hook_seen.store(hook_store.log().len(), Ordering::Release);
+                match case {
+                    "answer lost" => {
+                        hook_store.arm(Op::Cas, is_head, Fault::DropResponse);
+                        hook_store.arm(Op::Get, is_head, Fault::Fail);
+                    }
+                    // The record lands but no read of the head answers whether.
+                    "unresolved" => {
+                        hook_store.arm(Op::Cas, is_head, Fault::DropResponse);
+                        hook_store.fail_while(Op::Get, is_head);
+                    }
+                    _ => {}
+                }
+            })
+        }));
+        // A second writer on the same catalog, whose locks the pass does not
+        // hold, deletes in the picked files before the pass buffers its record.
+        let overtaken = (case == "overtaken").then(|| {
+            let other_ctx = SessionContext::new();
+            let catalog = Arc::clone(provider.catalog());
+            let bucket = Arc::clone(&bucket);
+            let data_url = data_url.clone();
+            let deleted = deleted.clone();
+            let reached = Arc::new(AtomicUsize::new(usize::MAX));
+            let hook_reached = Arc::clone(&reached);
+            let hook_store = Arc::clone(&store);
+            *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
+                Box::pin(async move {
+                    let other = Keyless::builder(&bucket, &data_url, catalog, &other_ctx)
+                        .open(name)
+                        .await
+                        .expect("open a second writer on the same catalog");
+                    other
+                        .post_write_compaction_state
+                        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+                    let plan = other
+                        .delete_from(
+                            &other_ctx.state(),
+                            vec![col("id").in_list(deleted.into_iter().map(lit).collect(), false)],
+                        )
+                        .await
+                        .expect("delete plan");
+                    datafusion::physical_plan::collect(plan, other_ctx.task_ctx())
+                        .await
+                        .expect("the second writer's delete commits");
+                    hook_reached.store(hook_store.log().len(), Ordering::Release);
+                })
+            }));
+            reached
+        });
+        if overtaken.is_some() {
+            // Its retry would change what the checks below read.
+            provider
+                .post_write_compaction_state
+                .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+        }
+        let outcome = provider.compact_current_snapshot_small_files().await;
+        let seen = seen.load(Ordering::Acquire);
+        assert_ne!(seen, usize::MAX, "{case}: the pass reached its commit");
+        // The pass's own send of its record's head: the first after the encode,
+        // or, when another writer committed first, the first after that commit.
+        let after = match &overtaken {
+            Some(reached) => {
+                let reached = reached.load(Ordering::Acquire);
+                assert_ne!(
+                    reached,
+                    usize::MAX,
+                    "{case}: the second writer deleted before the record was buffered"
+                );
+                reached
+            }
+            None => seen,
+        };
+        let pass_head_write = store.log()[after..]
+            .iter()
+            .find(|applied| applied.op == Op::Cas && is_head(&applied.path))
+            .map(|applied| applied.result.is_ok());
+        // A table that cannot tell whether its record landed lists nothing until
+        // it reloads; its files are not its outputs.
+        let live: HashSet<String> = if case == "unresolved" {
+            before.clone()
+        } else {
+            live_files(&provider)
+                .await
+                .iter()
+                .map(|(path, _)| name_of(path))
+                .collect()
+        };
+        let outputs: Vec<&String> = live.difference(&before).collect();
+        let (any_sits_out, outputs_sit_out, inputs_sit_out) = {
+            let returned = provider.returned_files.lock();
+            (
+                returned.any_sits_out(),
+                !outputs.is_empty() && outputs.iter().all(|name| returned.sits_out(name)),
+                before.iter().any(|name| returned.sits_out(name)),
+            )
+        };
+        assert_eq!(
+            (
+                outcome.as_ref().ok().copied(),
+                pass_head_write,
+                any_sits_out,
+                outputs_sit_out,
+                inputs_sit_out,
+                // A table that cannot tell whether its record landed refuses work
+                // until it reloads; one that lost to another writer keeps working,
+                // and one whose merge landed serves every row once.
+                match case {
+                    "unresolved" => provider.refuses_work_until_reload(),
+                    "overtaken" => !provider.refuses_work_until_reload(),
+                    _ => sorted_ids(&provider)
+                        .await
+                        .into_iter()
+                        .eq(0..WRITTEN_BACK_FILES * FIRST_FILE_ROWS),
+                },
+            ),
+            (
+                outcome_expected,
+                // The catalog refuses an overtaken record before it sends a head.
+                (case != "overtaken").then_some(true),
+                records,
+                records,
+                false,
+                true
+            ),
+            "{case}: the pass ({outcome:?}), its record's head write, any file sits \
+             out, every output it wrote sits out, an input sits out, the table's state"
+        );
+        store.clear_rules();
+    }
+}
+
+/// Rows of an append whose file is in the Mid tier of [`Keyless`]'s 1 MiB target,
+/// 256 to 512 KiB, at 16 bytes a row. A Mid merge needs 1 MiB, so more than 65,000
+/// of these rows.
+const MID_ROWS: std::ops::RangeInclusive<i64> = 16_500..=32_000;
+
+/// A keyless table with one unmerged Mid file per entry of `rows_per_file`, the
+/// first of them recorded as a file the last merge wrote back.
+async fn mid_files_with_the_first_written_back(
+    name: &'static str,
+    rows_per_file: &[i64],
+) -> Keyless {
+    let table = Keyless::create(name, 2, 2).await;
+    append_mid_files(&table, 0, rows_per_file).await;
+    let files = live_files(&table.provider).await;
+    let written_back = file_with_rows(&table.provider, rows_per_file[0]).await;
+    let shape = (1, 1);
+    let mut returned = table.provider.returned_files.lock();
+    returned.count_pick(&files.iter().map(|(name, _)| name.as_str()).collect(), true);
+    returned.record_merge([("read", shape)], [(written_back.as_str(), shape)]);
+    drop(returned);
+    table
+}
+
+/// Appends a Mid file per entry of `rows_per_file`, ids from `start` on, that no
+/// pass merges yet.
+async fn append_mid_files(table: &Keyless, start: i64, rows_per_file: &[i64]) {
+    let provider = &table.provider;
+    let held = provider.hold_compaction().await;
+    let mut next = start;
+    for count in rows_per_file {
+        assert!(MID_ROWS.contains(count));
+        insert_batch(provider, rows(next, *count)).await;
+        next += count;
+    }
+    table.release(held).await;
+    let tiers = provider.context.compaction_picker_config().tiers;
+    let files = live_files(provider).await;
+    assert!(
+        files
+            .iter()
+            .all(|(_, size)| (tiers.small_max_bytes..tiers.mid_max_bytes).contains(size)),
+        "precondition: only Mid files: {files:?}"
+    );
+}
+
+/// The name of the current snapshot's one file of `count` rows.
+async fn file_with_rows(provider: &CayenneTableProvider, count: i64) -> String {
+    let mut names = provider
+        .catalog
+        .get_snapshot_files(provider.table_id(), &provider.get_current_snapshot_id())
+        .await
+        .expect("read the manifest")
+        .into_iter()
+        .filter(|file| file.row_count == count)
+        .map(|file| file.file_path);
+    let name = names.next().expect("a file of these rows");
+    assert_eq!(names.next(), None, "one file of these rows");
+    name
+}
+
+async fn holds(provider: &CayenneTableProvider, name: &str) -> bool {
+    live_files(provider)
+        .await
+        .iter()
+        .any(|(file, _)| file == name)
+}
+
+async fn pass(provider: &CayenneTableProvider) -> bool {
+    provider
+        .compact_current_snapshot_small_files()
+        .await
+        .expect("a small-file pass")
+}
+
+/// The tier's other files alone do not qualify it, so the pass declines and no
+/// trigger lists the table again until something changes.
+async fn assert_the_wait_holds(provider: &CayenneTableProvider, name: &str) {
+    let cfg = provider.context.compaction_picker_config();
+    let files = live_files(provider).await;
+    let all = provider
+        .small_file_merge_set(&provider.get_current_snapshot_id(), &files, &cfg)
+        .await
+        .expect("pick");
+    assert!(
+        all.is_some(),
+        "precondition: the tier qualifies with {name}"
+    );
+    assert!(!pass(provider).await, "{name} sits out the pick");
+    assert_eq!(live_files(provider).await, files);
+    assert!(!provider.small_file_pass_owed(&cfg));
+}
+
+/// A file a merge wrote back does not qualify its tier while it sits out a pick.
+/// A new file ends the wait even though it does not qualify the tier either, and
+/// even when a delete already names it. The pick it ends in is not offered the
+/// file, so that pass asks for the next one, which merges the two without
+/// another write or tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_written_back_merges_with_a_file_that_arrives_later() {
+    const FILES: [i64; 3] = [22_000, 23_000, 23_500];
+    const NEW: i64 = 16_600;
+    let table = mid_files_with_the_first_written_back("written_back_new_file", &FILES).await;
+    let provider = &table.provider;
+    let written_back = file_with_rows(provider, FILES[0]).await;
+    assert_the_wait_holds(provider, &written_back).await;
+
+    let total: i64 = FILES.iter().sum();
+    let held = provider.hold_compaction().await;
+    insert_batch(provider, rows(total, NEW)).await;
+    let new = file_with_rows(provider, NEW).await;
+    delete_where(
+        provider,
+        datafusion_expr::col("id").gt_eq(datafusion_expr::lit(total + NEW - 10)),
+    )
+    .await;
+    table.release(held).await;
+    assert!(
+        !pass(provider).await,
+        "it sits out the pick the new file is first in"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while holds(provider, &written_back).await || holds(provider, &new).await {
+        assert!(Instant::now() < deadline, "no pass followed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        sorted_ids(provider)
+            .await
+            .into_iter()
+            .eq(0..total + NEW - 10)
+    );
+}
+
+async fn delete_where(provider: &CayenneTableProvider, rows: datafusion_expr::Expr) {
+    let ctx = SessionContext::new();
+    let plan = provider
+        .delete_from(&ctx.state(), vec![rows])
+        .await
+        .expect("plan the delete");
+    datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("delete");
+}
+
+/// A delete of a row of a file that sits out picks ends its wait at once: only a
+/// merge drops the row from storage. The delete changes no file of the snapshot,
+/// so the pass that declined before it must not hold off the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_ends_the_wait_of_a_file_written_back() {
+    const FILES: [i64; 3] = [22_000, 23_000, 23_500];
+    let table = mid_files_with_the_first_written_back("written_back_delete", &FILES).await;
+    let provider = &table.provider;
+    let written_back = file_with_rows(provider, FILES[0]).await;
+    assert_the_wait_holds(provider, &written_back).await;
+
+    let held = provider.hold_compaction().await;
+    delete_where(
+        provider,
+        datafusion_expr::col("id").lt(datafusion_expr::lit(10_i64)),
+    )
+    .await;
+    assert!(
+        holds(provider, &written_back).await
+            && !provider
+                .pk_deletion_strategy
+                .position_cache()
+                .load()
+                .is_empty(),
+        "precondition: a position delete, the file unchanged"
+    );
+    let cfg = provider.context.compaction_picker_config();
+    // Whatever the count owes, as after a pass that wrote these files.
+    let owing_no_pass = &provider.small_files_owing_no_pass;
+    let counted = owing_no_pass.swap(FILES.len(), Ordering::AcqRel);
+    assert!(provider.small_file_pass_owed(&cfg));
+    owing_no_pass.store(counted, Ordering::Release);
+    // A pass that fails after its pick, which ended the wait, is run again.
+    let files = live_files(provider).await;
+    let mid_files = super::super::mid_file_names(&files, &cfg.tiers);
+    let offered = provider.files_offered_to_pick(&files, &mid_files).len();
+    assert_eq!(offered, files.len());
+    assert!(provider.small_file_pass_owed(&cfg));
+    table.release(held).await;
+    // The delete may have asked for the pass itself.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while holds(provider, &written_back).await {
+        assert!(Instant::now() < deadline, "the file was not merged");
+        pass(provider).await;
+    }
+    assert!(
+        provider
+            .pk_deletion_strategy
+            .position_cache()
+            .load()
+            .is_empty()
+    );
+    assert!(
+        sorted_ids(provider)
+            .await
+            .into_iter()
+            .eq(10..FILES.iter().sum())
+    );
+}
+
+/// A wait that ends in a pass that then fails leaves the snapshot as it was. The
+/// pass that found nothing to merge in it before must not hold off the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_that_ends_undoes_an_earlier_decline() {
+    const FILES: [i64; 3] = [22_000, 23_000, 23_500];
+    let table = mid_files_with_the_first_written_back("written_back_failed", &FILES).await;
+    let provider = &table.provider;
+    let written_back = file_with_rows(provider, FILES[0]).await;
+    assert_the_wait_holds(provider, &written_back).await;
+    let cfg = provider.context.compaction_picker_config();
+    let files = live_files(provider).await;
+    let mid_files = super::super::mid_file_names(&files, &cfg.tiers);
+    assert!(provider.count_pick_toward_waits(&mid_files, true));
+    assert!(provider.small_file_pass_owed(&cfg));
+}
+
+/// Retention removes a file that sits out picks from the snapshot, as it does
+/// any other; the pass then forgets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_written_back_that_retention_removes_is_forgotten() {
+    const FILES: [i64; 3] = [22_000, 23_000, 23_500];
+    let table = mid_files_with_the_first_written_back("written_back_retention", &FILES).await;
+    let provider = &table.provider;
+    let written_back = file_with_rows(provider, FILES[0]).await;
+    provider
+        .catalog
+        .remove_snapshot_files(
+            provider.table_id(),
+            &provider.get_current_snapshot_id(),
+            std::slice::from_ref(&written_back),
+        )
+        .await
+        .expect("remove the file as retention does");
+    assert!(!holds(provider, &written_back).await);
+    assert!(provider.returned_files.lock().any_sits_out());
+    assert!(!pass(provider).await, "the others do not qualify the tier");
+    assert!(!provider.returned_files.lock().any_sits_out());
+}
+
+/// The waits are held in memory: a table opened again offers the file to its
+/// first pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopened_table_offers_a_file_written_back_at_once() {
+    const FILES: [i64; 3] = [22_000, 23_000, 23_500];
+    let table = mid_files_with_the_first_written_back("written_back_reopen", &FILES).await;
+    let written_back = file_with_rows(&table.provider, FILES[0]).await;
+    assert_the_wait_holds(&table.provider, &written_back).await;
+    let reopened = table.reopen().await;
+    assert!(pass(&reopened).await);
+    assert!(!holds(&reopened, &written_back).await);
+    assert!(
+        sorted_ids(&reopened)
+            .await
+            .into_iter()
+            .eq(0..FILES.iter().sum())
+    );
+}
+
+/// The wait is for Mid merges: a larger target size puts the file in the Small
+/// tier, whose merges take it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_written_back_that_leaves_the_mid_tier_is_offered() {
+    let table =
+        mid_files_with_the_first_written_back("written_back_tier", &[22_000, 23_000, 23_500]).await;
+    let provider = &table.provider;
+    let files = live_files(provider).await;
+    let offered = |target_bytes| {
+        let tiers =
+            crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(target_bytes);
+        let mid = super::super::mid_file_names(&files, &tiers);
+        provider.files_offered_to_pick(&files, &mid).len()
+    };
+    assert_eq!(offered(1 << 20), 2);
+    assert_eq!(offered(4 << 20), 3);
+}
+
+/// A pass aborted by a delete of the rows `deleted` picks, landing before its
+/// commit, is retried with no further write: a delete asks for no pass, so
+/// otherwise the files wait for the next write (#18475).
+async fn assert_a_pass_a_delete_aborted_is_retried(
+    name: &'static str,
+    predicate: datafusion_expr::Expr,
+    deleted: fn(i64) -> bool,
+) {
+    let table = Keyless::seeded(name).await;
+    let provider = &table.provider;
+    let seeded = live_files(provider).await;
+    let racer = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move { delete_where(&racer, predicate).await })
+    }));
+
+    assert!(!pass(provider).await, "the delete aborts the pass");
+    assert!(
+        provider.test_pre_rewrite_commit_hook.lock().is_none(),
+        "the delete ran inside the pass"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let live = live_files(provider).await;
+        if live.iter().all(|file| !seeded.contains(file)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no pass followed the aborted one: {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let expected: Vec<i64> = every_id().into_iter().filter(|id| !deleted(*id)).collect();
+    assert_eq!(sorted_ids(provider).await, expected);
+    assert_eq!(sorted_ids(&table.reopen().await).await, expected);
+}
+
+/// The delete takes one row of each file, so of whichever files the pass picked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_a_delete_aborted_is_retried_without_another_write() {
+    use datafusion_expr::{col, lit};
+    assert_a_pass_a_delete_aborted_is_retried(
+        "delete_aborted_pass_retried",
+        (col("id") % lit(ROWS_PER_WRITE)).eq(lit(0_i64)),
+        |id| id % ROWS_PER_WRITE == 0,
+    )
+    .await;
+}
+
+/// The delete empties every other file, so one of the two the pass picked, which
+/// takes it out of the snapshot and leaves two files to merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_that_lost_an_input_to_a_delete_is_retried_without_another_write() {
+    use datafusion_expr::{col, lit};
+    assert_a_pass_a_delete_aborted_is_retried(
+        "delete_emptied_input_pass_retried",
+        (col("id") % lit(2 * ROWS_PER_WRITE)).lt(lit(ROWS_PER_WRITE)),
+        |id| id % (2 * ROWS_PER_WRITE) < ROWS_PER_WRITE,
+    )
+    .await;
+}
+
+/// Lose the next `times` passes of `provider`, each to a delete of another row of
+/// every file, and record when each reached its commit.
+fn lose_passes(
+    provider: &CayenneTableProvider,
+    times: i64,
+    reached: Arc<ParkingMutex<Vec<Instant>>>,
+) {
+    use datafusion_expr::{col, lit};
+    if times == 0 {
+        return;
+    }
+    let racer = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            reached.lock().push(Instant::now());
+            delete_where(&racer, (col("id") % lit(ROWS_PER_WRITE)).eq(lit(times - 1))).await;
+            lose_passes(&racer, times - 1, reached);
+        })
+    }));
+}
+
+/// Deletes that keep landing do not make passes run back to back: from the second
+/// lost in a row, each retry waits twice as long as the one before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retries_of_passes_lost_in_a_row_back_off() {
+    let table = Keyless::seeded("lost_passes_back_off").await;
+    let provider = &table.provider;
+    let seeded = live_files(provider).await;
+    let reached = Arc::new(ParkingMutex::new(Vec::new()));
+    lose_passes(provider, 3, Arc::clone(&reached));
+    assert!(!pass(provider).await, "the delete aborts the pass");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while live_files(provider)
+        .await
+        .iter()
+        .any(|file| seeded.contains(file))
+    {
+        assert!(Instant::now() < deadline, "the last retry merges the files");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let committed = Instant::now();
+    let reached = reached.lock().clone();
+    let [_, second, third] = reached[..] else {
+        panic!("three passes lost: {reached:?}");
+    };
+    assert!(third - second >= Duration::from_secs(1), "{reached:?}");
+    assert!(committed - third >= Duration::from_secs(2), "{reached:?}");
+    let expected: Vec<i64> = every_id()
+        .into_iter()
+        .filter(|id| id % ROWS_PER_WRITE >= 3)
+        .collect();
+    assert_eq!(sorted_ids(provider).await, expected);
+}
+
+#[test]
+fn a_lost_pass_retry_delay_doubles_to_its_bound() {
+    let delays = [1, 2, 3, 7, 8, 9, 33, 34, u32::MAX]
+        .map(|lost| super::super::LostSmallFilePass::delay(lost, Duration::ZERO).as_secs());
+    assert_eq!(delays, [0, 1, 2, 32, 60, 60, 60, 60, 60]);
+    let ran = Duration::from_secs(90);
+    assert_eq!(
+        super::super::LostSmallFilePass::delay(1, ran),
+        Duration::ZERO
+    );
+    assert_eq!(super::super::LostSmallFilePass::delay(2, ran), ran);
 }

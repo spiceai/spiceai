@@ -78,8 +78,10 @@ mod background;
 mod checks;
 mod cluster;
 mod container_host;
+mod executors;
 mod generators;
 mod load;
+mod locks;
 mod plan;
 mod query;
 mod steps;
@@ -644,6 +646,8 @@ struct Instance {
     stopped_background: BTreeMap<String, Vec<Duration>>,
     /// `/metrics` scrapes taken by `mark-metrics`, by id.
     metric_marks: BTreeMap<String, String>,
+    /// Executors named by an executor step's `as:`, by name.
+    named_executors: BTreeMap<String, usize>,
     /// Files recorded by `mark-files`, by id.
     file_marks: BTreeMap<String, checks::FileMarks>,
     /// When this instance began each corpus's queries, by corpus position:
@@ -1711,6 +1715,7 @@ async fn create_instances(
                 broken: None,
                 answers: BTreeMap::new(),
                 metric_marks: BTreeMap::new(),
+                named_executors: BTreeMap::new(),
                 file_marks: BTreeMap::new(),
                 named: BTreeMap::new(),
                 context: context_for_steps,
@@ -2212,6 +2217,8 @@ async fn note_broken(instance: &mut Instance, step: &Step, outcome: &mut Result<
             | Action::Kill { .. }
             | Action::Restart { .. }
             | Action::WaitReady { .. }
+            | Action::PauseSpiced(_)
+            | Action::ResumeSpiced
             | Action::WipeInstanceDir { .. }
     );
     if outcome.is_ok() && matches!(step.action, Action::Start { .. } | Action::Restart { .. }) {

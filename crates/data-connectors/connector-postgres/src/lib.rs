@@ -32,10 +32,12 @@ use data_connector_api::{
     DataConnectorResult, NewDataConnectorResult, parameters::ConnectorContext,
     write_back::WriteBackDeliverer,
 };
-use datafusion::common::TableReference;
+use datafusion::common::{Constraints, TableReference};
 use datafusion::datasource::TableProvider;
 use datafusion::sql::unparser::dialect::PostgreSqlDialect;
-use datafusion_table_providers::postgres::{DynPostgresConnectionPool, PostgresTableFactory};
+use datafusion_table_providers::postgres::{
+    DynPostgresConnectionPool, Postgres as PostgresTable, write::PostgresTableWriter,
+};
 use datafusion_table_providers::sql::db_connection_pool::dbconnection;
 use datafusion_table_providers::sql::db_connection_pool::{
     Error as DbConnectionPoolError,
@@ -47,6 +49,9 @@ use datafusion_table_providers::util::on_conflict::OnConflict;
 use runtime_component::dataset::DatasetSpec;
 use runtime_datafusion::checked_arithmetic::with_plain_arithmetic_writes;
 use runtime_datafusion::function_support::deny_spice_functions_for_postgres_table_providers;
+use runtime_datafusion::source_defaults::{
+    SourceDefault, SourceDefaultColumns, with_source_defaults,
+};
 use runtime_metrics::component::MetricsProvider;
 use runtime_parameters::{ParameterSpec, Parameters};
 use secrecy::SecretBox;
@@ -112,7 +117,6 @@ pub enum Error {
 
 /// `PostgreSQL` data connector.
 pub struct Postgres {
-    factory: PostgresTableFactory,
     pool: Arc<PostgresConnectionPool>,
     params: Parameters,
     replication_metrics:
@@ -348,13 +352,7 @@ impl DataConnectorFactory for PostgresFactory {
                     let pool = pool.with_unsupported_type_action(unsupported_type_action);
 
                     let pool = Arc::new(pool);
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "serves only the write path, whose `PostgresTableWriter` neither federates nor pushes filters, and the write-back schema probe, which reads only `schema()`; reads go through `federated_postgres_table_provider`"
-                    )]
-                    let factory = PostgresTableFactory::new(Arc::clone(&pool));
                     Ok(Arc::new(Postgres {
-                        factory,
                         pool,
                         params: params_for_replication,
                         replication_metrics:
@@ -566,6 +564,102 @@ const PARTITION_KEY_SQL: &str = "\
         AND NOT a.attisdropped \
     WHERE pt.partrelid = to_regclass($1) \
     ORDER BY k.ord";
+
+/// The columns of a table that `PostgreSQL` fills in when an `INSERT` leaves
+/// them out: one with a `DEFAULT` (a serial and a generated column have one)
+/// and an identity column. `always_generated` marks the ones that take no
+/// value from an `INSERT`. One row with `resolved` false and no column means
+/// the name did not resolve to a table. A view is not resolved: an `INSERT`
+/// into it takes the defaults of the table beneath, which its own columns do
+/// not show. `attidentity` and `attgenerated` are read through `to_jsonb`
+/// because servers before `PostgreSQL` 10 and 12 do not have them.
+const SOURCE_DEFAULT_COLUMNS_SQL: &str = "\
+    SELECT \
+        c.relkind IS NOT NULL AND c.relkind NOT IN ('v', 'm') AS resolved, \
+        a.attname::text AS column_name, \
+        COALESCE(to_jsonb(a) ->> 'attidentity', '') = 'a' \
+            OR COALESCE(to_jsonb(a) ->> 'attgenerated', '') <> '' AS always_generated \
+    FROM (SELECT to_regclass($1) AS oid) r \
+    LEFT JOIN pg_catalog.pg_class c ON c.oid = r.oid \
+    LEFT JOIN pg_catalog.pg_attribute a \
+        ON a.attrelid = c.oid \
+        AND c.relkind NOT IN ('v', 'm') \
+        AND a.attnum > 0 \
+        AND NOT a.attisdropped \
+        AND (a.atthasdef OR COALESCE(to_jsonb(a) ->> 'attidentity', '') <> '')";
+
+/// The columns `PostgreSQL` sets a default for, for the writes of `dataset` to
+/// `table_path`. [`SourceDefaultColumns::Unknown`] when the catalog does not
+/// say, so that no `INSERT` stores `NULL` where `PostgreSQL` would have stored
+/// a default.
+async fn postgres_source_default_columns(
+    pool: &Arc<PostgresConnectionPool>,
+    dataset: &str,
+    table_path: &str,
+) -> SourceDefaultColumns {
+    let unknown = |cause: &dyn std::fmt::Display, fix: &str| {
+        tracing::warn!("{}", unread_source_defaults_message(dataset, cause, fix));
+        SourceDefaultColumns::Unknown
+    };
+    let reload = "Reload the dataset to read them again.";
+    let rows = match pool.connect_direct().await {
+        Ok(conn) => {
+            conn.conn
+                .query(SOURCE_DEFAULT_COLUMNS_SQL, &[&table_path])
+                .await
+        }
+        Err(error) => return unknown(&error, reload),
+    };
+    match rows {
+        Ok(rows) if rows.iter().all(|row| row.get::<_, bool>("resolved")) && !rows.is_empty() => {
+            SourceDefaultColumns::Known(
+                rows.iter()
+                    .filter_map(|row| {
+                        let column = row.get::<_, Option<String>>("column_name")?;
+                        let fills = if row.get::<_, bool>("always_generated") {
+                            SourceDefault::Generated
+                        } else {
+                            SourceDefault::Default
+                        };
+                        Some((column, fills))
+                    })
+                    .collect(),
+            )
+        }
+        Ok(_) => unknown(
+            &"the table is a view, or PostgreSQL did not resolve its name",
+            "Give every column a value in the INSERT.",
+        ),
+        Err(error) => unknown(&error, reload),
+    }
+}
+
+fn unread_source_defaults_message(
+    dataset: &str,
+    cause: &dyn std::fmt::Display,
+    fix: &str,
+) -> String {
+    format!(
+        "Failed to read which columns PostgreSQL fills in for dataset '{dataset}' (postgres), so an INSERT into it that leaves out a column is refused. Cause: {cause}. {fix} See: https://spiceai.org/docs/components/data-connectors/postgres"
+    )
+}
+
+#[cfg(test)]
+mod source_defaults_tests {
+    use super::unread_source_defaults_message;
+
+    #[test]
+    fn the_warning_names_the_dataset_what_is_refused_the_cause_and_the_fix() {
+        assert_eq!(
+            unread_source_defaults_message(
+                "orders",
+                &"connection refused",
+                "Reload the dataset to read them again."
+            ),
+            "Failed to read which columns PostgreSQL fills in for dataset 'orders' (postgres), so an INSERT into it that leaves out a column is refused. Cause: connection refused. Reload the dataset to read them again. See: https://spiceai.org/docs/components/data-connectors/postgres"
+        );
+    }
+}
 
 /// Accumulates the columns and flags for a single index while scanning rows.
 #[expect(
@@ -1056,6 +1150,30 @@ async fn federated_postgres_table_provider(
     )))
 }
 
+/// Build a provider that also writes to the table. The writer hands the filters of a scan to
+/// its read provider, so that provider needs the deny-list too: it is the one of
+/// [`federated_postgres_table_provider`].
+async fn read_write_postgres_table_provider(
+    pool: Arc<PostgresConnectionPool>,
+    table_reference: TableReference,
+    on_conflict: Option<OnConflict>,
+) -> std::result::Result<Arc<dyn TableProvider + 'static>, Box<dyn std::error::Error + Send + Sync>>
+{
+    let read_provider =
+        federated_postgres_table_provider(Arc::clone(&pool), table_reference.clone()).await?;
+    let table = PostgresTable::new(
+        table_reference,
+        pool,
+        read_provider.schema(),
+        Constraints::default(),
+    );
+    Ok(PostgresTableWriter::create(
+        read_provider,
+        table,
+        on_conflict,
+    ))
+}
+
 /// Rejects a `refresh_mode: changes` dataset that has no key to apply UPDATE and
 /// DELETE events by, when it loads instead of after its changes stream starts.
 fn ensure_changes_primary_key(
@@ -1235,12 +1353,11 @@ async fn build_write_back_deliverer(
     // The source table schema, for the upsert leg's conflict target and for
     // casting each accelerator batch onto it. Same schema the read provider
     // reports.
-    let schema = postgres
-        .factory
-        .table_provider(dataset.path().into())
-        .await
-        .map_err(setup_error)?
-        .schema();
+    let schema =
+        federated_postgres_table_provider(Arc::clone(&postgres.pool), dataset.path().into())
+            .await
+            .map_err(setup_error)?
+            .schema();
 
     // The same `Arc` the CDC pump reads for its echo filter (cached, loaded once
     // per dataset): the deliverer registers each xid, the pump drops its echo.
@@ -1307,16 +1424,26 @@ impl DataConnector for Postgres {
         _context: &dyn ConnectorContext,
         dataset: &DatasetSpec,
     ) -> Option<DataConnectorResult<Arc<dyn TableProvider>>> {
-        match self
-            .factory
-            .read_write_table_provider_with_on_conflict(
-                dataset.path().into(),
-                durable_write_back_on_conflict(dataset),
-            )
-            .await
+        match read_write_postgres_table_provider(
+            Arc::clone(&self.pool),
+            dataset.path().into(),
+            durable_write_back_on_conflict(dataset),
+        )
+        .await
         {
             Ok(provider) => {
                 let provider = enrich_with_postgres_metadata(&self.pool, dataset, provider).await;
+                let provider = with_source_defaults(
+                    provider,
+                    &dataset.name.to_string(),
+                    "postgres",
+                    postgres_source_default_columns(
+                        &self.pool,
+                        &dataset.name.to_string(),
+                        dataset.path(),
+                    )
+                    .await,
+                );
                 // PostgreSQL evaluates the `UPDATE` and `DELETE` this provider renders.
                 Some(
                     ensure_changes_primary_key(dataset, &provider)

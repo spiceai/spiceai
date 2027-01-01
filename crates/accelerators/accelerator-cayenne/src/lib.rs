@@ -632,9 +632,9 @@ pub struct CayenneAccelerator {
     /// PARTITIONED BY`, which belong to no accelerator.
     compaction_semaphore: Arc<tokio::sync::Semaphore>,
     /// Pins a snapshot reload hands from the replaced provider to the one the
-    /// factory creates, keyed by dataset. An entry lives only for that one
-    /// create: inserted before the factory runs, removed when the reload
-    /// completes or is dropped (`InheritedPinsEntry`).
+    /// factory creates, keyed by dataset. An entry lives only for that reload:
+    /// inserted before the factory runs, removed when the reload completes or
+    /// is dropped (`InheritedPinsEntry`).
     inherited_snapshot_dir_pins: Arc<
         parking_lot::Mutex<HashMap<datafusion::common::TableReference, cayenne::SnapshotDirPins>>,
     >,
@@ -663,9 +663,10 @@ impl CayenneAccelerator {
     /// the next table created for `source` to open over: that table takes the
     /// table over from `previous` (`cayenne`'s hand-over), which stops writing
     /// it once its running writes have ended, and keeps the snapshot
-    /// directories queries planned on `previous` still read. The entry is
-    /// removed when the create takes it or the returned guard drops. `None`
-    /// when `previous` is not a single Cayenne table.
+    /// directories queries planned on `previous` still read. The entry stays
+    /// until the returned guard drops, so a table opened again meanwhile takes
+    /// over from the one opened before it. `None` when `previous` is not a
+    /// single Cayenne table.
     fn inherit_pins_on_next_create(
         &self,
         source: &dyn AccelerationSource,
@@ -1855,6 +1856,22 @@ fn uses_small_write_refresh_profile(
     acceleration: &Acceleration,
 ) -> bool {
     refresh_write_profile(source, acceleration).uses_cdc_tier()
+}
+
+/// Whether gated SQL transactions stage writes on `source`: its writes go to
+/// the acceleration alone (`write_mode: acceleration`, or a sink source), or
+/// through durable write-back. Only those datasets take Cayenne's automatic
+/// primary-key index, through which their writes validate keys, so no other
+/// dataset pays for one.
+fn stages_transactional_writes(source: &dyn AccelerationSource, durable_write_back: bool) -> bool {
+    durable_write_back
+        || (source.allows_write()
+            && (source
+                .connector_name()
+                .is_some_and(runtime_acceleration::acceleration::is_sink_connector)
+                || source.acceleration().is_some_and(|acceleration| {
+                    acceleration.write_mode == spicepod_acceleration::WriteMode::Acceleration
+                })))
 }
 
 /// Whether the resolved `on_conflict` performs an upsert (replace existing rows
@@ -3773,10 +3790,14 @@ impl CayenneAccelerator {
 
         let retention_seconds = retention_duration.as_secs();
 
-        let builder =
-            cayenne::TimeRetentionFilterBuilder::try_new(time_column, retention_seconds, schema)
-                .boxed()
-                .context(AccelerationCreationFailedSnafu)?;
+        let builder = cayenne::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+            time_column,
+            retention_seconds,
+            schema,
+            source.unix_timestamp_scale(),
+        )
+        .boxed()
+        .context(AccelerationCreationFailedSnafu)?;
 
         tracing::debug!(
             dataset = %source.name(),
@@ -4107,6 +4128,9 @@ impl CayenneAccelerator {
             .with_replica_view_lag(changes_scan_view_lag(freshness_goal_secs))
             .with_secondary_indexes(secondary_index_columns(source))
             .with_schema_indexes(&schema);
+        if stages_transactional_writes(source, durable_write_back) {
+            builder = builder.with_automatic_primary_key_index();
+        }
         if let Some(index) = native_text {
             builder = builder.with_full_text_write(index);
         }
@@ -4227,7 +4251,8 @@ impl CayenneAccelerator {
         if let Some(pins) = self
             .inherited_snapshot_dir_pins
             .lock()
-            .remove(source.name())
+            .get(source.name())
+            .cloned()
         {
             builder = builder.with_snapshot_dir_pins(pins);
         }
@@ -4567,8 +4592,8 @@ fn retention_period_never_reclaimed_warning(table_name: &str) -> String {
 const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
     ParameterSpec,
     S3_PARAMS_LEN,
-    65,
-    { S3_PARAMS_LEN + 65 },
+    66,
+    { S3_PARAMS_LEN + 66 },
 >(
     S3_PARAMETERS,
     [
@@ -4602,6 +4627,8 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
             .description("When 'true' (default), Cayenne advertises and decodes string and binary columns as Arrow view types (Utf8View/BinaryView) on the query/scan path so DataFusion plans joins and aggregates on view arrays, avoiding the i32 2 GiB offset overflow in hash-join build-side batch concatenation at scale. The stored schema keeps Utf8/Binary for writes, CDC, and stats. Set 'false' to opt out.")
             .one_of(&["true", "false"])
             .default("true"),
+        ParameterSpec::component("integrity_checksums")
+            .description("By default, Cayenne checks recorded data file ETags on the original state location and verifies local data file digests. Set 'true' to also verify WAL and data file checksums, or 'false' to disable integrity checks."),
         ParameterSpec::component("datalake_location")
             .description("Object-store URL prefix for the datalake tier, e.g. 's3://bucket/prefix' — the storage-cascade bottom tier. When set, a background tiering loop moves warm local-disk data to read-optimized, Hilbert-clustered Vortex files on this store, and queries span warm + datalake with per-tier pushdown. Unset (default) disables the tier. Requires key-based deletes and a primary key (auto-resolved). Partitioned and position-delete tables are not supported."),
         ParameterSpec::component("cluster_by")
@@ -4830,7 +4857,11 @@ impl DataAccelerator for CayenneAccelerator {
         // Waiting here keeps a copied dataset off the writer load path even
         // when its state-location check has not finished yet.
         if !Self::can_share_catalog(source)
-            || self.cluster_role.is_some()
+            || matches!(
+                self.cluster_role,
+                Some(runtime_component::ClusterRole::Scheduler)
+            )
+            || self.clustered_on_local_location(source)
             || !matches!(Self::vnext_enabled(source), Ok(true))
         {
             return Ok(StoredReplicaTable::NotReplicated);
@@ -5011,6 +5042,7 @@ impl DataAccelerator for CayenneAccelerator {
         flags: CayenneOptimizerRules,
         exact_join_filter_memory_limit: usize,
     ) -> SessionStateBuilder {
+        state = cayenne::proven_conjuncts::with_proven_conjunct_removal(state);
         if flags.dynamic_filter_sharing() {
             state = state
                 .with_physical_optimizer_rule(Arc::new(CayenneDynamicFilterSharing::new()))
@@ -5454,6 +5486,25 @@ impl DataAccelerator for CayenneAccelerator {
             .contains(&source.name().to_string())
     }
 
+    fn executors_share(&self, source: &dyn AccelerationSource) -> bool {
+        self.cluster_role.is_some()
+            && !self.clustered_on_local_location(source)
+            && metastore::executors_share(source)
+    }
+
+    async fn location_state(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Vec<runtime_state_location::StateFeature> {
+        match self.keeps_state_in_location(source).await {
+            Ok(true) => vec![
+                runtime_state_location::StateFeature::CayenneMetastore,
+                runtime_state_location::StateFeature::CayenneData,
+            ],
+            Ok(false) | Err(_) => Vec::new(),
+        }
+    }
+
     async fn release_writer_leases(&self) {
         let catalogs: Vec<_> = self
             .native_catalogs
@@ -5683,10 +5734,17 @@ impl DataAccelerator for CayenneAccelerator {
         }
 
         Self::ensure_data_path_supported(source)?;
-        // Under `runtime.params.cayenne_vnext` (outside a cluster, which stays on
-        // SQLite), a setting the object-native metastore does not support refuses the
-        // dataset here, before `init` acts on it (an S3 Express bucket, a snapshot).
-        if Self::vnext_enabled(source)? && self.cluster_role.is_none() {
+        // Under `runtime.params.cayenne_vnext`, a setting the object-native metastore
+        // does not support refuses the dataset here, before `init` acts on it (an S3
+        // Express bucket, a snapshot). A cluster scheduler opens no acceleration, and
+        // a cluster on a `file://` state location stays on SQLite.
+        if Self::vnext_enabled(source)?
+            && !matches!(
+                self.cluster_role,
+                Some(runtime_component::ClusterRole::Scheduler)
+            )
+            && !self.clustered_on_local_location(source)
+        {
             ensure_setting_supported(
                 &source.name().to_string(),
                 object_native_data_unsupported(source),
@@ -5951,12 +6009,18 @@ impl DataAccelerator for CayenneAccelerator {
                 }
                 Ok(_) | Err(_) => None,
             };
-            if catalog
-                .drop_table(&table_name)
-                .await
-                .boxed()
-                .context(AccelerationInitializationFailedSnafu)?
-            {
+            let dropped = match catalog.drop_table(&table_name).await {
+                Err(cayenne::CatalogError::WrittenByAnotherInstance { .. }) => {
+                    Err(data_accelerator_api::RecreateAwaitsWriter {
+                        dataset: table_name.clone(),
+                        engine: "cayenne",
+                    })
+                    .boxed()
+                }
+                dropped => dropped.boxed(),
+            }
+            .context(AccelerationInitializationFailedSnafu)?;
+            if dropped {
                 tracing::info!(
                     "Dropped existing Cayenne table metadata for '{table_name}' (file_create mode)"
                 );
@@ -7641,8 +7705,8 @@ struct ObjectNativeDataPlacement {
     /// The location's store, routed for every dataset folder.
     store: cayenne::metadata::ObjectStoreConfig,
     /// The dataset was not stored, and `base_path` names a folder minted for it:
-    /// a proposal, since another instance may register the dataset first, and the
-    /// table then opens in that instance's folder.
+    /// a proposal, since the create puts the dataset in a folder of its own, or
+    /// opens it in the folder of the instance that registered it first.
     new: bool,
     /// The node disk cache `store` reads through, if any.
     disk_cache: Option<cayenne::disk_cache::DiskCacheBinding>,
@@ -9252,15 +9316,34 @@ mod tests {
             !replaced.is_handed_over(),
             "precondition: the registered table writes until its replacement is created"
         );
+        // Opened twice, as when this instance takes the dataset over while the
+        // first of them opens.
+        let opened_first = create("opened_first").await;
         let replacement = create("replacement").await;
         drop(hand_over);
         assert!(
             replaced.is_handed_over(),
             "the table created next took the registered table over"
         );
+        let opened_first =
+            find_concrete::<cayenne::CayenneTableProvider>(opened_first.as_ref(), LayerWalk::Write)
+                .expect("the table opened first is a Cayenne table");
+        assert!(
+            opened_first.is_handed_over(),
+            "a table opened again took over from the one opened before it"
+        );
+        let latest =
+            find_concrete::<cayenne::CayenneTableProvider>(replacement.as_ref(), LayerWalk::Write)
+                .expect("the replacement is a Cayenne table");
+        assert!(
+            latest
+                .snapshot_dir_pins()
+                .is_shared_with(&replaced.snapshot_dir_pins()),
+            "it keeps the files queries on the registered table still read"
+        );
         assert!(
             accelerator.inherited_snapshot_dir_pins.lock().is_empty(),
-            "the create took the pins, leaving none for a later create"
+            "the dropped hand-over leaves no pins for a later create"
         );
 
         let refused = insert("registered", 10..=11)
@@ -9513,43 +9596,133 @@ mod tests {
         );
     }
 
+    /// A file-mode dataset that sets `partition_by`, with `runtime.params.cayenne_vnext`
+    /// set to `flag` and `runtime.state.location` set to `location`.
+    fn partitioned_source(flag: &str, location: Option<&str>) -> TestAccelerationSource {
+        partitioned_source_in(flag, location, None)
+    }
+
+    fn partitioned_source_in(
+        flag: &str,
+        location: Option<&str>,
+        metadata_dir: Option<&str>,
+    ) -> TestAccelerationSource {
+        let mut app = AppBuilder::new("test-app")
+            .with_runtime_params(
+                [(CAYENNE_VNEXT_PARAM.to_string(), flag.to_string())]
+                    .into_iter()
+                    .collect(),
+            )
+            .build();
+        app.runtime.state = location.map(|location| spicepod::component::runtime::RuntimeState {
+            location: location.to_string(),
+            params: None,
+        });
+        TestAccelerationSource::new("orders")
+            .with_app(Arc::new(app))
+            .with_acceleration(Acceleration {
+                engine: Engine::Cayenne,
+                mode: Mode::File,
+                partition_by: vec![spicepod::partitioning::PartitionedBy {
+                    name: "bucket".to_string(),
+                    expression: "bucket(4, id)".to_string(),
+                }],
+                params: metadata_dir
+                    .map(|dir| ("cayenne_metadata_dir".to_string(), dir.to_string()))
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })
+    }
+
+    fn in_cluster_role(role: runtime_component::ClusterRole) -> CayenneAccelerator {
+        CayenneAccelerator::from_runtime_config(&data_accelerator_api::CayenneRuntimeConfig {
+            cluster_role: Some(role),
+            ..data_accelerator_api::CayenneRuntimeConfig::default()
+        })
+    }
+
     /// With `runtime.params.cayenne_vnext` enabled outside a cluster, a file-mode
     /// dataset that sets `partition_by` passes the checks `init` runs first: its
-    /// table tags each data file with its key in the object-native metastore. A
-    /// cluster executor keeps it on SQLite, in a child table per key.
+    /// table tags each data file with its key in the object-native metastore. In a
+    /// cluster on an object-store state location, the executors share it there.
     #[tokio::test]
     async fn partition_by_loads_under_the_flag() {
-        let mut source = data_path_source("enabled", &[]);
-        source.set_acceleration(Acceleration {
-            engine: Engine::Cayenne,
-            mode: Mode::File,
-            partition_by: vec![spicepod::partitioning::PartitionedBy {
-                name: "bucket".to_string(),
-                expression: "bucket(4, id)".to_string(),
-            }],
-            ..Default::default()
-        });
+        let source = partitioned_source("enabled", Some("s3://bucket/state/"));
         CayenneAccelerator::new()
             .validate_init(&source)
             .await
             .expect("partition_by loads under the flag");
 
-        let executor =
-            CayenneAccelerator::from_runtime_config(&data_accelerator_api::CayenneRuntimeConfig {
-                cluster_role: Some(runtime_component::ClusterRole::Executor),
-                ..data_accelerator_api::CayenneRuntimeConfig::default()
-            });
+        let executor = in_cluster_role(runtime_component::ClusterRole::Executor);
         executor
             .validate_init(&source)
             .await
             .expect("a cluster executor loads it");
+        assert!(
+            executor.executors_share(&source),
+            "a cluster's executors share it through an object-store state location"
+        );
+
+        // The scheduler decides the same from the configuration, and opens
+        // nothing in the state location (the bucket here does not exist).
+        let scheduler = in_cluster_role(runtime_component::ClusterRole::Scheduler);
+        assert!(scheduler.executors_share(&source));
         assert_eq!(
-            executor
+            scheduler
                 .metastore_type_for(&source, "/nonexistent/metadata")
                 .await
-                .expect("a cluster executor keeps a partitioned dataset"),
+                .expect("a cluster scheduler opens nothing in the state location"),
             crate::metastore::Metastore::Sqlite
         );
+
+        // Outside a cluster, and with the flag off, there are no executors.
+        assert!(!CayenneAccelerator::new().executors_share(&source));
+        assert!(
+            !executor.executors_share(&partitioned_source("disabled", Some("s3://bucket/state/")))
+        );
+    }
+
+    /// A `file://` state location, set or the default, can be a different disk on
+    /// each node of a cluster, so its executors do not share a partitioned dataset
+    /// there: each node keeps it on SQLite, in a child table per key, while an
+    /// instance outside a cluster keeps it in the object-native metastore. A node
+    /// whose metastore directory shows it opened the object-native catalog before
+    /// decides the same without waiting for a state-location check it never runs.
+    #[tokio::test]
+    async fn a_cluster_on_a_local_state_location_keeps_partitioned_datasets_on_sqlite() {
+        let metadata = tempfile::tempdir().expect("metadata directory");
+        let metadata = metadata.path().to_str().expect("UTF-8 path");
+        let opened = tempfile::tempdir().expect("metastore directory");
+        std::fs::create_dir(opened.path().join("object_native")).expect("object-native marker");
+        let opened = opened.path().to_str().expect("UTF-8 path");
+        let state_dir = tempfile::tempdir().expect("state directory");
+        let state = format!("file://{}/", state_dir.path().to_str().expect("UTF-8 path"));
+        for (location, metadata_dir) in [
+            (Some(state.as_str()), None),
+            (None, None),
+            (Some(state.as_str()), Some(opened)),
+            (None, Some(opened)),
+        ] {
+            let source = partitioned_source_in("enabled", location, metadata_dir);
+            for role in [
+                runtime_component::ClusterRole::Executor,
+                runtime_component::ClusterRole::Scheduler,
+            ] {
+                let node = in_cluster_role(role.clone());
+                assert!(!node.executors_share(&source), "{role:?} at {location:?}");
+                node.validate_init(&source)
+                    .await
+                    .expect("a cluster node loads it");
+                assert_eq!(
+                    node.metastore_type_for(&source, metadata)
+                        .await
+                        .expect("a cluster node keeps it on SQLite"),
+                    crate::metastore::Metastore::Sqlite,
+                    "{role:?} at {location:?}, metastore directory {metadata_dir:?}"
+                );
+            }
+        }
     }
 
     /// Under `runtime.params.cayenne_vnext`, a standard S3 data path is accepted so
@@ -12786,6 +12959,31 @@ mod tests {
         assert!(
             !config.dynamic_tuning,
             "only `runtime.adaptive_tuning` enables the closed loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn integrity_checksums_is_a_dataset_parameter() {
+        use secrecy::{ExposeSecret, SecretString};
+
+        let params = runtime_parameters::Parameters::try_new(
+            "orders",
+            vec![(
+                "cayenne_integrity_checksums".to_string(),
+                SecretString::from("false"),
+            )],
+            "cayenne",
+            Arc::new(tokio::sync::RwLock::new(runtime_secrets::Secrets::new())),
+            PARAMETERS,
+        )
+        .await
+        .expect("resolve dataset parameters");
+        let resolved = params.get_component_params();
+        assert_eq!(
+            resolved
+                .get("integrity_checksums")
+                .map(ExposeSecret::expose_secret),
+            Some("false")
         );
     }
 

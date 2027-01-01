@@ -106,6 +106,16 @@ pub enum Error {
     LocalModelPathDoesNotExist { path: String },
 
     #[snafu(display(
+        "The model weights '{weights}' need a `{file}`, and the model has none. List it in the model's `files`. See: https://spiceai.org/docs/components/embeddings/local"
+    ))]
+    LocalModelFileNotProvided { weights: String, file: &'static str },
+
+    #[snafu(display(
+        "Cannot load the model weights '{weights}'. Point `from` at a file named `model.safetensors` or `pytorch_model.bin`. See: https://spiceai.org/docs/components/embeddings/local"
+    ))]
+    UnsupportedLocalWeights { weights: String },
+
+    #[snafu(display(
         "The specified model, '{from}', does not support executing the task '{task}'. Select a different model or task, and try again."
     ))]
     UnsupportedTaskForModel { from: String, task: String },
@@ -145,9 +155,6 @@ pub enum Error {
     #[snafu(display("Failed to extract embeddings from AWS Bedrock: {message}"))]
     FailedToExtractEmbeddings { message: String },
 
-    #[snafu(display("Failed to construct request blobs: {message}"))]
-    FailedToConstructRequestBlobs { message: String },
-
     #[snafu(display("Unsupported embedding input for {model}: {message}"))]
     UnsupportedEmbeddingInput { model: String, message: String },
 }
@@ -166,6 +173,8 @@ impl Error {
                 | Self::InvalidPoolingMode { .. }
                 | Self::InvalidOpenAITier { .. }
                 | Self::LocalModelPathDoesNotExist { .. }
+                | Self::LocalModelFileNotProvided { .. }
+                | Self::UnsupportedLocalWeights { .. }
                 | Self::UnsupportedTaskForModel { .. }
                 | Self::RevisionPinningUnsupported { .. }
         )

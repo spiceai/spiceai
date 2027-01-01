@@ -44,16 +44,14 @@ use datafusion_expr::utils::split_conjunction_owned;
 use datafusion_physical_expr::expressions as phys_expr;
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use futures::StreamExt;
-use object_store::ObjectStore;
+use object_store::{ObjectMeta, ObjectStore};
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
 
-use object_store::path::Path as ObjectStorePath;
 use std::sync::{Arc, LazyLock};
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
-use vortex::file::OpenOptionsSessionExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_datafusion::DefaultExpressionConvertor;
 use vortex_datafusion::ExpressionConvertor;
@@ -182,7 +180,9 @@ impl CayenneDeletionSink {
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
     ) -> crate::provider::Result<u64> {
-        let (row_ids, removable) = self.scan_filtered_rows_position_based(ctx, tables).await?;
+        let (row_ids, removable) = self
+            .scan_filtered_rows_position_based(ctx, tables, false)
+            .await?;
         self.persist_position_based_deletions_removing(row_ids, removable)
             .await
     }
@@ -195,7 +195,9 @@ impl CayenneDeletionSink {
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
     ) -> crate::provider::Result<Option<PreparedDeletionPublish>> {
-        let (row_ids, removable) = self.scan_filtered_rows_position_based(ctx, tables).await?;
+        let (row_ids, removable) = self
+            .scan_filtered_rows_position_based(ctx, tables, true)
+            .await?;
         self.prepare_position_based_deletions(row_ids, removable)
             .await
     }
@@ -204,25 +206,48 @@ impl CayenneDeletionSink {
     /// scan source, may take files out of it whole: the table has no primary key,
     /// its catalog keeps the record that holds a removed file until no reader can
     /// still use it, `main` reads the snapshot's committed files, the sink has
-    /// the table, whose scans the removal is published to, and the delete
-    /// commits its own change, so it can publish the removal under the fences it
-    /// took before that commit.
-    fn removable_manifest(&self, main: &DeleteScanTable) -> Option<Arc<CommittedManifest>> {
+    /// the table, whose scans the removal is published to, and the removal's
+    /// commit and publish land under one hold of the scan fences.
+    ///
+    /// A delete that commits its own change takes those fences before its
+    /// commit. A delete in a deferred scope does not commit its change, so in
+    /// general it cannot hold fences across the commit that does, and between
+    /// that commit and its publish a scan would list the snapshot without the
+    /// removed files while their rows' replacements and the delete's other
+    /// vectors were still unpublished. The exception is a held change
+    /// (`with_one_change_commits`) whose owner takes the fences before handing
+    /// it over and runs its publishes under them
+    /// ([`crate::catalog::HeldChanges::publish_under_owner_fences`]): the
+    /// removal is in the held record with the rest of the change, and it is
+    /// published under the owner's hold. `publish_deferred` says the caller
+    /// leaves its publish to the scope's owner instead of publishing at once.
+    fn removable_manifest(
+        &self,
+        main: &DeleteScanTable,
+        publish_deferred: bool,
+    ) -> Option<Arc<CommittedManifest>> {
+        let commits_here = !crate::catalog::commits_deferred();
+        let owner_publishes_under_fences = publish_deferred
+            && crate::catalog::commit_left_to_scope_owner()
+            && crate::catalog::held_changes()
+                .is_some_and(|held| held.publishes_under_owner_fences());
         (self.pk_deletion_strategy.is_position_based()
             && self.catalog.keeps_retirement_record()
             && self.owner.is_some()
-            && !crate::catalog::commits_deferred())
-        .then(|| main.committed_manifest().map(Arc::clone))
-        .flatten()
+            && (commits_here || owner_publishes_under_fences))
+            .then(|| main.committed_manifest().map(Arc::clone))
+            .flatten()
     }
 
     /// The file-local positions of the rows the filter matches in `tables`, per
     /// data file, leaving out rows a deletion vector already hides, with the
-    /// files of the current snapshot the delete may take out whole.
+    /// files of the current snapshot the delete may take out whole
+    /// (`publish_deferred`: see [`Self::removable_manifest`]).
     async fn scan_filtered_rows_position_based(
         &self,
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
+        publish_deferred: bool,
     ) -> crate::provider::Result<(HashMap<String, Vec<u64>>, Option<RemovableFiles>)> {
         let table_name = &self.table_metadata.table_name;
 
@@ -238,7 +263,7 @@ impl CayenneDeletionSink {
         // The main source comes first; only its snapshot is the current one.
         let mut removable = tables
             .first()
-            .and_then(|main| self.removable_manifest(main))
+            .and_then(|main| self.removable_manifest(main, publish_deferred))
             .map(|manifest| RemovableFiles {
                 manifest,
                 row_counts: HashMap::new(),
@@ -291,7 +316,7 @@ impl CayenneDeletionSink {
                     let result = match position_filter {
                         PositionFilter::Vortex(vortex_filter) => {
                             self.scan_file_for_new_deletions(
-                                &file_path,
+                                &pf.object_meta,
                                 &vortex_session,
                                 &object_store,
                                 vortex_filter.as_ref(),
@@ -300,7 +325,7 @@ impl CayenneDeletionSink {
                         }
                         PositionFilter::DataFusion(filter) => {
                             self.scan_file_for_filter_matches(
-                                &file_path,
+                                &pf.object_meta,
                                 &vortex_session,
                                 &object_store,
                                 filter,
@@ -429,7 +454,7 @@ impl CayenneDeletionSink {
                 scan_futures.push(async move {
                     let result = self
                         .scan_file_for_key_matches(
-                            &file_path,
+                            &pf.object_meta,
                             &vortex_session,
                             &object_store,
                             matched_keys,
@@ -501,7 +526,7 @@ impl CayenneDeletionSink {
     /// Vector of file-local row indices that match the filter (new deletions only).
     async fn scan_file_for_new_deletions(
         &self,
-        file_path: &str,
+        file: &ObjectMeta,
         vortex_session: &VortexSession,
         object_store: &Arc<dyn ObjectStore>,
         vortex_filter: Option<&vortex::expr::Expression>,
@@ -521,14 +546,12 @@ impl CayenneDeletionSink {
         let already_deleted = {
             let current = cached_deleted_row_ids.load();
             current
-                .get(file_path)
+                .get(file.location.as_ref())
                 .map(|deletion_vector| deletion_vector.access_plan())
         };
 
         // Open the Vortex file directly using the session
-        let vxf = vortex_session
-            .open_options()
-            .open_object_store(object_store, ObjectStorePath::from(file_path))
+        let vxf = vortex_datafusion::open_object_meta(vortex_session, object_store, file)
             .await
             .map_err(|e| Error::Vortex {
                 operation: "open vortex file for deletion scan",
@@ -684,7 +707,7 @@ impl CayenneDeletionSink {
     /// that is NULL for a row deletes nothing.
     async fn scan_file_for_filter_matches(
         &self,
-        file_path: &str,
+        file: &ObjectMeta,
         vortex_session: &VortexSession,
         object_store: &Arc<dyn ObjectStore>,
         filter: &DataFusionPositionFilter,
@@ -706,13 +729,11 @@ impl CayenneDeletionSink {
                 })?;
             cache
                 .load()
-                .get(file_path)
+                .get(file.location.as_ref())
                 .map(|deletion_vector| deletion_vector.access_plan())
         };
 
-        let vxf = vortex_session
-            .open_options()
-            .open_object_store(object_store, ObjectStorePath::from(file_path))
+        let vxf = vortex_datafusion::open_object_meta(vortex_session, object_store, file)
             .await
             .map_err(|e| Error::Vortex {
                 operation: "open vortex file for filtered deletion scan",
@@ -813,8 +834,8 @@ impl CayenneDeletionSink {
                     .ok_or_else(|| Error::Internal {
                         table: table_name.clone(),
                         message: format!(
-                            "Column '{}' not found in the filtered deletion scan of Vortex file '{file_path}'",
-                            field.name()
+                            "Column '{}' not found in the filtered deletion scan of Vortex file '{}'",
+                            field.name(), file.location
                         ),
                     })?;
                 // The file can hold a column in another Arrow type than the table's
@@ -863,7 +884,7 @@ impl CayenneDeletionSink {
     /// Vector of file-local row indices whose key columns are in `matched_keys`.
     async fn scan_file_for_key_matches(
         &self,
-        file_path: &str,
+        file: &ObjectMeta,
         vortex_session: &VortexSession,
         object_store: &Arc<dyn ObjectStore>,
         matched_keys: &std::collections::HashSet<Vec<datafusion_common::ScalarValue>>,
@@ -882,13 +903,11 @@ impl CayenneDeletionSink {
                         "scan_file_for_key_matches called with incompatible PkDeletionStrategy"
                             .to_string(),
                 })?;
-            cache.load().get(file_path).cloned()
+            cache.load().get(file.location.as_ref()).cloned()
         };
 
         // Open the Vortex file directly.
-        let vxf = vortex_session
-            .open_options()
-            .open_object_store(object_store, ObjectStorePath::from(file_path))
+        let vxf = vortex_datafusion::open_object_meta(vortex_session, object_store, file)
             .await
             .map_err(|e| Error::Vortex {
                 operation: "open vortex file for key-match scan",
@@ -1026,7 +1045,7 @@ impl CayenneDeletionSink {
     /// so captured positions line up with how deletes are applied.
     pub(crate) async fn scan_file_for_all_positions(
         &self,
-        file_path: &str,
+        file: &ObjectMeta,
         object_store: &Arc<dyn ObjectStore>,
         pk_column_names: &[String],
         converter: &RowConverter,
@@ -1038,9 +1057,7 @@ impl CayenneDeletionSink {
         let table_name = &self.table_metadata.table_name;
         let vortex_session = VortexSession::default();
 
-        let vxf = vortex_session
-            .open_options()
-            .open_object_store(object_store, ObjectStorePath::from(file_path))
+        let vxf = vortex_datafusion::open_object_meta(&vortex_session, object_store, file)
             .await
             .map_err(|e| Error::Vortex {
                 operation: "open vortex file for position read-back",

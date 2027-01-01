@@ -135,7 +135,7 @@ pub struct CayenneContext {
     /// Rows the deletion index's last reclaim removed per tombstone, which scales
     /// both deletion-index triggers (see [`super::deletion_yield`]).
     deletion_index_yield: super::deletion_yield::DeletionIndexYield,
-    /// Key deletion vectors the table's metastore holds, as the last compaction
+    /// Key deletion vectors a whole-table rewrite can clear, as the last compaction
     /// trigger counted them; `0` until the first count. Read by the whole-table
     /// reclaim of a key-delete table (see `deletion_vector_reclaim_decision`).
     key_deletion_vector_files: std::sync::atomic::AtomicUsize,
@@ -511,9 +511,32 @@ impl CayenneContext {
         usize::try_from(self.live_actuators.target_vortex_file_size_bytes().max(0)).unwrap_or(0)
     }
 
-    /// Get the sort columns if configured.
+    /// Whether the table sorts its files by its one `cluster_by` column.
+    ///
+    /// Clustering on one column is sorting by it, ascending with NULLs last (see
+    /// `clustering::single_column_ordering`), so [`Self::sort_columns`] takes
+    /// that column as the operator's sort order: compaction writes sorted runs,
+    /// and merges them instead of sorting their rows again.
+    ///
+    /// A column name with surrounding whitespace keeps its clustering: a sort
+    /// entry drops the whitespace and so could name another column.
+    pub(crate) fn sorts_by_cluster_column(&self) -> bool {
+        matches!(self.config.cluster_by.as_slice(), [column] if column.trim() == column)
+    }
+
+    /// The columns the table's files are sorted by, if any.
     #[must_use]
     pub fn sort_columns(&self) -> &[String] {
+        if self.sorts_by_cluster_column() {
+            &self.config.cluster_by
+        } else {
+            &self.config.sort_columns
+        }
+    }
+
+    /// The configured or inferred `sort_columns`, whatever the table clusters
+    /// by: the order lookups pin the primary key's columns in.
+    pub(crate) fn key_order(&self) -> &[String] {
         &self.config.sort_columns
     }
 
@@ -526,19 +549,24 @@ impl CayenneContext {
     /// must use [`Self::sort_columns_are_authoritative`] instead.
     #[must_use]
     pub fn has_sort_columns(&self) -> bool {
-        !self.config.sort_columns.is_empty()
+        !self.sort_columns().is_empty()
     }
 
-    /// Get the explicit multi-dimensional clustering columns.
+    /// The explicit clustering columns, unless they are the table's sort order
+    /// ([`Self::sorts_by_cluster_column`]).
     #[must_use]
     pub fn cluster_by(&self) -> &[String] {
-        &self.config.cluster_by
+        if self.sorts_by_cluster_column() {
+            &[]
+        } else {
+            &self.config.cluster_by
+        }
     }
 
-    /// Whether the operator configured multi-dimensional clustering.
+    /// Whether the table clusters its files, rather than sorting them.
     #[must_use]
     pub fn has_cluster_by(&self) -> bool {
-        !self.config.cluster_by.is_empty()
+        !self.cluster_by().is_empty()
     }
 
     /// Whether [`Self::sort_columns`] is an operator statement of intent rather
@@ -550,8 +578,9 @@ impl CayenneContext {
     /// default-on adaptive layout can correct the guess.
     #[must_use]
     pub fn sort_columns_are_authoritative(&self) -> bool {
-        !self.config.sort_columns.is_empty()
-            && self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::User
+        self.sorts_by_cluster_column()
+            || (!self.config.sort_columns.is_empty()
+                && self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::User)
     }
 
     /// Whether the operator asked for a file layout: explicit `cluster_by`
@@ -567,7 +596,9 @@ impl CayenneContext {
     /// Empty when the sort order is user-configured or absent.
     #[must_use]
     pub fn inferred_sort_columns(&self) -> &[String] {
-        if self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::Inferred {
+        if !self.sorts_by_cluster_column()
+            && self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::Inferred
+        {
             &self.config.sort_columns
         } else {
             &[]
@@ -685,6 +716,12 @@ impl CayenneContext {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_compaction_picker(&self, trigger_files: usize, target_bytes: i64) {
+        self.live_actuators
+            .set_compaction_picker(trigger_files, target_bytes);
+    }
+
     /// Build the compaction picker config from the underlying `VortexConfig`.
     #[must_use]
     pub(crate) fn compaction_picker_config(&self) -> super::compaction::CompactionPickerConfig {
@@ -777,14 +814,14 @@ impl CayenneContext {
             .scale_trigger(self.configured_deletion_index_trigger())
     }
 
-    /// Key deletion vectors the metastore held at the last count.
+    /// Key deletion vectors a whole-table rewrite could clear at the last count.
     #[must_use]
     pub(crate) fn key_deletion_vector_files(&self) -> usize {
         self.key_deletion_vector_files
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Record how many key deletion vectors the metastore holds.
+    /// Record how many key deletion vectors a whole-table rewrite can clear.
     pub(crate) fn set_key_deletion_vector_files(&self, files: usize) {
         self.key_deletion_vector_files
             .store(files, std::sync::atomic::Ordering::Release);

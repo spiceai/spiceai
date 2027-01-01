@@ -61,6 +61,11 @@ steps:
   - query: SELECT id, v FROM interval_t
     oracle-sql: SELECT id, v FROM t
     eventually: 30s
+  # Each dataset retries on its own schedule. Wait for jitter_t to load
+  # before the next outage so it exists when we request a manual refresh.
+  - query: SELECT id, v FROM jitter_t
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
 
   # An outage in which every timed run fails at once; the schedules go on.
   - stop-source: src

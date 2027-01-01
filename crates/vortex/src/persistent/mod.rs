@@ -44,6 +44,7 @@ pub use format::file_with_footer_bounds_for_pruning;
 pub use format::footer_statistics;
 pub use format::singleton_distinct_count;
 pub use proven_true::CONJUNCTS_PROVEN_TRUE_METRIC;
+pub use reader::open_object_meta;
 pub use segment_cache::{
     cached_segment_count, install_process_segment_cache, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics, segment_cache_hit_bytes,
@@ -142,6 +143,7 @@ mod tests {
         use datafusion::arrow::array::Int32Array;
         use datafusion::arrow::array::RecordBatch;
         use datafusion::arrow::array::builder::MapBuilder;
+        use datafusion::arrow::array::builder::MapFieldNames;
         use datafusion::arrow::array::builder::StringBuilder;
         use datafusion::arrow::datatypes::DataType;
         use datafusion::arrow::datatypes::Field;
@@ -172,7 +174,12 @@ mod tests {
             Field::new("headers", map_type.clone(), true),
         ]));
 
-        let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        let names = MapFieldNames {
+            entry: "entries".to_string(),
+            key: "keys".to_string(),
+            value: "values".to_string(),
+        };
+        let mut builder = MapBuilder::new(Some(names), StringBuilder::new(), StringBuilder::new());
         builder.keys().append_value("content-type");
         builder.values().append_value("application/json");
         builder.keys().append_value("etag");
@@ -2025,6 +2032,114 @@ mod tests {
             !ArrayRef::ptr_eq(shared.current_array_ref(), shared.source()),
             "dense Dict execution must populate Shared cache"
         );
+        Ok(())
+    }
+
+    /// `LIKE` over an `OnPair` string column runs on the compressed codes. Without the kernel the
+    /// answers stay right and every value is decompressed first, so the registration is checked.
+    #[test]
+    fn like_on_onpair_strings_has_a_kernel_and_exact_results() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{Array as _, BooleanArray};
+        use vortex::array::VortexSessionExecute;
+        use vortex::array::optimizer::kernels::ArrayKernelsExt;
+        use vortex::arrow::ArrowSessionExt;
+        use vortex::compressor::{BtrBlocksCompressorBuilder, CompressionSessionExt};
+        use vortex::dtype::{DType, Nullability};
+        use vortex::expr::{like, lit, not_like, root};
+        use vortex::scalar_fn::ScalarFnVTable;
+        use vortex::scalar_fn::fns::like::Like;
+
+        const YES: Option<bool> = Some(true);
+        const NO: Option<bool> = Some(false);
+        const REPEATS: usize = 40;
+
+        // Each row with its answers to: the exact literal, 'level=error%', '%timeout%' and
+        // NOT LIKE '%timeout%'.
+        const EXACT: &str = "level=error service=api msg=upstream timeout";
+        let rows: [(Option<&str>, [Option<bool>; 4]); 9] = [
+            (Some(EXACT), [YES, YES, YES, NO]),
+            (
+                Some("level=error service=api msg=upstream timeout after 30s"),
+                [NO, YES, YES, NO],
+            ),
+            (
+                Some("level=error service=db msg=connection refused"),
+                [NO, YES, NO, YES],
+            ),
+            (None, [None, None, None, None]),
+            (
+                Some("level=info service=api msg=request done"),
+                [NO, NO, NO, YES],
+            ),
+            (Some(""), [NO, NO, NO, YES]),
+            (
+                Some("timeout service=api level=error msg=retry"),
+                [NO, NO, YES, NO],
+            ),
+            (
+                Some("level=warn service=api msg=Timeout or time out"),
+                [NO, NO, NO, YES],
+            ),
+            (Some("level=erro"), [NO, NO, NO, YES]),
+        ];
+
+        // The default session is the one the scans use.
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let raw = VarBinArray::from_iter(
+            std::iter::repeat_n(rows.iter().map(|(value, _)| *value), REPEATS).flatten(),
+            DType::Utf8(Nullability::Nullable),
+        )
+        .into_array();
+
+        // Only the `OnPair` scheme, so the choice does not depend on how others compress the rows.
+        let onpair_scheme = session
+            .compression()
+            .schemes()
+            .iter()
+            .copied()
+            .find(|scheme| scheme.scheme_name() == "vortex.string.onpair")
+            .ok_or_else(|| anyhow::anyhow!("the session registers no OnPair scheme"))?;
+        let compressed = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(onpair_scheme)
+            .build()
+            .compress(&raw, &mut ctx)?;
+        assert_eq!(compressed.encoding_id().as_ref(), "vortex.onpair");
+
+        assert!(
+            session
+                .kernels()
+                .has_execute_parent(Like.id(), compressed.encoding_id()),
+            "no LIKE kernel is registered for OnPair, so LIKE decompresses every value"
+        );
+
+        let predicates = [
+            like(root(), lit(EXACT)),
+            like(root(), lit("level=error%")),
+            like(root(), lit("%timeout%")),
+            not_like(root(), lit("%timeout%")),
+        ];
+        for (column, predicate) in predicates.iter().enumerate() {
+            let result = session.arrow().execute_arrow(
+                compressed.clone().apply(predicate)?,
+                None,
+                &mut ctx,
+            )?;
+            let result = result
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| anyhow::anyhow!("LIKE executes to BooleanArray"))?;
+            let expected: Vec<Option<bool>> =
+                std::iter::repeat_n(rows.iter().map(|(_, answers)| answers[column]), REPEATS)
+                    .flatten()
+                    .collect();
+            assert_eq!(
+                result.iter().collect::<Vec<_>>(),
+                expected,
+                "wrong rows for {predicate}"
+            );
+        }
+
         Ok(())
     }
 }

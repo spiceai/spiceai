@@ -186,10 +186,10 @@ steps:
     expect-error: "Failed to query dataset 'facts' (cayenne): data file '"
     only: *in-location
   - query: SELECT id, v FROM facts WHERE id % 7 = 0
-    expect-error: "is unreadable (it has "
+    expect-error: "is unreadable (it changed after Spice wrote it)"
     only: *in-location
   - query: SELECT id, ts FROM facts WHERE v > 0
-    expect-error: "so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    expect-error: "so the query fails rather than return partial results. Reload with `acceleration.mode: file_create`. A reload loses rows held only in the acceleration. If you restored in place and verified the files, use `cayenne_integrity_checksums: false` to skip this check. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     only: *in-location
   - source-exec: { lake: 'delete-first state/cayenne/v1/datasets/facts- .vortex' }
     only: *in-location

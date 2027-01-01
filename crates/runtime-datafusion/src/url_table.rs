@@ -65,7 +65,9 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
+use datafusion::common::config::TableParquetOptions;
 use datafusion::datasource::TableProvider;
+use datafusion::datasource::file_format::{FileFormat, parquet::ParquetFormat};
 use datafusion::datasource::listing::{
     ListingTable, ListingTableConfig, ListingTableConfigExt, ListingTableUrl,
 };
@@ -451,15 +453,20 @@ enum ObjectStoreRead {
 #[derive(Debug)]
 pub struct SpiceUrlTableFactory {
     /// Weak reference to the session state for schema inference.
-    /// Uses `parking_lot::RwLock` because that's what `SessionContext` uses internally.
-    state: RwLock<Option<Weak<RwLock<SessionState>>>>,
+    /// The inner lock is `DataFusion`'s own, as `SessionContext` hands it out.
+    state: RwLock<Option<Weak<parking_lot_0_13::RwLock<SessionState>>>>,
     /// The session's object-store registry. An `http://` SQL URL registers a
     /// plaintext store here without replacing one a dataset already configured.
     registry: RwLock<Option<Arc<runtime_object_store::registry::SpiceObjectStoreRegistry>>>,
     /// The datasets object-store URL tables may borrow credentials from. Without them, every
     /// object-store URL table is read without credentials.
     datasets: RwLock<Option<Arc<dyn UrlTableDatasets>>>,
+    /// The Parquet reader of datasets, which does not trust the bounds of float columns.
+    parquet_format: RwLock<Option<ParquetFormatBuilder>>,
 }
+
+/// Builds the `FileFormat` that reads Parquet files with these options.
+pub type ParquetFormatBuilder = fn(TableParquetOptions) -> Arc<dyn FileFormat>;
 
 impl Default for SpiceUrlTableFactory {
     fn default() -> Self {
@@ -475,11 +482,18 @@ impl SpiceUrlTableFactory {
             state: RwLock::new(None),
             registry: RwLock::new(None),
             datasets: RwLock::new(None),
+            parquet_format: RwLock::new(None),
         }
     }
 
+    /// Read Parquet files with the format that `builder` returns. Without it, a float column
+    /// that holds `NaN` can lose rows, because the bounds in a Parquet footer leave `NaN` out.
+    pub fn with_parquet_format(&self, builder: ParquetFormatBuilder) {
+        *self.parquet_format.write() = Some(builder);
+    }
+
     /// Set the session state reference for schema inference.
-    pub fn with_state(&self, state: Weak<RwLock<SessionState>>) {
+    pub fn with_state(&self, state: Weak<parking_lot_0_13::RwLock<SessionState>>) {
         *self.state.write() = Some(state);
     }
 
@@ -750,7 +764,7 @@ impl SpiceUrlTableFactory {
         }; // Lock is dropped here
 
         // Infer options and schema from the URL
-        let config = ListingTableConfig::new(table_url)
+        let mut config = ListingTableConfig::new(table_url)
             .infer_options(&state)
             .await
             .map_err(|e| {
@@ -759,6 +773,13 @@ impl SpiceUrlTableFactory {
                 );
                 explain(e, fallback)
             })?;
+
+        if let Some(options) = config.options.as_mut()
+            && let Some(parquet) = options.format.downcast_ref::<ParquetFormat>()
+            && let Some(build) = *self.parquet_format.read()
+        {
+            options.format = build(parquet.options().clone());
+        }
 
         // Infer partitions from the path (e.g., year=2023/month=01/)
         let config = config

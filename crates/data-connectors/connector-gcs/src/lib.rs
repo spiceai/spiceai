@@ -234,6 +234,11 @@ impl ListingTableConnector for GoogleCloudStorage {
             ],
         );
         gcs_url.set_fragment(Some(&params));
+        data_connector_api::listing::scope_dataset_store_url(
+            &mut gcs_url,
+            dataset,
+            &self.to_string(),
+        )?;
         Ok(gcs_url)
     }
 

@@ -32,9 +32,35 @@ use crate::{
         VortexConfig,
     },
 };
-use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto, state::Inlined};
+use cayenne_metastore_actions::{
+    DatasetState, ObjRef, TableState, proto,
+    state::{Inlined, SharedMap},
+};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::{collections::HashMap, sync::Arc};
+
+/// The inline entries one state holds for a table: the payload digest of each,
+/// by id. An append leaves the held ones as they are; a rewrite keeps an entry's
+/// id and changes its digest.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct InlineEntryDigests(HashMap<String, Vec<u8>>);
+
+impl InlineEntryDigests {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn contains(&self, inlined_id: &str) -> bool {
+        self.0.contains_key(inlined_id)
+    }
+
+    /// Whether both states hold the entry with the same payload.
+    pub(crate) fn both_hold(&self, other: &Self, inlined_id: &str) -> bool {
+        self.0
+            .get(inlined_id)
+            .is_some_and(|digest| other.0.get(inlined_id) == Some(digest))
+    }
+}
 
 /// Metadata reads over one replayed [`DatasetState`].
 /// Data files remain in the locations recorded by the writer.
@@ -52,6 +78,43 @@ pub(crate) struct DatasetStateReader {
     /// where its new blobs go ([`blob_dir`]). `None` for a reader of no catalog's
     /// log, which names no new blob.
     pub(crate) datasets: Option<Path>,
+    /// The number of the log commit that carried the last record this state
+    /// holds. A state at a later commit of the same log holds every record one
+    /// at an earlier commit holds, so a file a record retired is in no listing
+    /// read from a state at that record's commit or later. A writer's state
+    /// with changes not committed yet keeps the number of the state it was
+    /// built on. `0` for a state built from no commit.
+    pub(crate) commit: u64,
+    /// For each table, the commit at which its retired set last changed
+    /// ([`Self::retired_changed_at`]).
+    retired_changed: SharedMap<String, u64>,
+}
+
+/// Record `commit` in `changed` for each table of `after` whose retired set is
+/// not the one it had in `before`. Sets are compared by identity, which a
+/// record leaves alone unless it changes the set, so an equal set rebuilt
+/// counts as changed: that only records a later commit.
+pub(crate) fn note_retired_changes(
+    changed: &mut SharedMap<String, u64>,
+    before: &DatasetState,
+    after: &DatasetState,
+    commit: u64,
+) {
+    for (table_id, table) in &after.tables {
+        // Identity, not equality: O(1). `before` is a clone taken before the
+        // record applied, sharing its sets with `after`, so a record that
+        // changes a set copies it and the identity differs. A false negative
+        // (an equal set rebuilt, reading as changed) records a later commit,
+        // which only delays a release; a false positive (a changed set reading
+        // as the same) would release early, and cannot happen this way.
+        let same = before
+            .tables
+            .get(table_id)
+            .is_some_and(|earlier| earlier.retired.ptr_eq(&table.retired));
+        if !same {
+            changed.insert(table_id.clone(), commit);
+        }
+    }
 }
 
 /// `path` as the state records it: relative to `anchor` when it is a dataset
@@ -143,7 +206,15 @@ impl DatasetStateReader {
             prefix,
             anchor: None,
             datasets: None,
+            commit: 0,
+            retired_changed: SharedMap::new(),
         }
+    }
+
+    /// This reader as the state the log holds at commit `commit`.
+    pub(crate) fn at_commit(mut self, commit: u64) -> Self {
+        self.commit = commit;
+        self
     }
 
     /// This reader with relative data paths resolved against `anchor`.
@@ -159,7 +230,9 @@ impl DatasetStateReader {
         self
     }
 
-    /// A reader over `state` of the same log as this one.
+    /// A reader over `state` of the same log as this one. It keeps this
+    /// reader's [`Self::commit`] (a state that `state` holds every record of),
+    /// unless the caller sets the commit `state` is at ([`Self::at_commit`]).
     pub(crate) fn with_state(&self, state: DatasetState) -> Self {
         Self {
             state,
@@ -168,7 +241,40 @@ impl DatasetStateReader {
             prefix: self.prefix.clone(),
             anchor: self.anchor.clone(),
             datasets: self.datasets.clone(),
+            commit: self.commit,
+            retired_changed: self.retired_changed.clone(),
         }
+    }
+
+    /// This reader with `changed` as the commit at which each table's retired
+    /// set last changed ([`note_retired_changes`]).
+    pub(crate) fn with_retired_changes(mut self, changed: SharedMap<String, u64>) -> Self {
+        self.retired_changed = changed;
+        self
+    }
+
+    /// The commit at which table `table_id`'s retired set last changed, as far
+    /// as the records this state was built from show, and [`Self::commit`]
+    /// where they do not. A listing of a snapshot live in a state at that
+    /// commit or later names no file the set holds, however many commits of
+    /// other tables, or of other changes to this one, came since.
+    pub(crate) fn retired_changed_at(&self, table_id: &str) -> u64 {
+        self.retired_changed
+            .get(table_id)
+            .copied()
+            .unwrap_or(self.commit)
+    }
+
+    /// Take `other`'s record of when each table's retired set last changed,
+    /// for a state that holds the same records.
+    pub(crate) fn copy_retired_changes(&mut self, other: &Self) {
+        self.retired_changed = other.retired_changed.clone();
+    }
+
+    /// Record `commit` as when the retired set of each table that differs
+    /// between `before` and this state changed ([`note_retired_changes`]).
+    pub(crate) fn note_retired_changes(&mut self, before: &DatasetState, commit: u64) {
+        note_retired_changes(&mut self.retired_changed, before, &self.state, commit);
     }
 
     fn table(&self, id: &str) -> CatalogResult<&TableState> {
@@ -182,6 +288,16 @@ impl DatasetStateReader {
 
     fn rows(&self, id: &str) -> &TableState {
         self.state.tables.get(id).unwrap_or(&self.empty)
+    }
+
+    /// Whether `snapshot_id` is one a scan of table `table_id` reads in this
+    /// state, its current snapshot or a protected one
+    /// ([`TableState::live_snapshots`]), rather than one a commit replaced,
+    /// whose manifest is kept, retired files and all, for the scans already
+    /// reading it.
+    pub(crate) fn is_live_snapshot(&self, table_id: &str, snapshot_id: &str) -> bool {
+        let table = self.rows(table_id);
+        table.current_snapshot_id == snapshot_id || table.groups.contains_key(snapshot_id)
     }
 
     /// The key of the directory a new blob of table `table_id` is stored under
@@ -530,9 +646,19 @@ impl DatasetStateReader {
         table_id: &str,
         snapshot_id: &str,
     ) -> Vec<SnapshotFile> {
+        self.snapshot_files_if_kept(table_id, snapshot_id)
+            .unwrap_or_default()
+    }
+    /// [`Self::get_snapshot_files`], `None` for a snapshot the state does not
+    /// keep (never written, or forgotten).
+    pub(crate) fn snapshot_files_if_kept(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+    ) -> Option<Vec<SnapshotFile>> {
         self.rows(table_id)
             .snapshot_manifest(snapshot_id)
-            .map_or_default(|manifest| {
+            .map(|manifest| {
                 manifest
                     .values()
                     .map(|f| snapshot_file(table_id, snapshot_id, f))
@@ -595,6 +721,32 @@ impl DatasetStateReader {
             .rows(table_id)
             .inlined_data
             .iter()
+            .map(|(id, r)| inlined_entry(table_id, id, r))
+            .collect();
+        rows.sort_by_key(|r| r.sequence_number);
+        rows
+    }
+    pub(crate) fn inline_entry_digests(&self, table_id: &str) -> InlineEntryDigests {
+        InlineEntryDigests(
+            self.rows(table_id)
+                .inlined_data
+                .iter()
+                .map(|(id, r)| (id.clone(), r.payload.digest.clone()))
+                .collect(),
+        )
+    }
+    /// The table's inline entries that `held` does not have with the same
+    /// payload, in sequence order. Copies the payloads of those only.
+    pub(crate) fn inlined_data_not_in(
+        &self,
+        table_id: &str,
+        held: &InlineEntryDigests,
+    ) -> Vec<InlinedData> {
+        let mut rows: Vec<_> = self
+            .rows(table_id)
+            .inlined_data
+            .iter()
+            .filter(|(id, r)| held.0.get(*id) != Some(&r.payload.digest))
             .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect();
         rows.sort_by_key(|r| r.sequence_number);
@@ -787,6 +939,7 @@ fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> Sna
         min_sequence: f.min_seq,
         max_sequence: f.max_seq,
         digest: f.digest.clone(),
+        e_tag: f.e_tag.clone(),
         recorded_statistics: f.stats.as_ref().map(|recorded| RecordedFileStatistics {
             rows: f.rows,
             blob: recorded.blob.clone(),
@@ -803,6 +956,17 @@ fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> Sna
             }),
         }),
         partition_values: f.partition.as_ref().map(|p| p.values.clone()),
+        layout: f.layout.as_ref().and_then(|layout| {
+            let order = match layout.order() {
+                proto::FileOrder::Unspecified => return None,
+                proto::FileOrder::Sort => crate::metadata::FileOrder::Sort,
+                proto::FileOrder::Hilbert => crate::metadata::FileOrder::Hilbert,
+            };
+            Some(crate::metadata::FileLayout {
+                columns: layout.columns.clone(),
+                order,
+            })
+        }),
         sketch_pending: false,
     }
 }
