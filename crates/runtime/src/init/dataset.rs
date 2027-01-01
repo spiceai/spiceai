@@ -871,13 +871,16 @@ impl Runtime {
         Ok(connector)
     }
 
-    /// Whether initializing the accelerator of an edited `ds` deletes the files that its
-    /// registered table reads.
-    fn recreates_registered_acceleration(&self, ds: &Dataset) -> bool {
-        ds.acceleration.as_ref().is_some_and(|acceleration| {
-            acceleration.enabled
-                && acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
-        }) && self.df.table_exists(&ds.name)
+    /// Whether initializing the accelerator of an edited `ds` takes away what its
+    /// registration needs: the files that its table reads, or, before the first query, the
+    /// bootstrap that its previous definition loads with.
+    async fn recreates_registered_acceleration(&self, ds: &Dataset) -> bool {
+        let Some(acceleration) = ds.acceleration.as_ref().filter(|a| a.enabled) else {
+            return false;
+        };
+        (acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
+            && self.df.table_exists(&ds.name))
+            || self.df.awaits_initialization(&ds.name).await
     }
 
     /// Whether an edited `ds` recreates its acceleration and loads from its source, once
@@ -885,11 +888,10 @@ impl Runtime {
     async fn validate_recreate(&self, ds: &Arc<Dataset>) -> Result<bool> {
         // The initialization skips a replica, which loads no source, and reports a lookup
         // that fails. It deletes nothing for either.
-        let Some(acceleration) = ds
-            .acceleration
-            .as_ref()
-            .filter(|_| self.recreates_registered_acceleration(ds))
-        else {
+        if !self.recreates_registered_acceleration(ds).await {
+            return Ok(false);
+        }
+        let Some(acceleration) = ds.acceleration.as_ref() else {
             return Ok(false);
         };
         if !matches!(
@@ -3200,12 +3202,13 @@ impl Runtime {
                 // File accelerated datasets don't support hot reload. A hot reload keeps the
                 // registered table serving until its replacement has loaded, so a dataset with
                 // no registered table loads in place instead, and its views find it registered.
+                // So does one still waiting for its first query, whose placeholder has to go.
                 // A change of writer reopens the same committed state of an
                 // acceleration shared through one location, which the table it
                 // replaces has stopped writing: the replacement is built while
                 // that table keeps serving queries, so none fails meanwhile.
                 if !recreate
-                    && self.df.table_exists(&ds.name)
+                    && self.df.serves_loaded_dataset(&ds.name).await
                     && (cause == ReloadCause::WriterChanged
                         || Self::accelerated_dataset_supports_hot_reload(&ds, &*connector))
                 {
@@ -4333,13 +4336,22 @@ impl Runtime {
         // recreate a child's `file_create` acceleration, and a refused child
         // may still have to follow a parent replaced by this same apply.
         //
-        // An edit that recreates an acceleration in use is only checked here. Its files
-        // are deleted in its turn below, just before its own replacement loads. A load
-        // that had not finished is replaced like an added dataset's, which unregisters
-        // the table.
-        let (recreates, edits): (Vec<_>, Vec<_>) = edits.into_iter().partition(|ds| {
-            !still_loading.contains(&ds.name) && self.recreates_registered_acceleration(ds)
-        });
+        // An edit that recreates an acceleration in use is only checked here, and so is one
+        // of a dataset still waiting for its first query. The files are deleted in its turn
+        // below, just before its own replacement loads. A load that had not finished is
+        // replaced like an added dataset's, which unregisters the table.
+        let mut recreates = Vec::new();
+        let mut others = Vec::with_capacity(edits.len());
+        for ds in edits {
+            if !still_loading.contains(&ds.name)
+                && self.recreates_registered_acceleration(&ds).await
+            {
+                recreates.push(ds);
+            } else {
+                others.push(ds);
+            }
+        }
+        let edits = others;
         let mut init_results = self.initialize_datasets_accelerators(&edits).await;
         let mut recreating = HashSet::with_capacity(recreates.len());
         for ds in &recreates {
