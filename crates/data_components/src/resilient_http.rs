@@ -49,6 +49,7 @@ enum RetryReason {
     Network,
 }
 
+/// A returned error names the request URL without its query string or fragment.
 pub async fn send_request_with_retry<F>(
     service_name: &str,
     operation_name: &str,
@@ -66,6 +67,7 @@ where
     .await
 }
 
+/// A returned error names the request URL without its query string or fragment.
 pub async fn send_request_with_retry_and_concurrency_limit<F>(
     service_name: &str,
     operation_name: &str,
@@ -158,6 +160,7 @@ where
                 return Ok(response);
             }
             Err(error) => {
+                let error = redact_error_url(error);
                 let Some(reason) = retry_reason_from_error(&error) else {
                     dec_inflight();
                     return Err(error);
@@ -258,6 +261,7 @@ async fn drain_response_body(
             Ok(Some(_)) => {}
             Ok(None) => return,
             Err(error) => {
+                let error = redact_error_url(error);
                 tracing::debug!(
                     service = service_name,
                     operation = operation_name,
@@ -270,6 +274,16 @@ async fn drain_response_body(
             }
         }
     }
+}
+
+/// Removes the query string and fragment from the URL `error` carries, which its `Display`
+/// prints. A presigned URL carries its credentials in the query string.
+pub(crate) fn redact_error_url(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    error
 }
 
 fn add_supported_accept_encoding_header(request: RequestBuilder) -> RequestBuilder {
@@ -387,6 +401,184 @@ pub fn sanitize_error_body(body: &str, max_bytes: usize) -> String {
     }
     debug_assert!(out.len() <= max_bytes);
     out
+}
+
+/// Captures what this crate logs, for tests checking that a request URL's query string stays
+/// out of the logs.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    /// The path of the fake presigned result URL the tests request.
+    pub(crate) const PRESIGNED_PATH: &str = "/redaction-probe/presigned-result-chunk-0.arrow";
+
+    /// The query string of a fake presigned object storage URL. No value is a real credential.
+    pub(crate) const PRESIGNED_QUERY: &str = "X-Amz-Algorithm=AWS4-HMAC-SHA256\
+        &X-Amz-Credential=FAKEACCESSKEYID%2F20260101%2Fus-west-2%2Fs3%2Faws4_request\
+        &X-Amz-Date=20260101T000000Z\
+        &X-Amz-Expires=900\
+        &X-Amz-Security-Token=FAKE-SECURITY-TOKEN-NOT-A-SECRET\
+        &X-Amz-SignedHeaders=host\
+        &X-Amz-Signature=0000fake0signature0000";
+
+    /// The fake session token in [`PRESIGNED_QUERY`].
+    const FAKE_SECURITY_TOKEN: &str = "FAKE-SECURITY-TOKEN-NOT-A-SECRET";
+
+    /// The fake signature in [`PRESIGNED_QUERY`].
+    const FAKE_SIGNATURE: &str = "0000fake0signature0000";
+
+    /// The rest of [`PRESIGNED_QUERY`] that no log line may contain.
+    const OTHER_PRESIGNED_QUERY_PARTS: [&str; 3] =
+        ["X-Amz-", "FAKEACCESSKEYID", "20260101T000000Z"];
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Runs `future` with a subscriber that records this crate's events at every level, and
+    /// returns its output with the recorded lines, which it also prints.
+    ///
+    /// The subscriber is the thread's default, so the test must run on a current-thread
+    /// runtime.
+    pub(crate) async fn capture_logs<F: Future>(future: F) -> (F::Output, Vec<String>) {
+        let sink = Sink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_env_filter(tracing_subscriber::EnvFilter::new("data_components=trace"))
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let output = future.await;
+        drop(guard);
+
+        let captured = sink
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let lines: Vec<String> = String::from_utf8_lossy(&captured)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        for line in &lines {
+            println!("captured log: {line}");
+        }
+        (output, lines)
+    }
+
+    /// The captured lines that contain `message`.
+    pub(crate) fn lines_containing<'a>(lines: &'a [String], message: &str) -> Vec<&'a str> {
+        lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.contains(message))
+            .collect()
+    }
+
+    /// Asserts that the captured text names no part of [`PRESIGNED_QUERY`].
+    pub(crate) fn assert_no_presigned_query(lines: &[String]) {
+        assert!(!lines.is_empty(), "nothing was captured");
+        for part in [
+            "X-Amz-Security-Token",
+            "Signature",
+            FAKE_SECURITY_TOKEN,
+            FAKE_SIGNATURE,
+        ]
+        .into_iter()
+        .chain(OTHER_PRESIGNED_QUERY_PARTS)
+        {
+            assert!(
+                PRESIGNED_QUERY.contains(part),
+                "`{part}` is not in the requested URL, so its absence proves nothing"
+            );
+        }
+
+        let text = lines.join("\n");
+        assert!(
+            !text.contains("X-Amz-Security-Token"),
+            "the captured text names `X-Amz-Security-Token`:\n{text}"
+        );
+        assert!(
+            !text.contains("Signature"),
+            "the captured text names `Signature`:\n{text}"
+        );
+        assert!(
+            !text.contains(FAKE_SECURITY_TOKEN),
+            "the captured text holds the security token:\n{text}"
+        );
+        assert!(
+            !text.contains(FAKE_SIGNATURE),
+            "the captured text holds the signature:\n{text}"
+        );
+        assert!(
+            !text.contains(&format!("{PRESIGNED_PATH}?")),
+            "the captured text names the URL's query string:\n{text}"
+        );
+        for part in OTHER_PRESIGNED_QUERY_PARTS {
+            assert!(
+                !text.contains(part),
+                "the captured text names `{part}` from the URL's query string:\n{text}"
+            );
+        }
+    }
+
+    /// A loopback port held by a bound socket that never listens: a connection to it is
+    /// refused, and no other socket can bind it while this value lives.
+    pub(crate) struct RefusingPort {
+        _socket: tokio::net::TcpSocket,
+        pub(crate) port: u16,
+    }
+
+    impl RefusingPort {
+        pub(crate) fn bind() -> Self {
+            let socket = tokio::net::TcpSocket::new_v4().expect("should create a socket");
+            socket
+                .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                .expect("should bind to a port");
+            let port = socket
+                .local_addr()
+                .expect("should have a local address")
+                .port();
+            Self {
+                _socket: socket,
+                port,
+            }
+        }
+    }
+
+    /// A client for requests to a [`RefusingPort`]. A refused connection fails at once; the
+    /// timeouts turn any stall into a failed attempt instead of a hung test, and a connect
+    /// timeout is still a retryable connection failure.
+    pub(crate) fn refusing_port_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .expect("client should build")
+    }
 }
 
 #[cfg(test)]
@@ -754,5 +946,151 @@ mod tests {
         // Exactly zero cap still returns an empty string.
         let out = sanitize_error_body("anything", 0);
         assert_eq!(out, "");
+    }
+
+    /// Answers each connection with the next of `responses`, written as is, then closes it.
+    /// Returns the server's base URL and the requests it read.
+    async fn start_scripted_server(
+        responses: Vec<&'static str>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("should bind to a port");
+        let address = listener
+            .local_addr()
+            .expect("should have a listener address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests_for_server = Arc::clone(&requests);
+        tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let request = read_http_request(&mut stream).await;
+                requests_for_server
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&request).into_owned());
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        (format!("http://{address}"), requests)
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn presigned_query_redaction_transient_retry_logs() {
+        use super::test_support::{
+            PRESIGNED_PATH, PRESIGNED_QUERY, RefusingPort, assert_no_presigned_query, capture_logs,
+            lines_containing, refusing_port_client,
+        };
+
+        let refusing = RefusingPort::bind();
+        let url = format!(
+            "http://127.0.0.1:{}{PRESIGNED_PATH}?{PRESIGNED_QUERY}",
+            refusing.port
+        );
+        let client = refusing_port_client();
+        let config = RetryConfig {
+            max_retries: Some(1),
+            ..RetryConfig::default()
+        };
+
+        let (result, lines) = capture_logs(async {
+            let result = send_request_with_retry_and_concurrency_limit(
+                "Databricks SQL Warehouse",
+                "fetch statement result chunk",
+                || client.get(&url),
+                &config,
+            )
+            .await;
+            if let Err(error) = &result {
+                tracing::warn!(error = %error, "caller failed to fetch the result chunk");
+            }
+            result
+        })
+        .await;
+
+        let error = result.expect_err("every attempt on a closed port should fail");
+        assert!(
+            error.is_connect(),
+            "the failure should still be a connect error: {error}"
+        );
+        for message in [
+            "Retrying HTTP request after transient request failure",
+            "HTTP retries exhausted after transient request failure",
+            "caller failed to fetch the result chunk",
+        ] {
+            let logged = lines_containing(&lines, message);
+            assert_eq!(logged.len(), 1, "expected one `{message}` event");
+            assert!(
+                logged[0].contains("error sending request"),
+                "the event should name the failure: {}",
+                logged[0]
+            );
+        }
+        assert_no_presigned_query(&lines);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn presigned_query_redaction_retryable_response_logs() {
+        use super::test_support::{
+            PRESIGNED_PATH, PRESIGNED_QUERY, assert_no_presigned_query, capture_logs,
+            lines_containing,
+        };
+
+        // The first response declares more body than it sends, so draining it before the
+        // retry fails.
+        let (base_url, requests) = start_scripted_server(vec![
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 64\r\nConnection: close\r\n\r\npartial body",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+        ])
+        .await;
+        let url = format!("{base_url}{PRESIGNED_PATH}?{PRESIGNED_QUERY}");
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client should build");
+        let config = RetryConfig {
+            max_retries: Some(1),
+            ..RetryConfig::default()
+        };
+
+        let (response, lines) = capture_logs(send_request_with_retry_and_concurrency_limit(
+            "Databricks SQL Warehouse",
+            "fetch statement result chunk",
+            || client.get(&url),
+            &config,
+        ))
+        .await;
+
+        let response = response.expect("exhausted retries should return the last response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let requests = requests.lock().await.clone();
+        assert_eq!(requests.len(), 2, "expected one retry of the 503");
+        let request_line = format!("GET {PRESIGNED_PATH}?{PRESIGNED_QUERY} HTTP/1.1\r\n");
+        for request in &requests {
+            assert!(
+                request.starts_with(&request_line),
+                "each attempt should request the full URL: {request}"
+            );
+        }
+        for message in [
+            "Retrying HTTP request after retryable response",
+            "Failed to drain retry response body before retry",
+            "HTTP retries exhausted after retryable response",
+        ] {
+            let logged = lines_containing(&lines, message);
+            assert_eq!(logged.len(), 1, "expected one `{message}` event");
+            assert!(
+                logged[0].contains("503"),
+                "the event should name the status: {}",
+                logged[0]
+            );
+        }
+        assert_no_presigned_query(&lines);
     }
 }
