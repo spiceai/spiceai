@@ -41,14 +41,16 @@ spicepod:
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_cron: '0 */4 * * * *' }
 defaults: { run-variants: side-by-side, compare-variants: false }
 steps:
-  # Reading `items` waits while `gate` has a row.
+  # Each read of `items` counts itself, then waits while `gate` has a row.
   - source-exec:
       src:
         - CREATE TABLE gate (closed int)
+        - CREATE TABLE marks (reads bigint)
         - CREATE TABLE cut_off (at timestamptz)
+        - CREATE SEQUENCE reads
         - CREATE TABLE versions (id int PRIMARY KEY, ver int NOT NULL)
         - INSERT INTO versions SELECT g, 1 FROM generate_series(1, 1000) g
-        - CREATE FUNCTION pass_gate() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN WHILE EXISTS (SELECT 1 FROM gate) LOOP PERFORM pg_sleep(0.1); END LOOP; RETURN 1; END $$
+        - CREATE FUNCTION pass_gate() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN PERFORM nextval('reads'); WHILE EXISTS (SELECT 1 FROM gate) LOOP PERFORM pg_sleep(0.1); END LOOP; RETURN 1; END $$
         - CREATE VIEW items AS SELECT v.id, v.ver FROM (SELECT pass_gate() AS g OFFSET 0) p JOIN versions v ON p.g = 1
     only: a
   - start: {}
@@ -74,7 +76,7 @@ steps:
     only: a
   - kill-spiced: {}
     only: a
-  - source-exec: { src: DELETE FROM gate }
+  - source-exec: { src: [INSERT INTO marks SELECT last_value FROM reads, DELETE FROM gate] }
     only: a
   # The lease lapses within a minute.
   - query: *rows
@@ -84,4 +86,10 @@ steps:
   # Before the next cron time, which would have refreshed them too.
   - source-query: { src: "SELECT now() < at + interval '4 minutes' AS before_next FROM cut_off" }
     expect: { rows: [['t']] }
+    only: b
+  # Each of the two was refreshed once.
+  - sleep: 5s
+    only: b
+  - source-query: { src: SELECT last_value - (SELECT reads FROM marks) FROM reads }
+    expect: { rows: [['2']] }
     only: b
