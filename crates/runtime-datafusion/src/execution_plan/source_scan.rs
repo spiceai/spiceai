@@ -101,8 +101,8 @@ pub async fn scan_source(
     Ok(Arc::new(GlobalLimitExec::new(plan, 0, limit)))
 }
 
-/// Whether each column `filter` reads has one type in both schemas, or two that hold the same text
-/// or bytes.
+/// Whether each column `filter` reads has the same type in both schemas. The literals in `filter`
+/// have the table's types, and a source can refuse to compare `Utf8` with `Utf8View`.
 fn reads_the_same_values(filter: &Expr, source: &Schema, table: &Schema) -> bool {
     filter.column_refs().iter().all(|column| {
         let (Ok(source), Ok(table)) = (
@@ -111,10 +111,7 @@ fn reads_the_same_values(filter: &Expr, source: &Schema, table: &Schema) -> bool
         ) else {
             return false;
         };
-        let (source, table) = (source.data_type(), table.data_type());
-        source == table
-            || (source.is_string() && table.is_string())
-            || (source.is_binary() && table.is_binary())
+        source.data_type() == table.data_type()
     })
 }
 
@@ -256,6 +253,10 @@ mod tests {
         ids
     }
 
+    fn even() -> Expr {
+        col("id").in_list(vec![lit(2_i64), lit(4_i64)], false)
+    }
+
     fn open() -> Expr {
         col("status").eq(lit(ScalarValue::Utf8View(Some("open".to_string()))))
     }
@@ -263,19 +264,23 @@ mod tests {
     /// Rows 2 and 4 match, in two partitions, and the first row of each does not.
     #[tokio::test]
     async fn a_filter_the_source_does_not_settle_is_applied_here_and_then_the_limit() {
-        for (support, handed) in [
-            (TableProviderFilterPushDown::Unsupported, vec![]),
+        for (support, filter, handed) in [
+            (TableProviderFilterPushDown::Unsupported, even(), vec![]),
             (
                 TableProviderFilterPushDown::Inexact,
-                vec![open().to_string()],
+                even(),
+                vec![even().to_string()],
             ),
+            // The source holds `status` as `Utf8`, and the filter compares `Utf8View`.
+            (TableProviderFilterPushDown::Exact, open(), vec![]),
         ] {
             let source = source(support);
-            assert_eq!(ids(&source, &[open()], None).await, [2, 4]);
-            assert_eq!(ids(&source, &[open()], Some(2)).await, [2, 4]);
-            let one = ids(&source, &[open()], Some(1)).await;
+            let filters = [filter];
+            assert_eq!(ids(&source, &filters, None).await, [2, 4]);
+            assert_eq!(ids(&source, &filters, Some(2)).await, [2, 4]);
+            let one = ids(&source, &filters, Some(1)).await;
             assert!(one == [2] || one == [4], "{one:?}");
-            assert_eq!(ids(&source, &[open()], Some(0)).await, [0_i64; 0]);
+            assert_eq!(ids(&source, &filters, Some(0)).await, [0_i64; 0]);
             assert_eq!(*source.handed.lock(), vec![(handed, None); 4]);
         }
     }
@@ -285,8 +290,8 @@ mod tests {
     #[tokio::test]
     async fn an_exact_filter_and_the_limit_are_left_to_the_source() {
         let source = source(TableProviderFilterPushDown::Exact);
-        assert_eq!(ids(&source, &[open()], Some(9)).await, [1, 2, 3, 4]);
-        assert_eq!(*source.handed.lock(), [(vec![open().to_string()], Some(9))]);
+        assert_eq!(ids(&source, &[even()], Some(9)).await, [1, 2, 3, 4]);
+        assert_eq!(*source.handed.lock(), [(vec![even().to_string()], Some(9))]);
     }
 
     /// As text, "10" sorts before "9".

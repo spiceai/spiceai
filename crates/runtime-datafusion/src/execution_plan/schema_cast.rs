@@ -70,19 +70,20 @@ pub struct SchemaCastScanExec {
 }
 
 impl SchemaCastScanExec {
-    /// The output columns that the input holds as text and the output does not, or the reverse.
-    /// A filter or sort on one means something else below the cast: as text, `10 days` comes
-    /// before `2 days`.
-    fn columns_cast_to_or_from_text(&self) -> HashSet<usize> {
+    /// The output columns whose values compare or add up differently in the input. As text,
+    /// `10 days` comes before `2 days`, and a narrower float rounds a sum to another value.
+    fn columns_compared_differently(&self) -> HashSet<usize> {
         let input = self.input.schema();
         self.output_schema
             .fields()
             .iter()
             .enumerate()
             .filter(|(_, field)| {
-                input
-                    .field_with_name(field.name())
-                    .is_ok_and(|column| is_text(column.data_type()) != is_text(field.data_type()))
+                input.field_with_name(field.name()).is_ok_and(|column| {
+                    let (from, to) = (column.data_type(), field.data_type());
+                    is_text(from) != is_text(to)
+                        || (from.is_floating() && to.is_floating() && from != to)
+                })
             })
             .map(|(index, _)| index)
             .collect()
@@ -632,7 +633,7 @@ impl ExecutionPlan for SchemaCastScanExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> Result<FilterDescription> {
-        let recast = self.columns_cast_to_or_from_text();
+        let recast = self.columns_compared_differently();
         if recast.is_empty() {
             return FilterDescription::from_children(parent_filters, &self.children());
         }
@@ -677,7 +678,7 @@ impl ExecutionPlan for SchemaCastScanExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>, DataFusionError> {
-        let recast = self.columns_cast_to_or_from_text();
+        let recast = self.columns_compared_differently();
         if order
             .iter()
             .flat_map(|sort| collect_columns(&sort.expr))
