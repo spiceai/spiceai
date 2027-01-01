@@ -10,8 +10,8 @@
 //! other page goes into the object at `at` itself. The writer may also write
 //! a used page again into its own object (repacking, so an old object stops
 //! being referenced): the implementation does so for the pages of an object
-//! it would use less than half of, or beyond the newest `MAX_PACKS`, which
-//! the model's free choice of what to repack covers. The object is created
+//! it would use less than half of, and of the smallest beyond `MAX_PACKS`,
+//! which the model's free choice of what to repack covers. The object is created
 //! in one write, so it is whole or absent; the writer may abandon an attempt
 //! before or after the write. Recording the checkpoint moves the floor.
 //!

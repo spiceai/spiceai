@@ -37,6 +37,10 @@ pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommi
 pub enum Error {
     #[snafu(display("Invalid head log: {reason}"))]
     Invalid { reason: String },
+    /// An object that is written once is there with other bytes, so writing it
+    /// again cannot succeed.
+    #[snafu(display("Invalid head log: immutable object already exists with different bytes"))]
+    DifferentBytes,
     /// The store does not enforce conditional writes, so no log is kept in it.
     /// `reason` says what the probe found.
     #[snafu(display("{reason}"))]
@@ -972,9 +976,12 @@ impl Writer {
     /// Stage a caller checkpoint and evidence; the NEXT commit publishes its floor.
     /// Accepted attempt ids up to `at` are kept until they are older than the
     /// attempt horizon, measured on the store time of the batch that ends at
-    /// `at`. The checkpoint's bytes depend only on the log up to `at` and
-    /// `root`, so staging it again, by this writer or a later one, after one
-    /// that landed without being recorded, finds the same object.
+    /// `at`. The checkpoint's bytes depend only on the log up to `at`, `root`
+    /// and which packs [`pack::plan`] keeps, so staging it again, by this writer
+    /// or a later one of a version that keeps the same, after one that landed
+    /// without being recorded, finds the same object. A version that keeps
+    /// others is refused there ([`Error::DifferentBytes`]) each time: its caller
+    /// checkpoints at a later batch end.
     /// # Errors
     /// Returns an error for a non-boundary commit, a pending attempt, or storage failure.
     pub async fn publish_checkpoint(&mut self, at: u64, root: Bytes) -> Result<()> {
@@ -984,8 +991,8 @@ impl Writer {
 
     /// The upload of the checkpoint at `at` with `root`, which needs nothing
     /// from this writer once made, so it can run beside later commits. Its bytes
-    /// depend only on the log up to `at` and `root`, so it may land after other
-    /// commits, or after this writer stops. [`Self::record_checkpoint`] then
+    /// depend on nothing a later commit changes ([`Self::publish_checkpoint`]),
+    /// so it may land after other commits, or after this writer stops. [`Self::record_checkpoint`] then
     /// publishes its floor with the next commit. The root is one page
     /// ([`Self::stage_checkpoint_pages`]).
     /// # Errors
@@ -1008,8 +1015,9 @@ impl Writer {
     ///
     /// A kept page's object stays while the floor lists it, so the checkpoint
     /// writes again the pages it keeps from an object it would use less than
-    /// half of, or from beyond the newest [`MAX_PACKS`] objects, its own
-    /// included; a reader then makes at most [`MAX_PACKS`] reads.
+    /// half of, and, when it would list more than [`MAX_PACKS`] objects, its
+    /// own included, those from the smallest; a reader then makes at most
+    /// [`MAX_PACKS`] reads.
     ///
     /// `encode` runs on the rayon pool, off the caller's task.
     /// # Errors
@@ -1079,8 +1087,9 @@ impl Writer {
             // up to `at` was accepted, and its time bounds their acceptance from
             // above. It is created once and never rewritten, and nothing below
             // collects a batch above the floor, so every attempt at `at`, by any
-            // writer, reads the same time and writes the same bytes: a checkpoint
-            // that landed without being recorded is then found equal, not refused.
+            // writer that keeps the same packs, reads the same time and writes the
+            // same bytes: a checkpoint that landed without being recorded is then
+            // found equal, not refused.
             let start = head
                 .batches
                 .iter()
@@ -1363,8 +1372,8 @@ const BATCHES: &str = "wal";
 const CHECKPOINTS: &str = "checkpoints";
 
 /// The most packed objects a checkpoint lists pages in, its own included. A
-/// reader reads each with one ranged request; pages beyond the newest are
-/// written again.
+/// reader reads each with one ranged request; to list no more, a checkpoint
+/// writes the pages of the smallest again.
 pub const MAX_PACKS: usize = 16;
 
 /// The head feature of a log whose heads may hold the payload of their
@@ -1398,9 +1407,9 @@ pub struct CheckpointUpload {
     pub repacked_pages: usize,
     pub repacked_bytes: u64,
     /// Of the repacked pages, those written again because their object would
-    /// keep fewer than half its pages, because it is older than the newest
-    /// [`MAX_PACKS`]` - 1` kept, or because the root takes them in another
-    /// order than their object holds them.
+    /// keep fewer than half its pages, because it is one of the smallest of
+    /// more than [`MAX_PACKS`]` - 1` kept, or because the root takes them in
+    /// another order than their object holds them.
     pub repacked_sparse: usize,
     pub repacked_beyond_max_packs: usize,
     pub repacked_order_break: usize,
@@ -1500,9 +1509,7 @@ async fn decode_head(result: object_store::GetResult) -> Result<HeadState> {
 async fn immutable(store: &dyn ObjectStore, path: &Path, bytes: Bytes) -> Result<()> {
     match crate::put_immutable(store, path, bytes).await {
         Ok(()) => Ok(()),
-        Err(object_store::Error::AlreadyExists { .. }) => {
-            invalid("immutable object already exists with different bytes")
-        }
+        Err(object_store::Error::AlreadyExists { .. }) => Err(Error::DifferentBytes),
         Err(error) => Err(error.into()),
     }
 }

@@ -1184,7 +1184,8 @@ impl Inner {
         };
         let floor = head.floor.max(self.staged_checkpoint);
         let listed = head.batches.iter().filter(|&&end| end > floor).count();
-        if at <= floor || listed < self.checkpoint_after_batches() {
+        if at <= floor || at == self.refused_checkpoint || listed < self.checkpoint_after_batches()
+        {
             return Ok(());
         }
         // The floor state shares its structure with this copy, so the copy is
@@ -1299,10 +1300,15 @@ impl Inner {
         at: u64,
         upload: tokio::task::JoinHandle<object_store_occ::headlog::Result<()>>,
     ) -> CatalogResult<()> {
-        let uploaded = upload
-            .await
-            .map_err(invalid)
-            .and_then(|r| r.map_err(invalid));
+        let uploaded = upload.await.map_err(invalid).and_then(|uploaded| {
+            if matches!(
+                uploaded,
+                Err(object_store_occ::headlog::Error::DifferentBytes)
+            ) {
+                self.refused_checkpoint = at;
+            }
+            uploaded.map_err(invalid)
+        });
         if let Err(error) = uploaded {
             // The encoder's pages may not all have landed: the next checkpoint
             // writes every page again.
@@ -3428,6 +3434,7 @@ impl Inner {
                 floor_state,
                 since_floor,
                 staged_checkpoint: 0,
+                refused_checkpoint: 0,
                 page_encoder: new_page_encoder(),
                 checkpoint_upload: None,
                 pending: Vec::new(),
@@ -5482,6 +5489,114 @@ mod tests {
             last,
             "the checkpoint and the records after it replay to the writer's state"
         );
+    }
+
+    /// A checkpoint that another version left unpublished, with other bytes than
+    /// this one writes there, is met once: the commits go on, and the
+    /// checkpoint at the next batch end publishes its floor.
+    #[tokio::test]
+    async fn a_checkpoint_another_version_left_is_met_once() {
+        use object_store::ObjectStoreExt;
+        use object_store_sim::{Op, fault::FaultStore};
+
+        /// Commit `value`, let the checkpoint it may start finish its upload,
+        /// and return the head's commit, floor and newest batch end.
+        async fn commit(domain: &Domain, value: u8) -> (u64, u64, Option<u64>) {
+            domain
+                .set_sidecar_value(KEY, Some(vec![value]))
+                .await
+                .expect("commit a record");
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                loop {
+                    let inner = domain.inner.take().await;
+                    if inner
+                        .checkpoint_upload
+                        .as_ref()
+                        .is_none_or(|(_, upload)| upload.is_finished())
+                    {
+                        let Head::Writer(writer) = &inner.head else {
+                            panic!("the log's creator writes it");
+                        };
+                        let head = &writer.state().head;
+                        return (head.commit, head.floor, head.batches.last().copied());
+                    }
+                    drop(inner);
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the upload ends")
+        }
+
+        let objects = Arc::new(InMemory::new());
+        let requests = Arc::new(FaultStore::new(Arc::clone(&objects) as Arc<dyn ObjectStore>));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+        let config = |checkpoint_after_batches| NativeCatalogConfig {
+            log: object_store_occ::headlog::HeadLogConfig {
+                batch_max_records: 16,
+                ..object_store_occ::headlog::HeadLogConfig::default()
+            },
+            checkpoint_after_batches,
+            ..NativeCatalogConfig::default()
+        };
+        let prefix = || Path::from("catalog");
+        let stopped = Domain::create_with_config(
+            Arc::clone(&store),
+            prefix(),
+            config(usize::MAX),
+            false,
+            None,
+            "",
+            None,
+        )
+        .await
+        .expect("create the log");
+        let mut next = 0;
+        let left = loop {
+            let (_, _, sealed) = commit(&stopped, next).await;
+            next += 1;
+            assert!(next < 64, "no batch was sealed");
+            if let Some(at) = sealed {
+                break at;
+            }
+        };
+        drop(stopped);
+        let object = Path::from(format!("catalog/checkpoints/{left:020}"));
+        objects
+            .put(&object, "another version's checkpoint".into())
+            .await
+            .expect("the other version's checkpoint");
+
+        let domain = Domain::open_with_config(store, prefix(), config(1), false, None, "", None)
+            .await
+            .expect("take the log over");
+        let mut written = std::collections::BTreeMap::new();
+        let mut later = None;
+        let floor = loop {
+            let (at, floor, sealed) = commit(&domain, next).await;
+            written.insert(at, vec![next]);
+            next += 1;
+            assert!(next < 128, "no later checkpoint published its floor");
+            later = later.or(sealed.filter(|&end| end > left));
+            if floor > 0 {
+                break floor;
+            }
+        };
+        assert_eq!(Some(floor), later, "the first batch end after {left}");
+        let met = requests
+            .log()
+            .iter()
+            .filter(|request| request.op == Op::Create && request.path == object)
+            .count();
+        assert_eq!(met, 1, "uploads of the checkpoint that is refused");
+        let (_, opened) = Reader::open(objects, prefix()).await.expect("open the log");
+        let replayed = replay_state(opened).expect("replay the log");
+        let value = |state: &super::DatasetState| {
+            let key = (KEY.to_string(), String::new());
+            state.positions.get(&key).cloned()
+        };
+        assert_eq!(value(&replayed.floor_state), written.get(&floor).cloned());
+        assert_eq!(value(&replayed.state), Some(vec![next - 1]));
     }
 
     /// A counter stored at a length this build does not write is refused when it

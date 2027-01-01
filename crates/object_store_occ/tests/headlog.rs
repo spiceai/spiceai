@@ -2624,6 +2624,151 @@ async fn headlog_checkpoint_lists_at_most_max_packs_objects() {
     assert_eq!(opened_root(&backend).await, Some(root_of(&contents)));
 }
 
+/// A checkpoint that gives up older objects lands, and its writer stops before
+/// the commit that publishes it. The published floor still lists those objects:
+/// a collection keeps them, and a reader opens that floor's root. The next
+/// writer's checkpoint there has the same bytes, and only a collection at the
+/// floor it publishes deletes them; the largest object stays throughout.
+#[tokio::test]
+async fn headlog_objects_given_up_stay_until_the_floor_without_them_is_published() {
+    for backend in backends() {
+        let (mut writer, ..) = spilling_log(&backend).await;
+        let mut contents: Vec<u8> = (0..100).collect();
+        let (largest, _) = changed_floor(&mut writer, &contents, &contents).await;
+        let mut objects = vec![largest];
+        while objects.len() < MAX_PACKS {
+            let b = *contents.last().expect("a page") + 1;
+            contents.push(b);
+            let (at, upload) = changed_floor(&mut writer, &contents, &[b]).await;
+            assert_eq!((upload.uploaded_pages, upload.repacked_pages), (1, 0));
+            objects.push(at);
+        }
+        let collector = || {
+            Collector::new(
+                Arc::clone(&backend.store),
+                backend.prefix.clone(),
+                std::time::Duration::ZERO,
+            )
+        };
+        let floor = writer.state().head.floor;
+        let mut before = collector();
+        assert_eq!(before.collect().await.expect("collect"), None);
+
+        let old_root = root_of(&contents);
+        let new = contents.last().expect("a page") + 1;
+        contents.push(new);
+        let pages = |contents: &[u8]| -> Vec<PageOut> {
+            contents
+                .iter()
+                .map(|b| {
+                    if *b == new {
+                        PageOut::new(page(*b))
+                    } else {
+                        listed(*b)
+                    }
+                })
+                .collect()
+        };
+        for _ in 0..8 {
+            append(&mut writer, Bytes::from_static(b"between checkpoints")).await;
+        }
+        writer.wait_for_sealing().await;
+        let at = *writer.state().head.batches.last().expect("batch");
+        let staged = pages(&contents);
+        let upload = writer
+            .stage_checkpoint_pages(at, move || staged)
+            .expect("stage")
+            .await
+            .expect("upload");
+        assert_eq!(
+            (upload.uploaded_pages, upload.repacked_beyond_max_packs),
+            (MAX_PACKS, MAX_PACKS - 1)
+        );
+        drop(writer);
+
+        let collected = before.collect().await.expect("collect").expect("due");
+        assert_eq!(collected.floor, floor);
+        objects.push(at);
+        assert_eq!(checkpoint_commits(&backend).await, objects);
+        assert_eq!(opened_root(&backend).await, Some(old_root));
+
+        let mut next = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            spilling_config(),
+            2,
+        )
+        .await
+        .expect("next writer");
+        let staged = pages(&contents);
+        let again = next
+            .stage_checkpoint_pages(at, move || staged)
+            .expect("stage")
+            .await
+            .expect("the same bytes");
+        assert_eq!(again.uploaded_pages, upload.uploaded_pages);
+        next.record_checkpoint(at).expect("record");
+        append(&mut next, Bytes::from_static(b"publishes the floor")).await;
+        assert_eq!(next.state().head.floor, at);
+        let mut after = collector();
+        assert_eq!(after.collect().await.expect("collect"), None);
+        assert_eq!(checkpoint_commits(&backend).await, objects);
+        append(&mut next, Bytes::from_static(b"stamps the floor")).await;
+        after.collect().await.expect("collect").expect("due");
+        assert_eq!(checkpoint_commits(&backend).await, vec![largest, at]);
+        assert_eq!(opened_root(&backend).await, Some(root_of(&contents)));
+    }
+}
+
+/// A checkpoint that landed unpublished with other bytes, as one of a version
+/// that gives up other objects does, refuses the next writer's there. The
+/// checkpoint at the next batch end lands and publishes, and the collector
+/// deletes the one never published.
+#[tokio::test]
+async fn headlog_checkpoint_lands_past_one_another_version_left() {
+    for backend in backends() {
+        let (mut writer, ..) = spilling_log(&backend).await;
+        changed_floor(&mut writer, &[1, 2, 3], &[1, 2, 3]).await;
+        for _ in 0..8 {
+            append(&mut writer, Bytes::from_static(b"between checkpoints")).await;
+        }
+        writer.wait_for_sealing().await;
+        let left = *writer.state().head.batches.last().expect("batch");
+        let other = empty_object(&StoredCheckpoint {
+            incarnation: writer.state().head.incarnation.clone(),
+            commit: left,
+        });
+        backend
+            .store
+            .put(&checkpoint_path(&backend, left), other.into())
+            .await
+            .expect("the other version's checkpoint");
+        let refused = writer
+            .stage_checkpoint_pages(left, || {
+                vec![listed(1), listed(2), listed(3), PageOut::new(page(4))]
+            })
+            .expect("stage")
+            .await
+            .expect_err("other bytes are there");
+        assert!(refused.to_string().contains("different bytes"), "{refused}");
+        assert_eq!(opened_root(&backend).await, Some(root_of(&[1, 2, 3])));
+
+        let (at, _) = changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
+        assert!(at > left);
+        assert_eq!(opened_root(&backend).await, Some(root_of(&[1, 2, 3, 4])));
+        let mut collector = Collector::new(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(collector.collect().await.expect("collect"), None);
+        append(&mut writer, Bytes::from_static(b"stamps the floor")).await;
+        collector.collect().await.expect("collect").expect("due");
+        assert!(!checkpoint_commits(&backend).await.contains(&left));
+        assert_eq!(opened_root(&backend).await, Some(root_of(&[1, 2, 3, 4])));
+    }
+}
+
 /// A reader fetches each older object a checkpoint lists, its index and
 /// pages, with one request, however far apart its kept pages lie: pages 1.5
 /// MiB apart, which a store's range coalescing would fetch separately.

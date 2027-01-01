@@ -23,6 +23,7 @@
 //! their relative order, so a run list grows with the pages a checkpoint
 //! changes, not with the root; [`plan`] writes again any page that would
 //! break that order, so no reader relies on it.
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -304,7 +305,8 @@ pub(super) enum Repack {
     /// Its pack would keep fewer than half its pages, or pages holding
     /// fewer than half its page bytes.
     Sparse,
-    /// Its pack is older than the newest `MAX_PACKS - 1` kept.
+    /// More than `MAX_PACKS - 1` packs would be kept, and its pack is one of
+    /// the smallest.
     BeyondMaxPacks,
     /// It would come before a page kept ahead of it from the same pack.
     OrderBreak,
@@ -318,11 +320,15 @@ pub(super) enum Repack {
 /// - its pack would keep fewer than half its pages ([`RoaringBitmap::len`]
 ///   against the index), or pages holding fewer than half its page bytes,
 ///   so a reader never fetches more than about twice the bytes it uses;
-/// - its pack is older than the newest `MAX_PACKS - 1` kept, leaving room
-///   for the new object.
+/// - more than `MAX_PACKS - 1` packs would be kept, which leaves no room for
+///   the new object, and its pack is one of the smallest by the bytes it would
+///   keep: as many as leave room, then each no larger than what the new object
+///   already takes. A large pack stays, so a root is not written again whole
+///   for a few changed pages.
 ///
 /// It depends only on the floor's checkpoint and `pages`, so every attempt
-/// at a commit on the same floor writes the same bytes.
+/// at a commit on the same floor, by a version with this rule, writes the same
+/// bytes.
 pub(super) fn plan(floor: &[FloorPack<'_>], pages: &[Wanted<'_>]) -> Result<Vec<Source>> {
     let mut used: HashMap<&[u8; 32], (usize, u32, u64)> = HashMap::new();
     for (slot, pack) in floor.iter().enumerate() {
@@ -376,11 +382,19 @@ pub(super) fn plan(floor: &[FloorPack<'_>], pages: &[Wanted<'_>]) -> Result<Vec<
                 && u128::from(bytes) * 2 >= u128::from(floor[slot].pack.pages_len)
         })
         .collect();
-    dense.sort_unstable_by(|a, b| floor[*b].pack.at.cmp(&floor[*a].pack.at));
-    let beyond: HashSet<usize> = dense
-        .split_off(dense.len().min(MAX_PACKS - 1))
-        .into_iter()
-        .collect();
+    let mut beyond = HashSet::new();
+    if dense.len() >= MAX_PACKS {
+        let stays: u64 = dense.iter().map(|&slot| kept[slot].1).sum();
+        let mut written = pages.iter().map(|page| page.len).sum::<u64>() - stays;
+        dense.sort_unstable_by_key(|&slot| Reverse(kept[slot].1));
+        while let Some(&slot) = dense.last()
+            && (dense.len() >= MAX_PACKS || kept[slot].1 <= written)
+        {
+            dense.pop();
+            written += kept[slot].1;
+            beyond.insert(slot);
+        }
+    }
     let dense: HashSet<usize> = dense.into_iter().collect();
     for source in &mut sources {
         if let Source::Keep { slot, position } = *source
@@ -727,9 +741,132 @@ mod tests {
         }
     }
 
-    /// A pack is kept only while at least half its pages are used, and only
-    /// the newest `MAX_PACKS - 1` are: a pack of four keeps two used pages
-    /// and gives up one.
+    /// A root of 2,000 pages that gains one page a checkpoint is not written
+    /// again: 48 checkpoints write at most a tenth of it, their own pages
+    /// included, and list at most `MAX_PACKS` objects.
+    #[test]
+    fn a_large_pack_stays_as_small_ones_are_merged() {
+        const ROOT: u32 = 2_000;
+        let mut objects = BTreeMap::new();
+        let mut ids: Vec<u32> = (0..ROOT).collect();
+        stage(&mut objects, None, 1, &ids, &ids.iter().copied().collect());
+        let mut written = 0;
+        for at in 2..=49_u64 {
+            let new = ROOT + at as u32;
+            ids.push(new);
+            let (own, _) = stage(&mut objects, Some(at - 1), at, &ids, &HashSet::from([new]));
+            written += own;
+            let (root, checkpoint) = read(&objects, at);
+            let expected: Vec<u8> = ids.iter().flat_map(|id| content(*id)).collect();
+            assert_eq!(root[..], expected[..], "checkpoint {at}");
+            assert!(checkpoint.packs.len() <= MAX_PACKS, "checkpoint {at}");
+        }
+        assert!(
+            written <= ROOT as usize / 10,
+            "{written} pages written for 48 new ones"
+        );
+    }
+
+    /// With `MAX_PACKS` packs on the floor, the smallest is given up, and then
+    /// each no larger than what the new object already takes, whatever their
+    /// age; with one pack fewer, none is. A page the root repeats is written
+    /// once more and counts as written.
+    #[test]
+    fn plan_gives_up_the_smallest_packs() {
+        // One page a pack. The new page has 5 bytes.
+        let given_up = |lens: &[usize], repeated: Option<usize>| -> Vec<usize> {
+            let pages: Vec<Bytes> = lens
+                .iter()
+                .enumerate()
+                .map(|(i, len)| Bytes::from(vec![i as u8; *len]))
+                .collect();
+            let digests: Vec<[u8; 32]> =
+                pages.iter().map(|p| *blake3::hash(p).as_bytes()).collect();
+            let mut live = RoaringBitmap::new();
+            live.insert(0);
+            let packs: Vec<(PackRef, Parsed)> = pages
+                .iter()
+                .enumerate()
+                .map(|(i, page)| {
+                    let own = std::slice::from_ref(page);
+                    let index = encode_index(own);
+                    let pack = PackRef {
+                        at: i as u64 + 1,
+                        index_digest: blake3::hash(&index).as_bytes().to_vec(),
+                        index_len: index.len() as u64,
+                        pages_len: page.len() as u64,
+                        live: serialize(&live),
+                    };
+                    let object = encode_object(&index, own, &Checkpoint::default());
+                    let parsed = parse_index(&object, &pack).expect("index");
+                    (pack, parsed)
+                })
+                .collect();
+            let view: Vec<FloorPack<'_>> = packs
+                .iter()
+                .map(|(pack, parsed)| FloorPack {
+                    pack,
+                    parsed,
+                    live: live.clone(),
+                })
+                .collect();
+            let mut wanted: Vec<Wanted<'_>> = digests
+                .iter()
+                .zip(&pages)
+                .map(|(digest, page)| Wanted {
+                    digest,
+                    len: page.len() as u64,
+                    has_bytes: false,
+                })
+                .collect();
+            let new = blake3::hash(b"fresh");
+            wanted.push(Wanted {
+                digest: new.as_bytes(),
+                len: 5,
+                has_bytes: true,
+            });
+            wanted.extend(repeated.map(|slot| Wanted {
+                digest: &digests[slot],
+                len: pages[slot].len() as u64,
+                has_bytes: false,
+            }));
+            let mut sources = plan(&view, &wanted).expect("plan");
+            if let Some(slot) = repeated {
+                let again = Source::Repack {
+                    slot,
+                    position: 0,
+                    reason: Repack::OrderBreak,
+                };
+                assert_eq!(sources.pop(), Some(again));
+            }
+            sources
+                .iter()
+                .filter_map(|source| match source {
+                    Source::Repack { slot, reason, .. } => {
+                        assert_eq!(*reason, Repack::BeyondMaxPacks);
+                        Some(*slot)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut lens = [1_000; MAX_PACKS];
+        // 7 leaves room and makes 12; 12 makes 24; 25 is larger.
+        (lens[3], lens[9], lens[12]) = (12, 7, 25);
+        assert_eq!(given_up(&lens, None), vec![3, 9]);
+        // Nothing is no larger than 5 + 20: one leaves room.
+        (lens[3], lens[9], lens[12]) = (26, 20, 27);
+        assert_eq!(given_up(&lens, None), vec![9]);
+        assert_eq!(given_up(&lens[1..], None), Vec::<usize>::new());
+        // The repeated 20 is written beside the 5, then the pack's own.
+        assert_eq!(given_up(&lens, Some(9)), vec![3, 9, 12]);
+        // An empty page leaves room and takes none.
+        lens[5] = 0;
+        assert_eq!(given_up(&lens, None), vec![5]);
+    }
+
+    /// A pack is kept only while at least half its pages are used: a pack of
+    /// four keeps two used pages and gives up one.
     #[test]
     fn plan_repacks_a_pack_used_less_than_half() {
         let pages: Vec<Bytes> = (0..4).map(content).collect();
