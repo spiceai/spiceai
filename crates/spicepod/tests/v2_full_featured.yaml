@@ -26,7 +26,6 @@ runtime:
     memory_limit: 1GiB
     temp_directory: /tmp/spice_v2
     spill_compression: lz4_frame
-    spill_limit: 500GiB
   params:
     key1: value1
 datasets:
