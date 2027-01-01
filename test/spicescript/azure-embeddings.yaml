@@ -1,0 +1,152 @@
+name: azure-embeddings
+duration: 3s
+description: >
+  A dataset embedded by an `azure:` model survives a refusal that clears by
+  itself. Azure names a rate limit and a timeout in the error's `code`
+  (`RateLimitReached`, `Timeout`), with no `type`, so the HTTP status says what
+  they are. The model sends the refused request again, so the refresh it
+  interrupts succeeds at its first attempt, and so does a query's `embed()`. A
+  deployment that does not exist is not asked again. A model without an
+  `endpoint` says which parameter is missing.
+
+sources:
+  # The embeddings API of an Azure OpenAI resource, one path for each
+  # deployment. The vector of the text of row n is [n, 1].
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: azure-embeddings
+  embeddings:
+    # The model's name is the deployment's when `azure_deployment_name` is not set.
+    - from: azure:throttled
+      name: throttled
+      params: &azure
+        endpoint: ${sources.api.url}
+        azure_api_key: test
+        azure_api_version: '2024-10-21'
+    - from: azure:timed-out
+      name: timed_out
+      params: *azure
+    - from: azure:text-embedding-3-small
+      name: no_endpoint
+      params: { azure_api_key: test, azure_api_version: '2024-10-21' }
+  datasets:
+    - &docs
+      from: 'file://${sources.lake.path}/docs.csv'
+      name: throttled_docs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne }
+      columns:
+        - name: body
+          embeddings: [{ from: throttled, row_id: [id] }]
+    - <<: *docs
+      name: timed_out_docs
+      columns:
+        - name: body
+          embeddings: [{ from: timed_out, row_id: [id] }]
+
+steps:
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n1,one\n2,two\n3,three\n"
+  - source-exec:
+      api:
+        - |
+          path: /openai/deployments/throttled/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[1,1]},{"object":"embedding","index":1,"embedding":[2,1]},{"object":"embedding","index":2,"embedding":[3,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+        - |
+          path: /openai/deployments/timed-out/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[1,1]},{"object":"embedding","index":1,"embedding":[2,1]},{"object":"embedding","index":2,"embedding":[3,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+  - start: { ready: false }
+  - query: SELECT (SELECT count(*) FROM throttled_docs) AS a, (SELECT count(*) FROM timed_out_docs) AS b
+    eventually: 60s
+    expect: { rows: [['3', '3']] }
+
+  # New texts, which no cache holds. Later routes come first, so each
+  # deployment refuses its next request once.
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n11,eleven\n12,twelve\n13,thirteen\n"
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /openai/deployments/throttled/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[11,1]},{"object":"embedding","index":1,"embedding":[12,1]},{"object":"embedding","index":2,"embedding":[13,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+        - |
+          path: /openai/deployments/timed-out/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[11,1]},{"object":"embedding","index":1,"embedding":[12,1]},{"object":"embedding","index":2,"embedding":[13,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+        - |
+          path: /openai/deployments/throttled/embeddings
+          times: 1
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"code":"RateLimitReached","message":"Your requests to text-embedding-3-small have exceeded the token rate limit. Please retry after 1 second."}}'
+        - |
+          path: /openai/deployments/timed-out/embeddings
+          times: 1
+          status: 408
+          headers: { content-type: application/json }
+          body: '{"error":{"code":"Timeout","message":"Your requests to text-embedding-3-small have exceeded the token rate limit. Please retry after 1 second."}}'
+
+  # The model waits and asks again, so neither refresh fails.
+  - refresh: throttled_docs
+  - query: SELECT id, array_element(body_embedding, 1) AS e0 FROM throttled_docs ORDER BY id
+    expect: { rows: [['11', '11.0'], ['12', '12.0'], ['13', '13.0']] }
+  - refresh: timed_out_docs
+  - query: SELECT id, array_element(body_embedding, 1) AS e0 FROM timed_out_docs ORDER BY id
+    expect: { rows: [['11', '11.0'], ['12', '12.0'], ['13', '13.0']] }
+  - assert-log: { lacks: ['Failed to load data for dataset throttled_docs', 'Failed to load data for dataset timed_out_docs'] }
+
+  # A query's own request, refused once by each deployment.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /openai/deployments/throttled/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[7,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+        - |
+          path: /openai/deployments/timed-out/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[7,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+        - |
+          path: /openai/deployments/throttled/embeddings
+          times: 1
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"code":"RateLimitReached","message":"Your requests to text-embedding-3-small have exceeded the token rate limit. Please retry after 1 second."}}'
+        - |
+          path: /openai/deployments/timed-out/embeddings
+          times: 1
+          status: 408
+          headers: { content-type: application/json }
+          body: '{"error":{"code":"Timeout","message":"Your requests to text-embedding-3-small have exceeded the token rate limit. Please retry after 1 second."}}'
+  - query: SELECT array_element(embed(body, 'throttled'), 1) AS e0 FROM throttled_docs WHERE id = 11
+    expect: { rows: [['7.0']] }
+  - query: SELECT array_element(embed(body, 'timed_out'), 1) AS e0 FROM throttled_docs WHERE id = 11
+    expect: { rows: [['7.0']] }
+
+  # A refusal that does not clear by itself reaches the query after one request.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /openai/deployments/throttled/embeddings
+          status: 404
+          headers: { content-type: application/json }
+          body: '{"error":{"code":"DeploymentNotFound","message":"The API deployment for this resource does not exist."}}'
+  - query: SELECT array_element(embed(body, 'throttled'), 1) AS e0 FROM throttled_docs WHERE id = 12
+    expect-error: The API deployment for this resource does not exist.
+  # Three requests at load, two for the refresh, two for `embed()`, and this one.
+  - source-query: { api: count /openai/deployments/throttled/embeddings }
+    expect: { rows: [['8']] }
+
+  - assert-log: { contains: ["Azure embedding model 'text-embedding-3-small' needs `endpoint`"], lacks: ['builder error'] }

@@ -326,18 +326,28 @@ fn vectors_in_input_order(data: Vec<Embedding>) -> EmbedResult<Vec<Vec<f32>>> {
 }
 
 /// Some endpoints use `invalid_request_error` without a code for input errors,
-/// key rotation and throttling alike. Only the HTTP status distinguishes them.
+/// key rotation and throttling alike, and Azure `OpenAI` names a rate limit
+/// (`RateLimitReached`) or a timeout (`Timeout`) in a `code` of its own, without a
+/// type. Only the HTTP status distinguishes them.
 fn read_embedding_error(status: StatusCode, body: &[u8]) -> Option<ApiError> {
     let mut error = match status {
         StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY => {
             crate::error_body::read_refusal(status, body)?
         }
+        StatusCode::REQUEST_TIMEOUT => {
+            let mut error = crate::error_body::read_refusal(status, body)?;
+            if ApiErrorKind::of(&error).is_none() {
+                error.r#type = Some(ApiErrorKind::Unavailable.error_type().to_string());
+            }
+            error
+        }
         StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS => {
             let mut error = serde_json::from_slice::<WrappedError>(body).ok()?.error;
-            if error.code.is_some()
-                || ApiErrorKind::of(&error) != Some(ApiErrorKind::InvalidRequest)
-            {
-                return None;
+            match ApiErrorKind::of(&error) {
+                Some(ApiErrorKind::InvalidRequest) if error.code.is_none() => {}
+                // A `type` that names no kind can be permanent, as `billing_not_active` is.
+                None if status == StatusCode::TOO_MANY_REQUESTS && error.r#type.is_none() => {}
+                _ => return None,
             }
             error.r#type = Some(crate::error_body::error_type(status).to_string());
             error
@@ -357,7 +367,9 @@ fn is_retriable_error(err: &OpenAIError) -> bool {
             match ApiErrorKind::of(api_err) {
                 // A key can become valid during rotation.
                 Some(ApiErrorKind::Authentication) => api_err.code.as_deref() == Some("401"),
-                Some(kind) => kind == ApiErrorKind::RateLimited,
+                Some(kind) => {
+                    matches!(kind, ApiErrorKind::RateLimited | ApiErrorKind::Unavailable)
+                }
                 None => matches!(api_err.code.as_deref(), None | Some("429" | "500" | "503")),
             }
         }
@@ -548,6 +560,31 @@ mod tests {
             assert_eq!(is_retriable_error(&error), retry, "{status}");
             assert_eq!(is_throttling_error(&error), throttle, "{status}");
         }
+    }
+
+    /// Azure `OpenAI` names a rate limit and a timeout in `code`, without a `type`.
+    #[test]
+    fn a_rate_limit_or_timeout_with_a_named_code_is_retried() {
+        for (status, code, throttle) in [
+            (StatusCode::TOO_MANY_REQUESTS, "RateLimitReached", true),
+            (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", true),
+            (StatusCode::REQUEST_TIMEOUT, "Timeout", false),
+        ] {
+            let body = format!(r#"{{"error":{{"code":"{code}","message":"refused"}}}}"#);
+            let error = read_embedding_error(status, body.as_bytes()).expect("classified response");
+            assert_eq!(error.message, "refused");
+            assert_eq!(error.code.as_deref(), Some(code));
+            let error = OpenAIError::ApiError(error);
+            assert!(is_retriable_error(&error), "{status} {code}");
+            assert_eq!(is_throttling_error(&error), throttle, "{status} {code}");
+        }
+
+        let body = br#"{"error":{"code":"DeploymentNotFound","message":"refused"}}"#;
+        assert!(read_embedding_error(StatusCode::NOT_FOUND, body).is_none());
+        let body = br#"{"error":{"code":"billing_not_active","type":"billing_not_active","message":"refused"}}"#;
+        assert!(read_embedding_error(StatusCode::TOO_MANY_REQUESTS, body).is_none());
+        let body = br#"{"error":{"code":"BadRequest","message":"refused"}}"#;
+        assert!(read_embedding_error(StatusCode::BAD_REQUEST, body).is_none());
     }
 
     #[test]
