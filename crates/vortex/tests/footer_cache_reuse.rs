@@ -41,6 +41,7 @@ use url::Url;
 use vortex::VortexSessionDefault;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::arrow::ArrowSessionExt;
+use vortex::buffer::ByteBuffer;
 use vortex::file::{
     EOF_SIZE, MAX_POSTSCRIPT_SIZE, OpenOptionsSessionExt, VortexWriteOptions,
     WriteOptionsSessionExt, WriteStrategyBuilder,
@@ -559,6 +560,21 @@ async fn a_lookup_reads_the_filters_in_place_of_the_rows() {
         assert_eq!(count(last).await, (1, true), "filtered: {filtered}");
         assert_eq!(count(ABSENT).await, (0, !filtered), "filtered: {filtered}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_whose_footer_misplaces_its_filters_is_named_in_the_error() {
+    let options = VortexSession::default()
+        .write_options()
+        .with_metadata_segment("spice.bloom_filter.sbbf.v1", ByteBuffer::from(vec![1_u8]));
+    let (_, ctx, _) = setup_with(&[1, 2, 3], &[4, 5, 6], options).await;
+    let query = ctx.sql("SELECT id FROM t WHERE v = 5").await.expect("plan");
+    let error = query.collect().await.expect_err("the filters are missing");
+    assert_eq!(
+        error.to_string(),
+        "Execution error: Failed to open Vortex file data/part-000.vortex: \
+         the footer of a file of 3 rows does not describe its filters"
+    );
 }
 
 fn random_values(rows: u64, seed: u64) -> Vec<i64> {

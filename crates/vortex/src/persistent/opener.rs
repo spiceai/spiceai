@@ -1028,25 +1028,24 @@ pub(super) fn shared_layout_reader(
     path: &Path,
     vxf: &VortexFile,
 ) -> DFResult<Arc<dyn LayoutReader>> {
+    let create = || {
+        tracing::trace!("creating layout reader for {path}");
+        cayenne_bloom_filter::layout_reader(vxf)
+            .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {path}: {e}"))
+    };
     match layout_readers.entry(path.clone()) {
         Entry::Occupied(mut occupied_entry) => {
             if let Some(reader) = occupied_entry.get().upgrade() {
-                tracing::trace!("reusing layout reader for {}", occupied_entry.key());
+                tracing::trace!("reusing layout reader for {path}");
                 Ok(reader)
             } else {
-                tracing::trace!("creating layout reader for {}", occupied_entry.key());
-                let reader = cayenne_bloom_filter::layout_reader(vxf).map_err(|e| {
-                    DataFusionError::Execution(format!("Failed to create layout reader: {e}"))
-                })?;
+                let reader = create()?;
                 occupied_entry.insert(Arc::downgrade(&reader));
                 Ok(reader)
             }
         }
         Entry::Vacant(vacant_entry) => {
-            tracing::trace!("creating layout reader for {}", vacant_entry.key());
-            let reader = cayenne_bloom_filter::layout_reader(vxf).map_err(|e| {
-                DataFusionError::Execution(format!("Failed to create layout reader: {e}"))
-            })?;
+            let reader = create()?;
             vacant_entry.insert(Arc::downgrade(&reader));
             Ok(reader)
         }
