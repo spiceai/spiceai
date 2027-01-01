@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::engine::Engine;
@@ -58,6 +58,27 @@ fn at(value: u64) -> usize {
 fn payload(tag: u64, len: usize) -> Vec<u8> {
     let mut rng = Rng(tag.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     (0..len).map(|_| rng.next().to_le_bytes()[0]).collect()
+}
+
+#[test]
+fn power_loss_splits_an_unaligned_write_at_the_device_sector_boundary() {
+    let mut seen = BTreeSet::new();
+    for seed in 1..=16 {
+        let disk = SimDisk::default();
+        let mut file = disk.create(0, 10 * 512).expect("create simulated segment");
+        file.write_at(4600, &[0xa5; 32])
+            .expect("write across two device sectors");
+        disk.power_loss(&mut Rng(seed));
+        seen.insert(disk.durable(0)[4600..4632].to_vec());
+    }
+
+    let expected = BTreeSet::from([
+        vec![0; 32],
+        vec![0xa5; 8].into_iter().chain(vec![0; 24]).collect(),
+        vec![0; 8].into_iter().chain(vec![0xa5; 24]).collect(),
+        vec![0xa5; 32],
+    ]);
+    assert_eq!(seen, expected);
 }
 
 #[test]

@@ -99,11 +99,15 @@ impl SimDisk {
         let mut state = self.state();
         for file in state.files.values_mut() {
             for (offset, data) in std::mem::take(&mut file.pending) {
-                for (index, sector) in data.chunks(SECTOR).enumerate() {
+                let mut written = 0;
+                while written < data.len() {
+                    let at = offset + written;
+                    let chunk_len = (SECTOR - at % SECTOR).min(data.len() - written);
                     if rng.below(2) == 0 {
-                        let at = offset + index * SECTOR;
-                        file.durable[at..at + sector.len()].copy_from_slice(sector);
+                        file.durable[at..at + chunk_len]
+                            .copy_from_slice(&data[written..written + chunk_len]);
                     }
+                    written += chunk_len;
                 }
             }
         }
