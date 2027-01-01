@@ -224,6 +224,9 @@ steps:
     when: { vnext: enabled }
   - assert-log: { lacks: ['Staging OpenTelemetry profile exports of dataset', 'Staged batch [0-9]+ of staged slice'] }
     when: { vnext: disabled }
+  # Exports can be read before they are staged, so the log alone could be read too early.
+  - assert-files: { lacks-dirs: '(^|/)ingest-wal/$' }
+    when: { vnext: disabled }
   # The five rows are counted once in each dataset, and the rejected profile's
   # row in neither.
   - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: profiles }, increased-by: 5, since: before-exports, timeout: 30s }
@@ -480,6 +483,9 @@ steps:
     eventually: 30s
     when: { vnext: enabled }
   - assert-log: { lacks: ['Staging OpenTelemetry profile exports of dataset', 'Staged batch [0-9]+ of staged slice'] }
+    when: { vnext: disabled }
+  # Exports can be read before they are staged, so the log alone could be read too early.
+  - assert-files: { lacks-dirs: '(^|/)ingest-wal/$' }
     when: { vnext: disabled }
   # The last datasets' loads are over too, and no load of the script told a dataset that its
   # stored schema is behind what it is given.

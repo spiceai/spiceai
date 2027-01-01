@@ -65,6 +65,9 @@ steps:
     when: { vnext: enabled }
   - assert-log: { lacks: ["Staging OpenTelemetry log exports of dataset 'otel_logs'", 'Staged batch [0-9]+ of staged slice'] }
     when: { vnext: disabled }
+  # Exports can be read before they are staged, so the log alone could be read too early.
+  - assert-files: { lacks-dirs: '(^|/)ingest-wal/$' }
+    when: { vnext: disabled }
   - restart: {}
   - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
     expect: { rows: [['210', '210']] }
