@@ -108,3 +108,5 @@ steps:
   - http: { path: '/v1/datasets?status=true' }
     expect: { status: 200, json: [{ pointer: /0/name, equals: plain }, { pointer: /0/status, equals: Ready }, { pointer: /1/name, equals: parted }, { pointer: /1/status, equals: Ready }] }
     eventually: 20s
+  - query: SELECT count(*) AS rows, count(DISTINCT id) AS ids FROM parted
+    expect: { rows: [['1000', '1000']] }

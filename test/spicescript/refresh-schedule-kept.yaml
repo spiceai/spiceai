@@ -4,7 +4,8 @@ description: >
   A view whose first refresh fails is refreshed again at its next cron time. A
   dataset whose source gained a column while `spiced` was stopped keeps the time
   of its last refresh, so one that is overdue by its `refresh_check_interval`
-  refreshes as soon as `spiced` starts.
+  refreshes as soon as `spiced` starts, and one that is not waits for the rest
+  of it.
 sources:
   src: { kind: postgres }
   state: { kind: files }
@@ -55,3 +56,13 @@ steps:
   - query: SELECT sum(ver) AS ver, sum(extra) AS extra FROM items
     expect: { rows: [['2000', '7000']] }
     eventually: 20s
+
+  # Not overdue this time, so it waits for the rest of its interval.
+  - source-exec: { src: [ALTER TABLE items ADD COLUMN more int, "UPDATE items SET ver = 3, more = 8"] }
+  - restart: {}
+  - sleep: 5s
+  - query: SELECT sum(ver) AS ver, count(more) AS more FROM items
+    expect: { rows: [['2000', '0']] }
+  - query: SELECT sum(ver) AS ver, sum(more) AS more FROM items
+    expect: { rows: [['3000', '8000']] }
+    eventually: 45s
