@@ -652,6 +652,60 @@ mod tests {
     }
 
     #[test]
+    fn integer_sum_and_avg_require_exact_partial_sums_in_f64() {
+        let cast_arg = cast(value_col(), &value_schema(), DataType::Float64).expect("cast");
+        let sum = single_aggregate(vec![agg(
+            sum_udaf().as_ref().clone(),
+            Arc::clone(&cast_arg),
+            "sum(value)",
+        )]);
+        let avg = single_aggregate(vec![agg(
+            avg_udaf().as_ref().clone(),
+            cast_arg,
+            "avg(value)",
+        )]);
+        let bound = 1_i64 << (f64::MANTISSA_DIGITS - 1);
+        let exact = |v| Precision::Exact(ScalarValue::Int64(Some(v)));
+        let pair = |lo, hi| {
+            stats(
+                Precision::Exact(2),
+                exact(lo + hi),
+                Precision::Exact(0),
+                exact(lo),
+                exact(hi),
+            )
+        };
+
+        // At the inclusive bound every intermediate sum is exact.
+        let safe = pair(-bound, bound);
+        for exec in [&sum, &avg] {
+            assert_eq!(
+                folded_scalar(exec, &safe),
+                Some(ScalarValue::Float64(Some(0.0)))
+            );
+
+            // Cancellation leaves a small sum even when one input rounds.
+            let limit = 2 * bound;
+            for unsafe_pair in [
+                pair(-limit, limit + 1),
+                pair(-limit - 1, limit),
+                pair(-bound, bound + 1),
+                pair(-bound - 1, bound),
+            ] {
+                assert_eq!(folded_scalar(exec, &unsafe_pair), None);
+            }
+
+            let mut unknown = safe.clone();
+            unknown.column_statistics[0].min_value = Precision::Absent;
+            assert_eq!(folded_scalar(exec, &unknown), None);
+            let mut inexact = safe.clone();
+            inexact.column_statistics[0].max_value =
+                Precision::Inexact(ScalarValue::Int64(Some(bound)));
+            assert_eq!(folded_scalar(exec, &inexact), None);
+        }
+    }
+
+    #[test]
     fn avg_over_zero_non_null_rows_is_null() {
         // All rows null: COUNT(value) = 0, so AVG is SQL NULL (not a divide-by-zero).
         let stats = stats(
