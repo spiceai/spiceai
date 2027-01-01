@@ -6009,12 +6009,18 @@ impl DataAccelerator for CayenneAccelerator {
                 }
                 Ok(_) | Err(_) => None,
             };
-            if catalog
-                .drop_table(&table_name)
-                .await
-                .boxed()
-                .context(AccelerationInitializationFailedSnafu)?
-            {
+            let dropped = match catalog.drop_table(&table_name).await {
+                Err(cayenne::CatalogError::WrittenByAnotherInstance { .. }) => {
+                    Err(data_accelerator_api::RecreateAwaitsWriter {
+                        dataset: table_name.clone(),
+                        engine: "cayenne",
+                    })
+                    .boxed()
+                }
+                dropped => dropped.boxed(),
+            }
+            .context(AccelerationInitializationFailedSnafu)?;
+            if dropped {
                 tracing::info!(
                     "Dropped existing Cayenne table metadata for '{table_name}' (file_create mode)"
                 );
