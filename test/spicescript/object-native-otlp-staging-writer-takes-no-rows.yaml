@@ -19,8 +19,9 @@ description: >
   rows. All three take exports at once, and each answers an export only once
   the batch carrying it is committed, so once every export is answered each
   instance reads exactly the records acknowledged: no record lost, none
-  twice. A is then killed and starts again keeping small batches inline, with a flush due as
-  soon as one entry waits (`cayenne_inline_flush_max_bytes: '1'`), so its
+  twice. A is then killed and starts again keeping small batches inline, with
+  a flush due as soon as one entry waits
+  (`cayenne_inline_flush_max_bytes: '1'`), so its
   write buffer is behind its flushes whenever it holds an entry. C alone
   sends exports, one at a time: A's answers return C to batches that carry
   their rows once the buffer is empty, and put it back on data files when a
