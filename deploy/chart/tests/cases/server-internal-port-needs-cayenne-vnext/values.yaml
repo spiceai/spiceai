@@ -1,0 +1,11 @@
+auth:
+  apiKey:
+    existingSecret: spice-key
+cluster:
+  allowInsecureConnections: true
+spicepod:
+  name: app
+  version: v1
+  kind: Spicepod
+  runtime:
+    state: { location: 's3://bucket/state/' }

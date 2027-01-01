@@ -817,7 +817,7 @@ mod tests {
         AggregateStats::new(
             set.iter()
                 .filter_map(|(stat, value)| {
-                    let aggregate_fn = stat.aggregate_fn()?;
+                    let aggregate_fn = vortex::aggregates::stat_aggregate_fn(*stat)?;
                     let stat_dtype = stat.dtype(dtype)?;
                     let value = match value.clone() {
                         VxPrecision::Exact(value) => {

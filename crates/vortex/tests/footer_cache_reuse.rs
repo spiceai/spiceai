@@ -387,6 +387,57 @@ async fn small_file_scans_keep_one_full_file_read() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cached_layout_outlives_the_session_that_inferred_the_schema() -> anyhow::Result<()> {
+    use datafusion_datasource::file_format::FileFormat;
+    use futures::TryStreamExt;
+    use vortex_datafusion::VortexFormat;
+
+    let ids = [17, 29];
+    let values = [42, -7];
+    let (recording, ctx, _) = setup(&ids, &values).await;
+    let store = Arc::clone(&recording) as Arc<dyn ObjectStore>;
+    let files = store.list(None).try_collect::<Vec<_>>().await?;
+    assert_eq!(files.len(), 1);
+    // The next query shares the metadata cache with the schema reader, but has its own session.
+    VortexFormat::new(VortexSession::default())
+        .infer_schema(&ctx.state(), &store, &files)
+        .await?;
+    recording.clear_gets();
+    assert_exact_rows(&ctx, &ids, &values).await;
+    let gets = recording.gets();
+    assert_ne!(gets.len(), 0, "the query read nothing");
+    assert!(
+        gets.iter().all(|(_, range)| {
+            matches!(range, GetRange::Bounded(bytes) if bytes.end < files[0].size)
+        }),
+        "only data ranges should be read: {gets:?}"
+    );
+
+    let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+    cache.clear();
+    VortexFormat::new(VortexSession::default())
+        .infer_schema(&ctx.state(), &store, &files)
+        .await?;
+    let reader = VortexFormat::new(VortexSession::default());
+    recording.clear_gets();
+    let file = reader
+        .open_file(
+            &ctx.runtime_env(),
+            &store,
+            &datafusion_execution::object_store::ObjectStoreUrl::local_filesystem(),
+            &files[0],
+        )
+        .await?;
+    cache.clear();
+    assert!(recording.gets().is_empty(), "open reused the cached footer");
+    let children = file.footer().layout().children()?;
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].row_count(), 2);
+    assert_eq!(children[1].row_count(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn large_file_second_scan_reuses_the_footer() {
     let ids = (0..32_768).collect::<Vec<i64>>();
     let values = random_values(32_768, 0);

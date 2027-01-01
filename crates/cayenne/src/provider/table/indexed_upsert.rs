@@ -42,7 +42,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Weak};
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::buffer::Buffer;
 use vortex::dtype::Nullability;
 use vortex::expr::{get_item, pack, root};
@@ -606,9 +606,8 @@ impl IndexedUpsertValidation {
                     return Ok(None);
                 }
                 let mut ctx = session.create_execution_ctx();
-                let array = session
-                    .arrow()
-                    .execute_arrow(chunk, Some(&target), &mut ctx)
+                let array = chunk
+                    .execute_arrow(Some(&target), &mut ctx)
                     .map_err(external)?;
                 let decoded = RecordBatch::from(array.as_struct_opt().ok_or_else(|| {
                     internal_datafusion_err!("Indexed key verification did not return a struct")
@@ -683,7 +682,8 @@ impl IndexedUpsertValidation {
 impl IndexedUpsertValidation {
     /// Adds the incoming keys the index does not answer for, as a keyset
     /// rebuild folds them: a key with a live inline row is located there,
-    /// whatever its files hold, and an in-flight staged key counts as present.
+    /// whatever its files hold, an in-flight staged key counts as present, and a
+    /// key that is both is located in both.
     fn fold_unindexed_tiers(&self, keyset: &mut CachedPkKeyset, rows: &Rows) {
         if self.inline_keys.is_empty() && self.staged_keys.is_empty() {
             return;
@@ -691,13 +691,18 @@ impl IndexedUpsertValidation {
         for row in 0..rows.num_rows() {
             let key = rows.row(row);
             let digest = pk_digest_bytes(key.data());
-            if self.inline_keys.contains(&digest) {
-                keyset.insert(key.owned(), RowLocation::Inlined);
-            } else if self
+            let staged = self
                 .staged_keys
                 .iter()
-                .any(|keys| keys.contains_digest(digest))
-            {
+                .any(|keys| keys.contains_digest(digest));
+            if self.inline_keys.contains(&digest) {
+                let location = if staged {
+                    RowLocation::FileOrInlined
+                } else {
+                    RowLocation::Inlined
+                };
+                keyset.insert(key.owned(), location);
+            } else if staged {
                 keyset.insert_if_absent(key.owned(), RowLocation::FileUnlocated);
             }
         }

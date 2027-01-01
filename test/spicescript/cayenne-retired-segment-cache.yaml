@@ -73,7 +73,9 @@ steps:
   - query: SELECT id, v FROM events WHERE v = 13 ORDER BY id LIMIT 3
     expect: { rows: [['13', '13'], ['110', '13'], ['207', '13']] }
   - mark-metrics: read-once
-  - query: SELECT id, v FROM events WHERE v = 13 ORDER BY id LIMIT 3
-    expect: { rows: [['13', '13'], ['110', '13'], ['207', '13']] }
+  # Not the top-K query above: the sort's bound on `id` also prunes its scan,
+  # which takes cached segments of its own.
+  - query: SELECT count(*) AS n, sum(id * v) AS p FROM events WHERE v < 50
+    expect: { rows: [['6196', '909577200']] }
   - wait-metric: { name: cayenne_segment_cache_accesses, labels: { cache: shared }, increased-by: 3, since: read-once, timeout: 10s }
   - wait-metric: { name: cayenne_segment_cache_hits, labels: { cache: shared }, increased-by: 3, since: read-once, timeout: 10s }

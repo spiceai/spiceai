@@ -429,6 +429,19 @@ enum SourceRows {
     None,
 }
 
+/// Which rows of a table each node of a cluster holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ClusterRows {
+    /// Each executor holds the partitions assigned to it.
+    #[default]
+    Assigned,
+    /// Only this node's own data, such as its task history. See [`Builder::node_local`].
+    NodeLocal,
+    /// One copy every executor shares through one location. See
+    /// [`Builder::executors_share`].
+    Shared,
+}
+
 // An accelerated table consists of a federated table and a local accelerator.
 //
 // The accelerator must support inserts.
@@ -454,6 +467,7 @@ pub struct AcceleratedTable {
     replica_writer: Option<tokio::sync::watch::Receiver<Option<Arc<str>>>>,
     read_replica_of: Option<Arc<str>>,
     initial_snapshot: parking_lot::Mutex<Option<refresh::InitialSnapshot>>,
+    initial_load_record: parking_lot::Mutex<Option<InitialLoadRecord>>,
     changes_drain: std::sync::OnceLock<runtime_acceleration::change_sink::Publication>,
     zero_results_action: ZeroResultsAction,
     ready_state: ReadyState,
@@ -499,8 +513,10 @@ pub struct AcceleratedTable {
     /// Inverse of configured retention predicates, applied to
     /// `on_zero_results: use_source` fallback scans.
     fallback_retention_keep: Option<fallback_retention::FallbackRetentionKeep>,
-    /// See [`Builder::node_local`].
-    node_local: bool,
+    /// Which rows of the table each node of a cluster holds.
+    cluster_rows: ClusterRows,
+    /// Whether the table accelerates a dataset or a view.
+    kind: ComponentKind,
     /// See [`Builder::groups_appends_by`].
     append_grouping: Option<Arc<AppendGrouping>>,
     /// See [`Builder::orders_concurrent_direct_writes`].
@@ -655,8 +671,7 @@ async fn stop_refresh_when_writes_stop(
 const STOPPED_REFRESH_RELOAD_RETRY: Duration = Duration::from_secs(5);
 
 /// How often a replica checks whether the instance that writes its
-/// acceleration has loaded it, and the writer whether its initial load has
-/// completed.
+/// acceleration has loaded it, and the writer retries recording that it has.
 const SHARED_LOAD_POLL: Duration = Duration::from_secs(1);
 
 /// How often a replica repeats the same warning about following its writer's
@@ -702,6 +717,7 @@ async fn wait_for_writer_load(
     };
     let mut last_revision = if refresher.has_replica_following_indexes() {
         let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
+        refresher.await_index_replay(false);
         mark_ready();
         revision
     } else {
@@ -712,14 +728,18 @@ async fn wait_for_writer_load(
         // Only indexes layered over a deferred source can attach later; follow
         // them once that source resolves to a real provider.
         if !source_pending || !refresher.resolve_deferred_source().await {
+            refresher.await_index_replay(false);
             return;
         }
         source_pending = false;
         refresher.prepare_replica_indexes();
         if !refresher.has_replica_following_indexes() {
+            refresher.await_index_replay(false);
             return;
         }
-        catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await
+        let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
+        refresher.await_index_replay(false);
+        revision
     };
 
     // Set when a source that was pending resolves, and kept until a replay
@@ -787,15 +807,15 @@ async fn catch_up_replica_indexes(
 
 /// Record, once this instance has loaded an acceleration other instances
 /// share, that its initial load completed, so they serve the dataset from it.
+/// Records nothing once `writes` says another instance writes it.
 async fn record_initial_load(
     initial_load: Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>,
+    writes: tokio::sync::watch::Receiver<bool>,
     refresher: Arc<refresh::Refresher>,
     dataset_name: TableReference,
 ) {
-    while !refresher.initial_load_completed() {
-        tokio::time::sleep(SHARED_LOAD_POLL).await;
-    }
-    loop {
+    refresher.wait_for_initial_load().await;
+    while *writes.borrow() {
         let recorded = match initial_load.get().await {
             Ok(Some(_)) => return,
             Ok(None) => initial_load.upsert("loaded").await,
@@ -812,6 +832,41 @@ async fn record_initial_load(
                 tokio::time::sleep(SHARED_LOAD_POLL).await;
             }
         }
+    }
+}
+
+/// How long a closing table waits for its completed initial load to be recorded.
+const INITIAL_LOAD_RECORD_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The task running [`record_initial_load`]. Unlike the table's other tasks, it
+/// may finish while the table closes: a read replica of a copy does not serve the
+/// dataset until it finds the record, and only the writer can write it.
+struct InitialLoadRecord {
+    task: JoinHandle<()>,
+    writes: tokio::sync::watch::Receiver<bool>,
+    refresher: Arc<refresh::Refresher>,
+}
+
+impl InitialLoadRecord {
+    /// Waits for the record of a completed initial load, and stops the task.
+    /// Call it once the refresh has stopped, so no load completes afterwards.
+    async fn finish(mut self) {
+        let owed = self.refresher.loaded() && *self.writes.borrow();
+        if owed
+            && tokio::time::timeout(INITIAL_LOAD_RECORD_CLOSE_TIMEOUT, &mut self.task)
+                .await
+                .is_ok()
+        {
+            return;
+        }
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for InitialLoadRecord {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -926,7 +981,7 @@ pub struct Builder {
     fallback_retention_keep: Option<fallback_retention::FallbackRetentionKeep>,
     /// Where an append refresh keeps the source snapshot it last loaded.
     append_cursor_store: Option<refresh_task::append_cursor::AppendCursorStore>,
-    node_local: bool,
+    cluster_rows: ClusterRows,
     append_grouping: Option<Arc<AppendGrouping>>,
     concurrent_direct_writes: bool,
     source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -1001,7 +1056,7 @@ impl Builder {
             data_update_publisher: None,
             fallback_retention_keep: None,
             append_cursor_store: None,
-            node_local: false,
+            cluster_rows: ClusterRows::Assigned,
             append_grouping: None,
             concurrent_direct_writes: false,
             source_contract: None,
@@ -1157,7 +1212,17 @@ impl Builder {
     /// Marks the table as holding only this node's own data, such as its task history.
     /// A cluster scheduler reads such a table itself; executors do not have its rows.
     pub fn node_local(&mut self) -> &mut Self {
-        self.node_local = true;
+        self.cluster_rows = ClusterRows::NodeLocal;
+        self
+    }
+
+    /// Marks the acceleration as one a cluster's executors share through one
+    /// location (`DataAccelerator::executors_share`): each executor serves any
+    /// of its partitions from the shared copy, so a scheduler reads each
+    /// partition with a filter for it, and an executor's assigned partitions
+    /// only route reads to it rather than decide what it loads.
+    pub fn executors_share(&mut self) -> &mut Self {
+        self.cluster_rows = ClusterRows::Shared;
         self
     }
 
@@ -1709,6 +1774,7 @@ impl Builder {
             refresher.synchronize_with(
                 synchronize_with
                     .clone()
+                    .with_child_refresh(Arc::clone(&refresh_params), self.io_runtime.clone())
                     .with_engine_type_rewrites(self.engine_type_rewrites),
             );
         }
@@ -1872,8 +1938,10 @@ impl Builder {
             }
             handlers.push(refresh_handle);
         }
+        let mut initial_load_record = None;
         match &self.shared {
             Some(SharedAcceleration::Replica { initial_load, .. }) => {
+                refresher.await_index_replay(true);
                 handlers.push(tokio::spawn(wait_for_writer_load(
                     Arc::clone(initial_load),
                     Arc::clone(&refresher),
@@ -1882,12 +1950,21 @@ impl Builder {
                     kind,
                 )));
             }
-            Some(SharedAcceleration::Writer { initial_load, .. }) => {
-                handlers.push(tokio::spawn(record_initial_load(
-                    Arc::clone(initial_load),
-                    Arc::clone(&refresher),
-                    self.dataset_name.clone(),
-                )));
+            Some(SharedAcceleration::Writer {
+                initial_load,
+                writes,
+                ..
+            }) => {
+                initial_load_record = Some(InitialLoadRecord {
+                    task: tokio::spawn(record_initial_load(
+                        Arc::clone(initial_load),
+                        writes.clone(),
+                        Arc::clone(&refresher),
+                        self.dataset_name.clone(),
+                    )),
+                    writes: writes.clone(),
+                    refresher: Arc::clone(&refresher),
+                });
             }
             Some(SharedAcceleration::ReadReplica { .. }) | None => {}
         }
@@ -2089,6 +2166,7 @@ impl Builder {
                 _ => None,
             },
             initial_snapshot: parking_lot::Mutex::new(initial_snapshot),
+            initial_load_record: parking_lot::Mutex::new(initial_load_record),
             changes_drain: std::sync::OnceLock::new(),
             zero_results_action: self.zero_results_action,
             ready_state: self.ready_state,
@@ -2113,7 +2191,8 @@ impl Builder {
             cluster_role: self.cluster_role,
             user_facing_schema: self.user_facing_schema,
             fallback_retention_keep,
-            node_local: self.node_local,
+            cluster_rows: self.cluster_rows,
+            kind,
             append_grouping: self.append_grouping,
             concurrent_direct_writes: self.concurrent_direct_writes,
             source_contract: self.source_contract,
@@ -2198,7 +2277,21 @@ impl AcceleratedTable {
     /// Whether the table holds only this node's own data. See [`Builder::node_local`].
     #[must_use]
     pub fn is_node_local(&self) -> bool {
-        self.node_local
+        self.cluster_rows == ClusterRows::NodeLocal
+    }
+
+    /// Whether a cluster's executors share this acceleration. See
+    /// [`Builder::executors_share`].
+    #[must_use]
+    pub fn executors_share(&self) -> bool {
+        self.cluster_rows == ClusterRows::Shared
+    }
+
+    /// Whether the table accelerates a view rather than a dataset, so its
+    /// status is reported as the view's.
+    #[must_use]
+    pub fn serves_view(&self) -> bool {
+        self.kind == ComponentKind::View
     }
 
     /// Fence new cache work, stop producers, and drain accepted work before
@@ -2227,6 +2320,7 @@ impl AcceleratedTable {
                     handler.abort();
                 }
                 let initial_snapshot = self.initial_snapshot.lock().take();
+                let initial_load_record = self.initial_load_record.lock().take();
                 let dataset = self.dataset_name.clone();
                 let synchronized = (self.refresh_mode == RefreshMode::Caching)
                     .then(|| self.synchronized_with.clone())
@@ -2247,6 +2341,9 @@ impl AcceleratedTable {
                                 "Failed to stop change ingestion for dataset '{dataset}': {error}"
                             )));
                         }
+                    }
+                    if let Some(record) = initial_load_record {
+                        record.finish().await;
                     }
                     // A save can outlive its refresh runner. The replacement must
                     // see its commit before deciding which rows to append.
@@ -2519,6 +2616,13 @@ impl AcceleratedTable {
         self.read_replica_of.as_ref()
     }
 
+    /// Whether this table takes this instance's writes to an acceleration shared through
+    /// one location, which one built as a replica never does. `None` if it is not shared.
+    #[must_use]
+    pub fn takes_shared_writes(&self) -> Option<bool> {
+        self.shared_writes.as_ref().map(|writes| *writes.borrow())
+    }
+
     fn refuse_read_replica_refresh(&self) -> Result<()> {
         if let Some(recorded_address) = &self.read_replica_of {
             return Err(Error::RefreshOnReadReplica {
@@ -2620,6 +2724,17 @@ impl AcceleratedTable {
         }
     }
 
+    /// The error a search would fail with: that of a scan, or, on an instance that
+    /// joined the writer, until its search indexes hold the rows a scan returns.
+    #[must_use]
+    pub fn search_not_ready_error(&self) -> Option<DataFusionError> {
+        self.not_ready_error().or_else(|| {
+            self.refresher()
+                .search_indexes_behind()
+                .then(|| self.acceleration_not_ready_error())
+        })
+    }
+
     fn acceleration_not_ready_error(&self) -> DataFusionError {
         DataFusionError::External(SpiceExternalError::acceleration_not_ready(
             self.dataset_name.to_string(),
@@ -2677,7 +2792,7 @@ impl AcceleratedTable {
     #[must_use]
     pub fn scheduler_write_refusal(&self, operation: &str) -> Option<String> {
         (self.is_accelerator_only()
-            && !self.node_local
+            && !self.is_node_local()
             && matches!(self.cluster_role, Some(ClusterRole::Scheduler)))
         .then(|| {
             format!(
@@ -3581,12 +3696,19 @@ impl TableLayer for AcceleratedTable {
         let mut superseded = None;
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => {
-                // Writes go only to the accelerator: its source discards them (`sink`).
-                // The accelerator counts the rows the statement does not keep into
-                // the session it runs on; they are recorded once the write completes.
+                // Planning an INSERT (including EXPLAIN) must leave readiness to the
+                // initial refresh. Sources with no data to load start ready at registration.
+                // Attaching a counter clones the session and its function registries.
+                // A keyless append cannot supersede any rows.
                 let counting = state
                     .as_any()
                     .downcast_ref::<datafusion::execution::SessionState>()
+                    .filter(|_| {
+                        overwrite != InsertOp::Append
+                            || !data_accelerator_api::hooks::append_keeps_duplicates(
+                                self.accelerator.as_ref(),
+                            )
+                    })
                     .map(|state| {
                         let rows = Arc::new(util::session_state::SupersededRows::default());
                         superseded = Some(Arc::clone(&rows));
@@ -3596,12 +3718,9 @@ impl TableLayer for AcceleratedTable {
                     Some(counting) => counting,
                     None => state,
                 };
-                let accelerated_insert_plan = self
-                    .accelerator
+                self.accelerator
                     .insert_into(session, input, overwrite)
-                    .await?;
-                self.refresher().set_initial_load_completed(true);
-                accelerated_insert_plan
+                    .await?
             }
             WriteMode::WriteThrough => {
                 // Writes go to the federated source synchronously. The acceleration
@@ -4209,6 +4328,8 @@ impl Retention {
 mod construction_tests;
 #[cfg(test)]
 mod drain_tests;
+#[cfg(test)]
+mod replica_index_tests;
 
 #[cfg(test)]
 mod replica_refresh_message_tests {
