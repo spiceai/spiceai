@@ -27,8 +27,9 @@ use arrow_schema::{DataType, Schema};
 use datafusion_common::stats::Precision;
 use datafusion_common::{ColumnStatistics, ScalarValue, Statistics};
 use vortex::VortexSessionDefault;
+use vortex::aggregates::stat_aggregate_fn;
 use vortex::array::stats::StatsSet;
-use vortex::arrow::{ArrowSession, ToArrowDatum};
+use vortex::arrow::{ArrowSession, ArrowSessionExt, ToArrowDatum};
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::{DType, DecimalDType, Nullability, i256 as VortexI256};
 use vortex::error::VortexResult;
@@ -807,10 +808,9 @@ pub fn deserialize_file_statistics(bytes: &[u8], schema: &Schema) -> VortexResul
 static STATISTICS_SESSION: LazyLock<vortex_session::VortexSession> =
     LazyLock::new(vortex_session::VortexSession::default);
 
-/// The Arrow/Vortex type conversions statistics use: the same default session
-/// the Vortex writer converts a table's schema with, so a statistics blob is typed
-/// like the file it describes.
-pub(crate) static ARROW_SESSION: LazyLock<ArrowSession> = LazyLock::new(ArrowSession::default);
+/// Use the same extension types for Arrow conversions and statistics decoding.
+pub(crate) static ARROW_SESSION: LazyLock<ArrowSession> =
+    LazyLock::new(|| STATISTICS_SESSION.arrow().clone());
 
 /// Convert an Arrow [`Schema`] to a Vortex struct [`DType`].
 ///
@@ -879,7 +879,7 @@ fn aggregate_stats_from_stats_set(stats: &StatsSet, dtype: &DType) -> AggregateS
         stats
             .iter()
             .filter_map(|(stat, value)| {
-                let aggregate_fn = stat.aggregate_fn()?;
+                let aggregate_fn = stat_aggregate_fn(*stat)?;
                 let stat_dtype = stat.dtype(dtype)?;
                 let value = value
                     .clone()
@@ -1030,7 +1030,6 @@ mod tests {
             ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
         };
         use vortex::array::stream::ArrayStreamAdapter;
-        use vortex::arrow::ArrowSessionExt;
         use vortex::buffer::ByteBufferMut;
         use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
 
@@ -1070,7 +1069,7 @@ mod tests {
         let mut file = ByteBufferMut::empty();
         session
             .write_options()
-            .with_additional_file_statistics(Stat::Sum.aggregate_fn().into_iter().collect())
+            .with_additional_file_statistics(stat_aggregate_fn(Stat::Sum).into_iter().collect())
             .write(
                 &mut file,
                 ArrayStreamAdapter::new(dtype, futures::stream::iter([chunk])),
