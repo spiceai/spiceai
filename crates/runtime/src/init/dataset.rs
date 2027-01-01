@@ -7167,7 +7167,6 @@ mod tests {
             enabled: true,
             engine: Some("cayenne".into()),
             mode: Some(spicepod::acceleration::Mode::File),
-            refresh_mode: Some(spicepod::acceleration::RefreshMode::Append),
             ..Default::default()
         });
         let mut app = app::AppBuilder::new("otlp_replica")
