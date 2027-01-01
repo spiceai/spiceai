@@ -232,6 +232,8 @@ A throughput test replicates a benchmark test, but runs with multiple concurrent
 
 A throughput test has no `--duration`: its throughput metric is computed from a fixed number of runs. Use a load test to run for a time.
 
+A throughput test exits with an error, and names the queries, when a query fails in either phase.
+
 A throughput test can specify both `--validate` and `--metrics`, but the effects of these options are ignored. Throughput tests disable snapshotting functionality, and do not support data validation.
 
 `testoperator run throughput [OPTIONS]`
@@ -259,6 +261,9 @@ A load test replicates a throughput test, but instead of running for a set numbe
 - `--duration <SECONDS>`: The duration of the load test to run in seconds (default: 60).
 - `--run-until-stopped`: Continue the load phase until manually interrupted (Ctrl+C). Warm-up and baseline still use `--duration` to size their runs.
 - `--mark-query-failed-if-exceeds <DURATION>`: Mark queries as failed if they exceed this duration threshold (e.g., "500ms", "2s"). Useful for identifying slow queries that should be treated as failures in metrics.
+- `--no-error`: Report failed queries and slower 99th percentiles without failing the run.
+
+A load test exits with an error when a query fails in the baseline or the load phase, when three or more queries have a 99th percentile more than 10% above their baseline, or when one is more than 20% above it.
 
 A load test will match the specified duration as a best-effort. A load test will never be shorter than the specified duration, but can be longer than the specified duration if there are running queries when the end duration is passed. For example, a `--duration 10` is specified but a query that takes 60 seconds runs. The load test will end after the query finishes, taking 60 seconds instead of 10.
 

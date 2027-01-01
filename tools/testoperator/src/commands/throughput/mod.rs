@@ -101,6 +101,7 @@ async fn run_inner(
         .start()?;
 
     let test = baseline_test.wait().await?;
+    let baseline_failures = test.failed_queries();
     let spiced_instance = test.end()?;
     let memory_token = CancellationToken::new();
     // Process-memory watching only applies to the local-spawn path. See
@@ -151,6 +152,7 @@ async fn run_inner(
             return Err(e);
         }
     };
+    let throughput_failures = test.failed_queries();
     let throughput_metric = test.get_throughput_metric(args.scale_factor.unwrap_or(1.0))?;
     let metrics: QueryMetrics<_, ThroughputMetrics> = test
         .collect(TestType::Throughput)?
@@ -169,7 +171,7 @@ async fn run_inner(
         Some((max_memory, _)) => metrics.with_memory_usage(max_memory),
         None => metrics,
     };
-    metrics.show_run(None)?; // no additional test pass logic applies
+    metrics.show_run(None)?;
     let health_report = health_monitor.stop().await;
     spiced_instance.stop()?;
 
@@ -177,6 +179,16 @@ async fn run_inner(
 
     if let Some(message) = health_report.failure_message() {
         eprintln!("Warning: {message}");
+    }
+
+    if let Some(message) = super::failed_queries_message(
+        "Throughput",
+        &[
+            ("baseline", baseline_failures),
+            ("throughput", throughput_failures),
+        ],
+    ) {
+        return Err(anyhow::anyhow!(message));
     }
 
     println!(
