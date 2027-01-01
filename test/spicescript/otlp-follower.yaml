@@ -1,0 +1,149 @@
+name: otlp-follower
+duration: 9s
+description: >
+  A running replica and a replica started after SIGKILL both read the
+  complete set of acknowledged log bodies while the writer lease is pending.
+sources:
+  state: { kind: files, shared: true }
+variants:
+  writer:
+    env:
+      SPICE_TEST_STAGED_INGEST_HOOK: enabled
+      SPICE_TEST_STAGED_BATCH_PAUSE: 'before_publish:2:90'
+      SPICED_LOG: 'info,runtime::otlp_staging=debug'
+  live: {}
+  cold: {}
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-follower
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+    caching:
+      sql_results: { enabled: true, item_ttl: 10m }
+      search_results: { enabled: true, item_ttl: 10m }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      full_text_search:
+        enabled: true
+      columns:
+        - name: timestamp
+        - name: service_name
+        - name: severity_text
+        - name: body
+          full_text_search:
+            enabled: true
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - start: {}
+    only: writer
+  - background: { id: seed, otlp-logs: { exports: 1, records: 2 } }
+    only: writer
+  - stop-background: seed
+    only: writer
+  - start: {}
+    only: live
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['writer/seed/1/0'], ['writer/seed/1/1']] }
+    only: live
+    eventually: 5s
+  - &search
+    query: SELECT body FROM text_search(otel_logs, 'seed OR held OR last') ORDER BY body
+    expect: { rows: [['writer/seed/1/0'], ['writer/seed/1/1']] }
+    only: live
+    eventually: 5s
+  - http: { path: /v1/search, method: POST, headers: { Content-Type: application/json }, body: '{"datasets":["otel_logs"],"text":"writer","limit":10}' }
+    expect:
+      status: 200
+      headers: { search-results-cache-status: MISS }
+      json:
+        - { pointer: /results, type: array, length: 2 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/seed/1/0', count: 1 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/seed/1/1', count: 1 }
+    only: live
+  - mark-metrics: before-search-cache
+    only: live
+  - *search
+  - wait-metric: { name: results_cache_hits, increased-at-most: 0, since: before-search-cache }
+    only: live
+  - &lateral
+    http: { method: POST, path: /v1/sql, body: "SELECT s.body FROM (VALUES ('seed OR held')) AS q(term) CROSS JOIN LATERAL text_search(otel_logs, q.term) s ORDER BY s.body" }
+    expect:
+      status: 200
+      lacks-headers: [results-cache-status]
+      json:
+        - { pointer: '', type: array, length: 2 }
+        - { pointer: /0/body, equals: 'writer/seed/1/0' }
+        - { pointer: /1/body, equals: 'writer/seed/1/1' }
+    only: live
+  - *lateral
+  - background: { id: held, otlp-logs: { exports: 1, records: 2 } }
+    only: writer
+  - stop-background: held
+    only: writer
+  - assert-log: { contains: "Holding the commit of batch 2 of staged slice '[^']+' to dataset 'otel_logs' at before_publish" }
+    only: writer
+    eventually: 5s
+  - &all
+    query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1'], ['writer/seed/1/0'], ['writer/seed/1/1']] }
+    protocols: [flight, http]
+    only: writer
+  - query: SELECT count(*) FROM otel_logs
+    expect: { rows: [[4]] }
+    only: live
+  - <<: *all
+    only: live
+  - query: SELECT body FROM text_search(otel_logs, 'seed OR held OR last') ORDER BY body
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1'], ['writer/seed/1/0'], ['writer/seed/1/1']] }
+    protocols: [flight, http]
+    only: live
+  - http: { path: /v1/search, method: POST, headers: { Content-Type: application/json }, body: '{"datasets":["otel_logs"],"text":"writer","limit":10}' }
+    expect:
+      status: 200
+      headers: { search-results-cache-status: MISS }
+      json:
+        - { pointer: /results, type: array, length: 4 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/seed/1/0', count: 1 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/seed/1/1', count: 1 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/held/1/0', count: 1 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/held/1/1', count: 1 }
+    only: live
+  - <<: *lateral
+    expect:
+      status: 200
+      lacks-headers: [results-cache-status]
+      json:
+        - { pointer: '', type: array, length: 4 }
+        - { pointer: /0/body, equals: 'writer/held/1/0' }
+        - { pointer: /1/body, equals: 'writer/held/1/1' }
+        - { pointer: /2/body, equals: 'writer/seed/1/0' }
+        - { pointer: /3/body, equals: 'writer/seed/1/1' }
+  # No follower reads this third export until after the crash.
+  - background: { id: last, otlp-logs: { exports: 1, records: 2 } }
+    only: writer
+  - stop-background: last
+    only: writer
+  - kill-spiced: {}
+    only: writer
+  - &after
+    <<: *all
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1'], ['writer/last/1/0'], ['writer/last/1/1'], ['writer/seed/1/0'], ['writer/seed/1/1']] }
+    only: live
+  - start: { ready-timeout: 10s }
+    only: cold
+  - <<: *after
+    only: cold
+  - <<: *after
+    query: SELECT body FROM text_search(otel_logs, 'seed OR held OR last') ORDER BY body
+  - <<: *after
+    query: SELECT body FROM text_search(otel_logs, 'seed OR held OR last') ORDER BY body
+    only: cold

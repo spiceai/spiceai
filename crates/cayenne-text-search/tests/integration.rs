@@ -19,11 +19,39 @@ limitations under the License.
     reason = "fixture helpers report the operation that failed"
 )]
 
+use cayenne_text_search::analyzer::Analyzer;
 use cayenne_text_search::{
     FullTextColumn, Header, IndexedFile, IndexedRow, Token, encode_run, object_path,
 };
 use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
 use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer, TokenStream};
+
+#[test]
+fn analyzers_produce_the_expected_terms() {
+    let hash = "0123456789abcdef".repeat(4);
+    let text = format!("ORDERS café 東京 K9 İD {hash}");
+    let terms = |mut analyzer: TextAnalyzer| {
+        let mut terms = Vec::new();
+        analyzer.token_stream(&text).process(&mut |token| {
+            terms.push(token.text.clone());
+        });
+        terms
+    };
+
+    let english = tantivy::tokenizer::TokenizerManager::default()
+        .get("en_stem")
+        .expect("Tantivy provides the English stemmer");
+    assert_eq!(terms(Analyzer::English.build()), terms(english));
+    assert_eq!(
+        terms(Analyzer::Standard.build()),
+        ["orders", "café", "東京", "k9", "i\u{307}d", &hash]
+    );
+    // Searchbench splits lowercase text on `[^a-z0-9]+` with DuckDB's Unicode lowercase.
+    assert_eq!(
+        terms(Analyzer::Ascii.build()),
+        ["orders", "caf", "k9", "id", &hash]
+    );
+}
 
 #[tokio::test]
 async fn analyzed_run_can_be_read_by_object_store_range() {

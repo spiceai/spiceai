@@ -60,9 +60,10 @@ steps:
   # record, at once.
   - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
     expect: { rows: [['210', '210']] }
-  - assert-log: { contains: "Staging OpenTelemetry log exports of dataset 'otel_logs' as slice 'otlp-" }
+  - assert-log: { contains: "Staged batch 1 of staged slice 'otlp-[^']+' of dataset 'otel_logs', records 1 to \\d+ of its ingest log" }
+    eventually: 30s
     when: { vnext: enabled }
-  - assert-log: { lacks: "Staging OpenTelemetry log exports of dataset 'otel_logs'" }
+  - assert-log: { lacks: ["Staging OpenTelemetry log exports of dataset 'otel_logs'", 'Staged batch \d+ of staged slice'] }
     when: { vnext: disabled }
   - restart: {}
   - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs

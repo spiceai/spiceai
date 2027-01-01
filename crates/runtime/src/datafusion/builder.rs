@@ -45,7 +45,7 @@ use datafusion::{
     catalog::{CatalogProvider, MemoryCatalogProvider},
     execution::{
         DiskManager, FunctionRegistry, SessionStateBuilder,
-        disk_manager::{DEFAULT_MAX_TEMP_DIRECTORY_SIZE, DiskManagerMode},
+        disk_manager::DiskManagerMode,
         object_store::ObjectStoreRegistry,
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
     },
@@ -1230,7 +1230,7 @@ impl DataFusionBuilder {
             ddl_enabled_catalogs,
             ddl_extension_store,
             datafusion_ref,
-            state_location_check: None,
+            state_location_check: Arc::default(),
             caching,
             plans_generation: TokioRwLock::new(0),
             federated_templates: super::federated_template::FederatedTemplates::default(),
@@ -1716,9 +1716,9 @@ pub(crate) fn spill_codec(compression: SpiceSpillCompression) -> SpillCompressio
 }
 
 // Leave a fifth of the space available at startup for other writers, including
-// the dataset itself when it shares the volume. Never raise DataFusion's limit.
+// the dataset itself when it shares the volume.
 fn spill_limit(available: u64) -> u64 {
-    DEFAULT_MAX_TEMP_DIRECTORY_SIZE.min(available - available.div_ceil(5))
+    available - available.div_ceil(5)
 }
 
 fn spill_path(directory: Option<&str>) -> std::path::PathBuf {
@@ -2192,6 +2192,12 @@ mod tests {
         name.starts_with("cayenne_") && name != CAYENNE_JSON_KEY_REWRITE
     }
 
+    const CAYENNE_PROVEN_CONJUNCT_REMOVAL: &str = "CayenneProvenConjunctRemoval";
+
+    fn is_selectable_cayenne_physical_rule(name: &str) -> bool {
+        name.starts_with("Cayenne") && name != CAYENNE_PROVEN_CONJUNCT_REMOVAL
+    }
+
     use arrow::datatypes::{DataType, Field, Schema};
     use cayenne::logical_optimizer::PROPAGATED_FILTER_ALIAS_PREFIX;
     use cayenne::optimizer_rules::CayenneOptimizerConfig;
@@ -2618,12 +2624,14 @@ mod tests {
     }
 
     #[test]
-    fn spill_limit_leaves_headroom_and_never_raises_the_default() {
+    fn spill_limit_leaves_a_fifth_of_available_space() {
         assert_eq!(super::spill_limit(0), 0);
         assert_eq!(super::spill_limit(2 * 1024 * 1024 * 1024), 1_717_986_918);
+        let tib = 1024_u64.pow(4);
+        assert_eq!(super::spill_limit(2 * tib), 1_759_218_604_441);
         assert_eq!(
             super::spill_limit(u64::MAX),
-            super::DEFAULT_MAX_TEMP_DIRECTORY_SIZE
+            u64::MAX - u64::MAX.div_ceil(5)
         );
     }
 
@@ -4448,7 +4456,7 @@ mod tests {
             .physical_optimizers()
             .iter()
             .map(|r| r.name())
-            .filter(|name| name.starts_with("Cayenne"))
+            .filter(|name| is_selectable_cayenne_physical_rule(name))
             .collect();
 
         assert_eq!(
@@ -4582,8 +4590,15 @@ mod tests {
             !state
                 .physical_optimizers()
                 .iter()
-                .any(|r| r.name().starts_with("Cayenne")),
+                .any(|r| is_selectable_cayenne_physical_rule(r.name())),
             "No Cayenne physical optimizer rules should be registered when rule selection is none"
+        );
+        assert!(
+            state
+                .physical_optimizers()
+                .iter()
+                .any(|r| r.name() == CAYENNE_PROVEN_CONJUNCT_REMOVAL),
+            "The Cayenne engine installs the proven conjunct removal whatever rules are selected"
         );
     }
 
@@ -5294,7 +5309,7 @@ mod tests {
             .physical_optimizers()
             .iter()
             .map(|rule| rule.name().to_string())
-            .filter(|rule_name| rule_name.starts_with("Cayenne"))
+            .filter(|rule_name| is_selectable_cayenne_physical_rule(rule_name))
             .collect();
 
         (logical_rule_names, physical_rule_names)

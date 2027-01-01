@@ -5,7 +5,6 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -117,8 +116,6 @@ pub(super) struct StagedObjectWrite {
     /// Where a staged small file's bytes are counted, and how many it holds.
     budget: StagingBudget,
     reserved: usize,
-    /// Compressed bytes accepted by [`VortexWrite::write_all`] so far.
-    bytes_written: Option<Arc<AtomicU64>>,
 }
 
 impl StagedObjectWrite {
@@ -144,7 +141,6 @@ impl StagedObjectWrite {
             hash: StreamingHash128::new(),
             budget: StagingBudget::default(),
             reserved: 0,
-            bytes_written: None,
         })
     }
 
@@ -152,12 +148,6 @@ impl StagedObjectWrite {
     /// with the other files of the same write.
     pub(super) fn with_staging_budget(mut self, budget: StagingBudget) -> Self {
         self.budget = budget;
-        self
-    }
-
-    /// Reports accepted output bytes into `bytes_written` as Vortex writes segments.
-    pub(super) fn with_bytes_written(mut self, bytes_written: Arc<AtomicU64>) -> Self {
-        self.bytes_written = Some(bytes_written);
         self
     }
 
@@ -244,9 +234,6 @@ impl VortexWrite for StagedObjectWrite {
             }
             UploadState::Multipart(parts) => parts.write(buffer.as_slice()).await?,
             UploadState::Finished => return Err(finished(&self.location)),
-        }
-        if let Some(counter) = &self.bytes_written {
-            counter.fetch_add(buffer.as_slice().len() as u64, Ordering::Relaxed);
         }
         Ok(buffer)
     }

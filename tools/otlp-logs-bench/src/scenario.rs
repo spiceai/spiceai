@@ -65,6 +65,7 @@ const INGEST_TENANT_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
 const QUERY_TENANT_SALT: u64 = 0xbf58_476d_1ce4_e5b9;
 const FRESHNESS_TENANT_SALT: u64 = 0x94d0_49bb_1331_11eb;
 const SEARCH_PROBE_TENANT_SALT: u64 = 0xd6e8_feb8_6659_fd93;
+const BLOCK_SALT: u64 = 0xa076_1d64_78bd_642f;
 
 /// Query families, in the order metrics and summaries list them. `search` runs only with
 /// `--search-table`.
@@ -102,6 +103,8 @@ impl TenantDistribution {
 struct TenantPool {
     column: String,
     distribution: TenantDistribution,
+    blocks: usize,
+    tenants: usize,
     names: Vec<String>,
     zipf_cdf: Vec<f64>,
 }
@@ -114,6 +117,9 @@ struct TenantScope<'a> {
 
 impl TenantPool {
     fn from_args(args: &ScenarioArgs) -> Result<Option<Self>> {
+        if args.tenant_blocks == 0 {
+            anyhow::bail!("--tenant-blocks must be at least 1");
+        }
         if args.tenants == 0 {
             return Ok(None);
         }
@@ -121,10 +127,14 @@ impl TenantPool {
         if col != "scope_name" {
             anyhow::bail!("Unsupported --tenant-column '{col}'; supported values: scope_name");
         }
-        let width = args.tenants.to_string().len().max(2);
-        let names: Vec<String> = (1..=args.tenants)
-            .map(|i| format!("tenant-{i:0width$}"))
-            .collect();
+        let total = args
+            .tenants
+            .checked_mul(args.tenant_blocks)
+            .context("--tenants × --tenant-blocks is too large")?;
+        let width = total.to_string().len().max(2);
+        let names: Vec<String> = (1..=total).map(|i| format!("tenant-{i:0width$}")).collect();
+        // With one Zipf distribution across all blocks, the busiest tenant's
+        // volume would grow as we scale traffic and tenant count together.
         let mut zipf_cdf = Vec::with_capacity(args.tenants);
         let mut sum = 0.0f64;
         for rank in 1..=args.tenants {
@@ -145,6 +155,8 @@ impl TenantPool {
         Ok(Some(Self {
             column: col.to_string(),
             distribution: args.tenant_distribution,
+            blocks: args.tenant_blocks,
+            tenants: args.tenants,
             names,
             zipf_cdf,
         }))
@@ -161,11 +173,17 @@ impl TenantPool {
             TenantDistribution::Zipf => {
                 #[expect(clippy::cast_precision_loss, reason = "53-bit uniform mantissa")]
                 let u = ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-                let idx = self
+                let rank = self
                     .zipf_cdf
                     .partition_point(|&c| c <= u)
-                    .min(self.names.len() - 1);
-                &self.names[idx]
+                    .min(self.tenants - 1);
+                #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
+                let block = if self.blocks > 1 {
+                    (splitmix64(h ^ BLOCK_SALT) % self.blocks as u64) as usize
+                } else {
+                    0
+                };
+                &self.names[block * self.tenants + rank]
             }
         }
     }
@@ -465,9 +483,15 @@ pub struct ScenarioArgs {
     #[arg(long, default_value_t = false)]
     pub synthetic_fallback: bool,
 
-    /// Number of simulated tenants (`0` disables multi-tenant scoping).
+    /// Number of simulated tenants per block (`0` disables multi-tenant scoping).
     #[arg(long, env = "SCENARIO_TENANTS", default_value_t = 0)]
     pub tenants: usize,
+
+    /// Number of independent copies of the `--tenants` population. Tenant IDs span
+    /// `tenants × blocks`. Each block gets an equal share of traffic with the same
+    /// distribution, so the largest tenant's volume stays fixed as traffic scales with blocks.
+    #[arg(long, env = "TENANT_BLOCKS", default_value_t = 1)]
+    pub tenant_blocks: usize,
 
     /// `otel_logs` column used to carry tenant identity when `--tenants > 0`.
     #[arg(long, env = "SCENARIO_TENANT_COLUMN", default_value = "scope_name")]
@@ -592,6 +616,7 @@ struct Headline {
     unit_cores: f64,
     unit_memory_gib: f64,
     tenants: usize,
+    tenant_blocks: usize,
     #[serde(skip_serializing_if = "String::is_empty")]
     tenant_column: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -4390,7 +4415,8 @@ async fn run_benchmark(
         units: cfg.args.units,
         unit_cores: cfg.args.unit_cores,
         unit_memory_gib: cfg.args.unit_memory_gib,
-        tenants: cfg.args.tenants,
+        tenants: cfg.tenant_pool.as_ref().map_or(0, |p| p.names.len()),
+        tenant_blocks: cfg.args.tenant_blocks,
         tenant_column,
         tenant_distribution,
         cross_tenant_leaks: metrics.total_cross_tenant_leaks(),
@@ -7170,6 +7196,7 @@ mod tests {
             ring_mib: 16,
             synthetic_fallback: false,
             tenants: 0,
+            tenant_blocks: 1,
             tenant_column: "scope_name".to_string(),
             tenant_distribution: TenantDistribution::Zipf,
         };
@@ -8469,6 +8496,70 @@ mod tests {
     }
 
     #[test]
+    fn tenant_pool_single_block_preserves_picks() -> Result<()> {
+        let mut args = base_scenario_config(String::new(), String::new(), 1, 1).args;
+        args.tenants = 32;
+        let zipf = TenantPool::from_args(&args)?.context("zipf pool")?;
+        args.tenant_distribution = TenantDistribution::Uniform;
+        let uniform = TenantPool::from_args(&args)?.context("uniform pool")?;
+
+        for (seq, salt, zipf_name, uniform_name) in [
+            (0, INGEST_TENANT_SALT, "tenant-03", "tenant-21"),
+            (42, QUERY_TENANT_SALT, "tenant-29", "tenant-22"),
+            (1, FRESHNESS_TENANT_SALT, "tenant-01", "tenant-27"),
+            (u64::MAX, SEARCH_PROBE_TENANT_SALT, "tenant-06", "tenant-32"),
+        ] {
+            assert_eq!(zipf.pick(seq, salt), zipf_name);
+            assert_eq!(uniform.pick(seq, salt), uniform_name);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_pool_rejects_zero_blocks() -> Result<()> {
+        let args = ScenarioArgs::try_parse_from(["scenario", "--tenant-blocks", "0"])?;
+        let err = TenantPool::from_args(&args).expect_err("zero blocks must be rejected");
+        assert_eq!(err.to_string(), "--tenant-blocks must be at least 1");
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_pool_splits_traffic_evenly_with_zipf_skew_in_each_block() -> Result<()> {
+        let mut args = base_scenario_config(String::new(), String::new(), 1, 1).args;
+        args.tenants = 32;
+        let single = TenantPool::from_args(&args)?.context("single block")?;
+        args.tenant_blocks = 3;
+        let blocked = TenantPool::from_args(&args)?.context("three blocks")?;
+
+        let mut counts = HashMap::new();
+        let mut single_top = 0u32;
+        for seq in 0..300_000 {
+            *counts
+                .entry(blocked.pick(seq, INGEST_TENANT_SALT))
+                .or_insert(0u32) += 1;
+            single_top += u32::from(single.pick(seq, INGEST_TENANT_SALT) == "tenant-01");
+        }
+        assert_eq!(counts.len(), 96);
+        let single_share = f64::from(single_top) / 300_000.0;
+        for first in [1, 33, 65] {
+            let total: u32 = (first..first + 32)
+                .map(|id| counts[format!("tenant-{id:02}").as_str()])
+                .sum();
+            assert!(
+                (98_000..=102_000).contains(&total),
+                "block starting at {first} got {total} picks"
+            );
+            let top = counts[format!("tenant-{first:02}").as_str()];
+            let share = f64::from(top) / f64::from(total);
+            assert!(
+                (share - single_share).abs() < 0.005,
+                "tenant {first} share {share} vs {single_share}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tenant_pool_zipf_and_uniform_and_column_validation() -> Result<()> {
         let mut cfg = base_scenario_config(
             "127.0.0.1:1".to_string(),
@@ -8556,7 +8647,8 @@ mod tests {
     async fn scenario_e2e_multi_tenant_scoping() -> Result<()> {
         let srv = start_mock_servers(true, 0).await?;
         let mut cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 2);
-        cfg.args.tenants = 8;
+        cfg.args.tenants = 32;
+        cfg.args.tenant_blocks = 4;
         cfg.args.tenant_column = "scope_name".to_string();
         cfg.args.tenant_distribution = TenantDistribution::Zipf;
         cfg.args.query_qps = 20.0;
@@ -8567,7 +8659,8 @@ mod tests {
         srv.grpc_handle.abort();
         srv.http_handle.abort();
 
-        assert_eq!(headline.tenants, 8);
+        assert_eq!(headline.tenants, 128);
+        assert_eq!(headline.tenant_blocks, 4);
         assert_eq!(headline.tenant_column, "scope_name");
         assert_eq!(headline.tenant_distribution, "zipf");
         assert_eq!(headline.query_errors, 0);
@@ -8581,7 +8674,9 @@ mod tests {
         let scopes = lock_unpoisoned(&srv.seen_scopes);
         assert!(!scopes.is_empty());
         assert!(
-            scopes.iter().all(|s| s.starts_with("tenant-")),
+            scopes
+                .iter()
+                .all(|s| s.starts_with("tenant-") && s.len() == "tenant-001".len()),
             "unexpected scopes: {scopes:?}"
         );
         drop(scopes);
