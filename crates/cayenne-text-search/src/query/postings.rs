@@ -18,13 +18,14 @@ limitations under the License.
 //! live file, and per query term in it either its live rows or its postings
 //! with their positions ranges.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, TryFutureExt, TryStreamExt};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
@@ -296,39 +297,154 @@ fn phrase_terms(plan: &Plan) -> BTreeSet<usize> {
     terms
 }
 
-/// Read the headers of the runs that own live files, resolve the plan's dictionary
-/// expansions against them, and list what to read of every file. Reads no postings.
-pub(super) async fn plan_reads(
-    store: &dyn ObjectStore,
-    cache: &RunHeaderCache,
-    runs: &[RunObject],
-    snapshot: &Snapshot<'_>,
-    plan: &mut Plan,
-    config: &TextSearchConfig,
-    scoring: Scoring,
-) -> Result<(Vec<FileRead>, DecodeShape)> {
-    let read_concurrency = config.read_concurrency.get();
-    // Every run's decoded header, `read_concurrency` at a time. Futures are built up front: a
-    // stream whose closure borrows `store` makes callers' futures fail `Send` inside
-    // `async_trait`.
-    let reads = runs
-        .iter()
-        .map(|run| cache.read(store, run, config))
-        .collect::<Vec<_>>();
-    let indexes: Vec<Arc<RunIndex>> = futures::stream::iter(reads)
-        .buffered(read_concurrency)
-        .try_collect()
-        .await?;
-    // The first run that covers a file owns the whole file for this search.
-    let mut owned = HashSet::new();
-    let mut headers = Vec::new();
-    for (run_id, header) in indexes.iter().enumerate() {
-        if owned.len() == snapshot.files.len() {
-            break;
+/// The files that this run owns, identified by position in its header.
+struct OwnedRun {
+    id: usize,
+    header: Arc<RunIndex>,
+    file_ids: Vec<u64>,
+}
+
+enum Completed<T> {
+    Header(usize, Arc<RunIndex>),
+    Dictionary(OwnedRun, LoadedBlocks),
+    File(T),
+}
+
+pub(super) struct ReadPlan<T> {
+    pub(super) plan: Arc<Plan>,
+    pub(super) shape: Arc<DecodeShape>,
+    pub(super) files: Vec<T>,
+}
+
+/// A search's immutable inputs. Read jobs borrow the store and the pinned snapshot.
+/// Dropping the search drops its in-flight reads, including those queued after a header.
+pub(super) struct Reader<'a> {
+    pub(super) store: &'a dyn ObjectStore,
+    pub(super) cache: &'a RunHeaderCache,
+    pub(super) runs: &'a [RunObject],
+    pub(super) snapshot: &'a Snapshot<'a>,
+    pub(super) config: &'a TextSearchConfig,
+}
+
+impl Reader<'_> {
+    /// All stages share one bound. A completed header frees a slot immediately, but
+    /// only the contiguous prefix may claim files: the first run covering a file
+    /// owns it. No read of its dictionary waits for unrelated later headers.
+    ///
+    /// A consumer that needs every file (scores and counts) starts its postings
+    /// here. A lazy match merely records the read; the stream decides whether to
+    /// issue it after applying dynamic file filters and limits.
+    pub(super) async fn read<T: Send, F: Future<Output = Result<T>> + Send>(
+        &self,
+        plan: Plan,
+        scoring: Scoring,
+        consume: impl Fn(FileRead, Arc<DecodeShape>, Arc<Plan>) -> F,
+    ) -> Result<ReadPlan<T>> {
+        let mut plan = Arc::new(plan);
+        let mut shape = Arc::new(DecodeShape::new(&plan, scoring));
+        // Keep a second wave of headers available to bypass slow reads,
+        // without pinning an unbounded tail behind one stalled owner.
+        let lookahead = self.config.read_concurrency.get().saturating_mul(2);
+        let mut headers = BTreeMap::new();
+        let mut unread = self.runs.iter().enumerate();
+        let mut next = 0;
+        let mut owned = HashSet::new();
+        let mut claimed = VecDeque::<OwnedRun>::new();
+        let mut delayed = Vec::new();
+        let mut expanded = Vec::new();
+        let mut queued = Vec::new();
+        let mut pending = FuturesUnordered::new();
+        let mut files = Vec::new();
+        loop {
+            // Once every header has been claimed, incomplete coverage is
+            // definitive, even if another dictionary or posting is stalled.
+            ensure!(
+                next < self.runs.len() || owned.len() == self.snapshot.files.len(),
+                InvalidSnapshotSnafu {
+                    reason: "at least one live file has no index run"
+                }
+            );
+            // Finish work for a known owner before starting another run.
+            while pending.len() < self.config.read_concurrency.get() {
+                if let Some(read) = queued.pop() {
+                    let job = consume(read, Arc::clone(&shape), Arc::clone(&plan));
+                    pending.push(job.map_ok(Completed::File).boxed());
+                } else if let Some((run, blocks)) = expanded.pop() {
+                    self.requests(&run, &blocks, &plan, &shape, &mut queued)?;
+                } else if let Some(run) = claimed.pop_front() {
+                    let id = run.id;
+                    let needed = run.blocks(&plan);
+                    pending.push(
+                        async move {
+                            let blocks = self
+                                .cache
+                                .read_blocks(self.store, &self.runs[id], &run.header, needed)
+                                .await?;
+                            Ok(Completed::Dictionary(run, blocks))
+                        }
+                        .boxed(),
+                    );
+                } else if self.runs.len() - unread.len() - next < lookahead
+                    && let Some((id, run)) = unread.next()
+                {
+                    pending.push(
+                        self.cache
+                            .read(self.store, run, self.config)
+                            .map_ok(move |index| Completed::Header(id, index))
+                            .boxed(),
+                    );
+                } else {
+                    break;
+                }
+            }
+            match pending.try_next().await? {
+                Some(Completed::Header(id, index)) => {
+                    headers.insert(id, index);
+                    // Claiming a buffered header needs no I/O slot.
+                    while let Some(header) = headers.remove(&next) {
+                        if let Some(run) = self.claim(next, header, &mut owned)? {
+                            claimed.push_back(run);
+                        }
+                        next += 1;
+                    }
+                }
+                Some(Completed::Dictionary(run, blocks)) => {
+                    if plan.expansions.is_empty() {
+                        self.requests(&run, &blocks, &plan, &shape, &mut queued)?;
+                    } else {
+                        // Prefix and pattern expansions choose terms across all
+                        // owners. Don't start postings before that choice is final.
+                        delayed.push((run, blocks));
+                    }
+                }
+                Some(Completed::File(file)) => files.push(file),
+                None => {
+                    if delayed.is_empty() {
+                        break;
+                    }
+                    // No posting future has been created for this plan yet.
+                    let unexpanded = Arc::get_mut(&mut plan).context(OverflowSnafu)?;
+                    self.expand(unexpanded, &mut delayed).await?;
+                    shape = Arc::new(DecodeShape::new(&plan, scoring));
+                    expanded = std::mem::take(&mut delayed);
+                }
+            }
         }
+        Ok(ReadPlan { plan, shape, files })
+    }
+
+    fn claim(
+        &self,
+        id: usize,
+        header: Arc<RunIndex>,
+        owned: &mut HashSet<String>,
+    ) -> Result<Option<OwnedRun>> {
         let mut file_ids = Vec::new();
-        for (id, file) in header.files.iter().enumerate() {
-            let Some(visible) = snapshot.files.get(&*file.name) else {
+        for (index, file) in header.files.iter().enumerate() {
+            if owned.len() == self.snapshot.files.len() {
+                break;
+            }
+            let Some(visible) = self.snapshot.files.get(&*file.name) else {
                 continue;
             };
             if !owned.insert(file.name.to_string()) {
@@ -340,52 +456,25 @@ pub(super) async fn plan_reads(
                     reason: "physical row count disagrees with the index"
                 }
             );
-            file_ids.push(id as u64);
+            file_ids.push(index as u64);
         }
-        if !file_ids.is_empty() {
-            headers.push((run_id, header, file_ids));
-        }
+        Ok((!file_ids.is_empty()).then_some(OwnedRun {
+            id,
+            header,
+            file_ids,
+        }))
     }
-    ensure!(
-        owned.len() == snapshot.files.len(),
-        InvalidSnapshotSnafu {
-            reason: "at least one live file has no index run"
-        }
-    );
 
-    // The dictionary blocks each run needs: one per term, and those of each expansion.
-    let reads = headers
-        .iter()
-        .map(|(run_id, header, _)| {
-            let mut needed = BTreeSet::new();
-            needed.extend(
-                plan.terms
-                    .iter()
-                    .filter_map(|term| header.dictionary.block_of(term)),
-            );
-            for expansion in &plan.expansions {
-                for range in expansion.pattern.blocks(&header.dictionary) {
-                    needed.extend(range);
-                }
-            }
-            cache.read_blocks(store, &runs[*run_id], header, needed)
-        })
-        .collect::<Vec<_>>();
-    let mut blocks: Vec<LoadedBlocks> = futures::stream::iter(reads)
-        .buffered(read_concurrency)
-        .try_collect()
-        .await?;
-
-    if !plan.expansions.is_empty() {
+    async fn expand(&self, plan: &mut Plan, blocks: &mut [(OwnedRun, LoadedBlocks)]) -> Result<()> {
         let mut selected = vec![BTreeSet::new(); plan.expansions.len()];
-        for ((_, _, file_ids), blocks) in headers.iter().zip(&blocks) {
+        for (run, blocks) in blocks.iter() {
             let loaded = blocks.terms();
             // Count only terms that occur in a file this run owns.
             let owned_term = |entry: &RunTerm| {
                 entry
                     .listings
                     .iter()
-                    .any(|list| file_ids.binary_search(&list.file_id).is_ok())
+                    .any(|list| run.file_ids.binary_search(&list.file_id).is_ok())
             };
             for (expansion, terms) in plan.expansions.iter().zip(&mut selected) {
                 tokio::task::consume_budget().await;
@@ -404,7 +493,8 @@ pub(super) async fn plan_reads(
         plan.expand(selected);
         // A term selected in one run lies in the blocks of its pattern in every run, so this
         // usually reads nothing.
-        for ((run_id, header, _), blocks) in headers.iter().zip(&mut blocks) {
+        for (run, blocks) in blocks {
+            let header = &run.header;
             let needed = plan
                 .terms
                 .iter()
@@ -413,49 +503,46 @@ pub(super) async fn plan_reads(
                 .collect::<BTreeSet<_>>();
             if !needed.is_empty() {
                 blocks.extend(
-                    cache
-                        .read_blocks(store, &runs[*run_id], header, needed)
+                    self.cache
+                        .read_blocks(self.store, &self.runs[run.id], header, needed)
                         .await?,
                 );
             }
         }
+        Ok(())
     }
 
-    // Terms with phrases read positions. A listing whose POSITIONS slice is small is read
-    // whole with its ROWS slice; others read only the blocks that hold candidates.
-    let uses = TermUses::new(plan, scoring);
-    let eager_positions_bytes = config.eager_positions_bytes.get() as u64;
-    // An unscored search uses the terms that every match has to skip files and blocks. A
-    // scored search reads every listing whole, because BM25 needs each term's full count.
-    let required = match scoring {
-        Scoring::Unscored => plan.required_terms(),
-        Scoring::Scored => BTreeSet::new(),
-    };
-    // The listings of every owned file: (run, file, visibility, [(term, listing, eager)],
-    // the index in that list of the required listing that drives the others).
-    let mut requests = Vec::new();
-    for ((run_id, header, file_ids), blocks) in headers.iter().zip(&blocks) {
+    fn requests(
+        &self,
+        run: &OwnedRun,
+        blocks: &LoadedBlocks,
+        plan: &Plan,
+        shape: &DecodeShape,
+        requests: &mut Vec<FileRead>,
+    ) -> Result<()> {
         // One merge per block for every plan term, expansion terms included.
         let names = plan.terms.iter().map(String::as_str).collect::<Vec<_>>();
-        let terms = blocks.get_many(header, &names)?;
-        for &id in file_ids {
+        let terms = blocks.get_many(&run.header, &names)?;
+        for &id in &run.file_ids {
             let file = usize::try_from(id)
                 .ok()
-                .and_then(|index| header.files.get(index))
+                .and_then(|index| run.header.files.get(index))
                 .context(OverflowSnafu)?;
-            let Some(visible) = snapshot.files.get(&*file.name) else {
+            let Some(visible) = self.snapshot.files.get(&*file.name) else {
                 continue;
             };
             let requested = terms
                 .iter()
                 .enumerate()
-                .filter(|&(term, _)| uses.reads(term))
+                .filter(|&(term, _)| shape.uses.reads(term))
                 .filter_map(|(term, entry)| {
                     let lists = &entry.as_ref()?.listings;
                     let list = &lists[lists.binary_search_by_key(&id, |list| list.file_id).ok()?];
                     let positions = &list.positions_bytes;
-                    let eager = matches!(uses.uses[term], TermUse::Postings { positions: true })
-                        && positions.end - positions.start <= eager_positions_bytes;
+                    let eager =
+                        matches!(shape.uses.uses[term], TermUse::Postings { positions: true })
+                            && positions.end - positions.start
+                                <= self.config.eager_positions_bytes.get() as u64;
                     Some(ListingRead {
                         term,
                         rows: list.rows_bytes.clone(),
@@ -465,7 +552,8 @@ pub(super) async fn plan_reads(
                 })
                 .collect::<Vec<_>>();
             // No row of a file without a listing for a required term can match.
-            if !required
+            if !shape
+                .required
                 .iter()
                 .all(|&term| requested.iter().any(|listing| listing.term == term))
             {
@@ -475,12 +563,12 @@ pub(super) async fn plan_reads(
             let driver = requested
                 .iter()
                 .enumerate()
-                .filter(|(_, listing)| required.contains(&listing.term))
+                .filter(|(_, listing)| shape.required.contains(&listing.term))
                 .min_by_key(|(_, listing)| listing.rows.end - listing.rows.start)
                 .map(|(index, _)| index);
             requests.push(FileRead {
                 name: file.name.to_string(),
-                run_id: *run_id,
+                run_id: run.id,
                 row_count: file.row_count,
                 deleted: visible.deleted_rows.into(),
                 lengths: file.row_lengths_bytes.clone(),
@@ -488,12 +576,25 @@ pub(super) async fn plan_reads(
                 driver,
             });
         }
+        Ok(())
     }
-    let shape = DecodeShape {
-        uses,
-        expansions: plan.expansions.len(),
-    };
-    Ok((requests, shape))
+}
+
+impl OwnedRun {
+    fn blocks(&self, plan: &Plan) -> BTreeSet<usize> {
+        let mut needed = BTreeSet::new();
+        needed.extend(
+            plan.terms
+                .iter()
+                .filter_map(|term| self.header.dictionary.block_of(term)),
+        );
+        for expansion in &plan.expansions {
+            for range in expansion.pattern.blocks(&self.header.dictionary) {
+                needed.extend(range);
+            }
+        }
+        needed
+    }
 }
 
 /// One file's listings to read, and what decoding them needs. It owns its data, so a
@@ -535,6 +636,21 @@ struct ListingRead {
 pub(super) struct DecodeShape {
     uses: TermUses,
     expansions: usize,
+    required: BTreeSet<usize>,
+}
+
+impl DecodeShape {
+    fn new(plan: &Plan, scoring: Scoring) -> Self {
+        Self {
+            uses: TermUses::new(plan, scoring),
+            expansions: plan.expansions.len(),
+            // BM25 needs each term's full count; only unscored queries skip blocks.
+            required: match scoring {
+                Scoring::Unscored => plan.required_terms(),
+                Scoring::Scored => BTreeSet::new(),
+            },
+        }
+    }
 }
 
 /// The postings of `read`'s file: its listings in one request, decoded on a blocking thread.
@@ -573,29 +689,6 @@ pub(super) async fn load_file_then<T: Send + 'static>(
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(_) => CancelledSnafu.fail(),
     }
-}
-
-/// The postings of every file of `reads`, `read_concurrency` files at a time, by file name.
-pub(super) async fn load_files(
-    store: &dyn ObjectStore,
-    runs: &[RunObject],
-    reads: Vec<FileRead>,
-    shape: DecodeShape,
-    config: &TextSearchConfig,
-) -> Result<BTreeMap<String, FilePostings>> {
-    let shape = Arc::new(shape);
-    let loads = reads
-        .into_iter()
-        .map(|read| {
-            let path = &runs[read.run_id].path;
-            load_file(store, path, read, Arc::clone(&shape))
-        })
-        .collect::<Vec<_>>();
-    futures::stream::iter(loads)
-        .buffered(config.read_concurrency.get())
-        .map_ok(|file| (file.name.clone(), file))
-        .try_collect()
-        .await
 }
 
 /// Decode a file's fetched listings: each listing's ROWS slice, then the eager POSITIONS

@@ -29,10 +29,23 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
 };
 
+use tokio::sync::{Notify, Semaphore};
+
+/// Hold one read until a known dictionary or posting read from another run.
+#[derive(Debug)]
+struct Gate {
+    held: (Path, u64),
+    entered: Notify,
+    release: (Path, u64),
+    ready: Notify,
+    slots: Semaphore,
+}
+
 /// The real file store with a count of bytes requested from row-length sections.
 #[derive(Debug)]
 pub(super) struct ReadStore {
     inner: LocalFileSystem,
+    gate: Option<Gate>,
     sections: BTreeMap<Path, (Range<u64>, AtomicU64)>,
     length_bytes: AtomicU64,
 }
@@ -41,12 +54,45 @@ impl ReadStore {
     pub(super) fn new(inner: LocalFileSystem, sections: BTreeMap<Path, Range<u64>>) -> Self {
         Self {
             inner,
+            gate: None,
             sections: sections
                 .into_iter()
                 .map(|(path, section)| (path, (section, AtomicU64::new(0))))
                 .collect(),
             length_bytes: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn hold_header(&mut self, held: &str, release: &str, offset: u64) {
+        self.hold_read((held, 0), release, offset);
+    }
+
+    pub(super) fn hold_read(&mut self, held: (&str, u64), release: &str, offset: u64) {
+        self.gate = Some(Gate {
+            held: (Path::from(held.0), held.1),
+            entered: Notify::new(),
+            release: (Path::from(release), offset),
+            ready: Notify::new(),
+            slots: Semaphore::new(2),
+        });
+    }
+
+    pub(super) async fn wait_for_read(&self) {
+        self.gate
+            .as_ref()
+            .expect("held read")
+            .entered
+            .notified()
+            .await;
+    }
+
+    pub(super) fn release(&self) {
+        self.gate.as_ref().expect("held read").ready.notify_one();
+    }
+
+    pub(super) fn check_released(&mut self) {
+        let gate = self.gate.take().expect("a read was gated");
+        assert_eq!(gate.slots.available_permits(), 2, "all reads dropped");
     }
 
     pub(super) fn take_length_bytes(&self) -> u64 {
@@ -119,6 +165,22 @@ impl ObjectStore for ReadStore {
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
+        let _slot = if let Some(gate) = &self.gate {
+            let slot = gate
+                .slots
+                .try_acquire()
+                .expect("two concurrent reads at most");
+            if path == &gate.release.0 && gate.release.1 == 0 {
+                gate.ready.notify_one();
+            }
+            if path == &gate.held.0 && gate.held.1 == 0 {
+                gate.entered.notify_one();
+                gate.ready.notified().await;
+            }
+            Some(slot)
+        } else {
+            None
+        };
         let head = options.head;
         let result = self.inner.get_opts(path, options).await?;
         if !head {
@@ -128,9 +190,24 @@ impl ObjectStore for ReadStore {
     }
 
     async fn get_ranges(&self, path: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        let result = self.inner.get_ranges(path, ranges).await?;
+        let _slot = if let Some(gate) = &self.gate {
+            let slot = gate
+                .slots
+                .try_acquire()
+                .expect("two concurrent reads at most");
+            if path == &gate.release.0 && ranges.iter().any(|r| r.start == gate.release.1) {
+                gate.ready.notify_one();
+            }
+            if path == &gate.held.0 && ranges.iter().any(|r| r.start == gate.held.1) {
+                gate.entered.notify_one();
+                gate.ready.notified().await;
+            }
+            Some(slot)
+        } else {
+            None
+        };
         self.account(path, ranges.iter().cloned());
-        Ok(result)
+        self.inner.get_ranges(path, ranges).await
     }
 
     fn delete_stream(

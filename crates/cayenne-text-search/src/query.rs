@@ -51,12 +51,14 @@ use tantivy::tokenizer::TextAnalyzer;
 
 use crate::WORD;
 use candidates::{PhraseCounts, ROW_BATCH_SIZE, find_candidates};
-use postings::{Scoring, load_files, plan_reads};
+use postings::{ReadPlan, Reader, Scoring, load_file};
 use scoring::Weights;
 use top_hits::TopHits;
 
 pub use headers::{RunFile, RunHeaderCache, RunIndex};
-pub use matching::{FileMatches, MatchPlan, TextSearchConfig, matches, plan_matches};
+pub use matching::{
+    FileMatches, MatchPlan, TextSearchConfig, count_matches, matches, plan_matches,
+};
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {
@@ -217,7 +219,7 @@ pub async fn search(
     request: &SearchRequest<'_>,
     config: &TextSearchConfig,
 ) -> Result<Vec<Hit>> {
-    let Some(mut plan) = plan::plan(
+    let Some(plan) = plan::plan(
         request.query,
         request.column,
         request.regexes_allowed,
@@ -230,18 +232,23 @@ pub async fn search(
         return Ok(Vec::new());
     }
     let total_docs = count_live_rows(snapshot)?;
-    let (reads, shape) = plan_reads(
+    // BM25 needs statistics from every file. Start loading a file as soon as
+    // its run can supply the postings, and restore file order before scoring.
+    let ReadPlan { plan, files, .. } = Reader {
         store,
-        headers,
+        cache: headers,
         runs,
         snapshot,
-        &mut plan,
         config,
-        Scoring::Scored,
-    )
+    }
+    .read(plan, Scoring::Scored, |read, shape, _| {
+        load_file(store, &runs[read.run_id()].path, read, shape)
+    })
     .await?;
-    // BM25 statistics need every file's postings before the first score.
-    let files = load_files(store, runs, reads, shape, config).await?;
+    let files = files
+        .into_iter()
+        .map(|file| (file.name.clone(), file))
+        .collect::<BTreeMap<_, _>>();
     if total_docs == 0 {
         return Ok(Vec::new());
     }

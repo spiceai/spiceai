@@ -29,7 +29,9 @@ use tantivy::tokenizer::TextAnalyzer;
 
 use super::candidates::{PhraseCounts, find_candidates};
 use super::plan::Plan;
-use super::postings::{DecodeShape, FilePostings, FileRead, Scoring, load_file_then, plan_reads};
+use super::postings::{
+    DecodeShape, FilePostings, FileRead, ReadPlan, Reader, Scoring, load_file_then,
+};
 use super::row_sets::{Matched, evaluate};
 use super::{
     Error, Result, RunHeaderCache, RunObject, SearchRequest, Snapshot, count_live_rows, plan,
@@ -153,7 +155,7 @@ pub async fn plan_matches(
     request: &SearchRequest<'_>,
     config: &TextSearchConfig,
 ) -> Result<Option<MatchPlan>> {
-    let Some(mut plan) = plan::plan(
+    let Some(plan) = plan::plan(
         request.query,
         request.column,
         request.regexes_allowed,
@@ -163,20 +165,21 @@ pub async fn plan_matches(
         return Ok(None);
     };
     count_live_rows(snapshot)?;
-    let (reads, shape) = plan_reads(
+    let ReadPlan { plan, shape, files } = Reader {
         store,
-        headers,
+        cache: headers,
         runs,
         snapshot,
-        &mut plan,
         config,
-        Scoring::Unscored,
-    )
+    }
+    .read(plan, Scoring::Unscored, |read, _, _| {
+        std::future::ready(Ok(read))
+    })
     .await?;
     Ok(Some(MatchPlan {
-        plan: Arc::new(plan),
-        shape: Arc::new(shape),
-        reads: reads
+        plan,
+        shape,
+        reads: files
             .into_iter()
             .map(|read| (read.name().to_owned(), read))
             .collect(),
@@ -231,7 +234,8 @@ impl MatchPlan {
                             Ok(decide(file, &plan))
                         })
                         .await?;
-                    let (file, rows) = self.verify(store, runs, decided).await?;
+                    let (file, rows) =
+                        verify(store, runs, &self.plan, self.match_batch_size, decided).await?;
                     Ok::<_, Error>((!rows.is_empty()).then_some(FileMatches { file, rows }))
                 }
             })
@@ -241,48 +245,105 @@ impl MatchPlan {
             .try_filter_map(|file| std::future::ready(Ok(file)))
             .boxed()
     }
+}
 
-    /// A file's matching rows: the decided rows, and the unsure rows whose phrases match.
-    async fn verify(
-        &self,
-        store: &dyn ObjectStore,
-        runs: &[RunObject],
-        decided: Decided,
-    ) -> Result<(String, RoaringBitmap)> {
-        match decided {
-            Decided::Rows { name, rows } => Ok((name, rows)),
-            // Only the rows that a phrase decides read positions, a batch at a time.
-            Decided::Unsure {
-                file,
-                yes: mut rows,
-                unsure,
-            } => {
-                let path = &runs[file.run_id].path;
-                let mut unsure = unsure.iter().map(u64::from);
-                loop {
-                    let batch = unsure
-                        .by_ref()
-                        .take(self.match_batch_size)
-                        .collect::<Vec<_>>();
-                    if batch.is_empty() {
-                        break;
-                    }
-                    for hit in find_candidates(
-                        store,
-                        path,
-                        &file,
-                        &self.plan,
-                        &batch,
-                        None,
-                        PhraseCounts::First,
-                    )
-                    .await?
-                    {
-                        rows.insert(u32::try_from(hit.row).map_err(|_| Error::Overflow)?);
-                    }
+/// Count matching live rows over the entire snapshot. Like [`plan_matches`],
+/// this ignores `request.limit`. Use it only when the consumer needs every
+/// match and has no additional row predicates.
+///
+/// # Errors
+/// As for [`search`](super::search), including invalid or missing postings.
+pub async fn count_matches(
+    store: &dyn ObjectStore,
+    headers: &RunHeaderCache,
+    runs: &[RunObject],
+    snapshot: &Snapshot<'_>,
+    analyzer: &mut TextAnalyzer,
+    request: &SearchRequest<'_>,
+    config: &TextSearchConfig,
+) -> Result<u64> {
+    let Some(plan) = plan::plan(
+        request.query,
+        request.column,
+        request.regexes_allowed,
+        analyzer,
+    )?
+    else {
+        return Ok(0);
+    };
+    count_live_rows(snapshot)?;
+    let counts = Reader {
+        store,
+        cache: headers,
+        runs,
+        snapshot,
+        config,
+    }
+    .read(plan, Scoring::Unscored, |read, shape, plan| async move {
+        let path = &runs[read.run_id()].path;
+        if plan.phrases.is_empty() && plan.prefix_phrases.is_empty() {
+            return load_file_then(store, path, read, shape, move |file| {
+                count_file_matches(&file, &plan)
+            })
+            .await;
+        }
+        let query = Arc::clone(&plan);
+        let decided = load_file_then(store, path, read, shape, move |file| {
+            Ok(decide(file, &query))
+        })
+        .await?;
+        let (_, rows) = verify(store, runs, &plan, config.match_batch_size.get(), decided).await?;
+        Ok(rows.len())
+    })
+    .await?;
+    counts.files.into_iter().try_fold(0_u64, |sum, count| {
+        sum.checked_add(count).ok_or(Error::Overflow)
+    })
+}
+
+/// A query without phrases is decided entirely by its row sets. Borrow a
+/// term's rows when possible instead of copying the bitmap to count it.
+fn count_file_matches(file: &FilePostings, plan: &Plan) -> Result<u64> {
+    let universe = file.universe();
+    let Matched::Sure(rows) = evaluate(&plan.expr, plan, file, &universe) else {
+        return Err(Error::InvalidSnapshot {
+            reason: "undecided rows in a query without phrases",
+        });
+    };
+    Ok(rows.into_rows(&universe).len())
+}
+
+/// A file's matching rows: the decided rows, and the unsure rows whose phrases match.
+async fn verify(
+    store: &dyn ObjectStore,
+    runs: &[RunObject],
+    plan: &Plan,
+    match_batch_size: usize,
+    decided: Decided,
+) -> Result<(String, RoaringBitmap)> {
+    match decided {
+        Decided::Rows { name, rows } => Ok((name, rows)),
+        // Only the rows that a phrase decides read positions, a batch at a time.
+        Decided::Unsure {
+            file,
+            yes: mut rows,
+            unsure,
+        } => {
+            let path = &runs[file.run_id].path;
+            let mut unsure = unsure.iter().map(u64::from);
+            loop {
+                let batch = unsure.by_ref().take(match_batch_size).collect::<Vec<_>>();
+                if batch.is_empty() {
+                    break;
                 }
-                Ok((file.name, rows))
+                for hit in
+                    find_candidates(store, path, &file, plan, &batch, None, PhraseCounts::First)
+                        .await?
+                {
+                    rows.insert(u32::try_from(hit.row).map_err(|_| Error::Overflow)?);
+                }
             }
+            Ok((file.name, rows))
         }
     }
 }
