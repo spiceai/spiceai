@@ -78,7 +78,7 @@ limitations under the License.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -261,15 +261,30 @@ pub(crate) fn bake_encode_shard_cap() -> Option<usize> {
 
 /// How long a delta write waits for every permit it asked for before it takes
 /// what is free and shards narrower (see [`acquire_delta`]).
-pub(crate) const DELTA_FULL_WIDTH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const DELTA_FULL_WIDTH_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a delta write into a table waits for its full width.
+///
+/// A table without a primary key never does. Its rows arrive already grouped,
+/// and a flush that waits holds up the writes queued behind it: with a merge
+/// holding one of two permits, its instances then wrote more and smaller files,
+/// not fewer. A keyed table keeps the wait (see [`acquire_delta`]).
+pub(crate) fn delta_width_wait(has_primary_key: bool) -> Duration {
+    if has_primary_key {
+        DELTA_FULL_WIDTH_WAIT
+    } else {
+        Duration::ZERO
+    }
+}
 
 /// `wanted` permits for a delta write: all of them, if they come free within
-/// [`DELTA_FULL_WIDTH_WAIT`]; otherwise what is free then, at least one.
+/// `wait`; otherwise what is free then, at least one.
 ///
-/// The wait is load-bearing, not only a cost. The runtime groups the appends
+/// For a keyed table the wait is load-bearing, not only a cost. The runtime groups the appends
 /// that queue while a dataset's write runs into its next write, so the time a
 /// write takes sets how many appends the next one carries, and each write is
-/// one protected snapshot to merge. Measured on the append-mode metrics rig, a
+/// one protected snapshot to merge. Measured on an append-mode rig that
+/// upserts metrics, a
 /// delta write that waited for its whole request averaged 206 ms of wait and
 /// wrote 14.7k snapshots an hour for one table; one that never waited averaged
 /// 18 ms and wrote 36.4k, and the extra snapshots outran the merges: protected
@@ -277,14 +292,16 @@ pub(crate) const DELTA_FULL_WIDTH_WAIT: std::time::Duration = std::time::Duratio
 /// Unbounded, though, the wait parked a checkpoint behind a seq-prefix bake for
 /// that bake's tens of seconds. Bounded, a write keeps the common wait and its
 /// grouping, and a bake costs it at most this long.
-async fn acquire_delta(semaphore: &Arc<Semaphore>, wanted: usize) -> Option<OwnedSemaphorePermit> {
+async fn acquire_delta(
+    semaphore: &Arc<Semaphore>,
+    wanted: usize,
+    wait: Duration,
+) -> Option<OwnedSemaphorePermit> {
+    if wait.is_zero() {
+        return acquire_available(semaphore, wanted).await;
+    }
     let count = u32::try_from(wanted.max(1)).unwrap_or(u32::MAX);
-    match tokio::time::timeout(
-        DELTA_FULL_WIDTH_WAIT,
-        Arc::clone(semaphore).acquire_many_owned(count),
-    )
-    .await
-    {
+    match tokio::time::timeout(wait, Arc::clone(semaphore).acquire_many_owned(count)).await {
         Ok(permit) => permit.ok(),
         Err(_) => acquire_available(semaphore, wanted).await,
     }
@@ -513,13 +530,17 @@ pub fn encode_budget_snapshot() -> Option<EncodeBudgetSnapshot> {
 /// `coupled_writer` is `CayenneContext::is_coupled_writer()` — whether this
 /// table's writes are fed by a shared demux alongside sibling writers
 /// (partition child tables).
+///
+/// `width_wait` is how long a `Delta` write waits for every permit it asked for
+/// before it takes what is free ([`delta_width_wait`]).
 pub(crate) async fn acquire_encode_permits(
     shards: usize,
     class: WriteClass,
     coupled_writer: bool,
+    width_wait: Duration,
 ) -> Option<EncodePermits> {
     let budget = GLOBAL_ENCODE_BUDGET.read().clone()?;
-    acquire_for_write(&budget, shards, class, coupled_writer).await
+    acquire_for_write(&budget, shards, class, coupled_writer, width_wait).await
 }
 
 /// Budget policy for a write: independent writes acquire permits
@@ -543,11 +564,12 @@ async fn acquire_for_write(
     shards: usize,
     class: WriteClass,
     coupled_writer: bool,
+    width_wait: Duration,
 ) -> Option<EncodePermits> {
     if coupled_writer {
         return None;
     }
-    acquire_from(budget, shards, class).await
+    acquire_from(budget, shards, class, width_wait).await
 }
 
 /// Acquire `min(shards, class cap)` permits from a specific budget. Extracted
@@ -563,6 +585,7 @@ async fn acquire_from(
     budget: &EncodeBudget,
     shards: usize,
     class: WriteClass,
+    width_wait: Duration,
 ) -> Option<EncodePermits> {
     // Forget any permits a prior cap-shrink still owes that have since returned,
     // converging the live budget down to its cap before we read it. Cheap no-op
@@ -626,8 +649,8 @@ async fn acquire_from(
         // checkpoint that asked for the budget's full width behind any
         // maintenance write holding even one permit — a bake held its permits for
         // tens of seconds — while its table's appends backed up behind the tier it
-        // could not flush. See `acquire_delta` for why it still waits at all.
-        None => Some(acquire_delta(&budget.semaphore, shards.clamp(1, total)).await?),
+        // could not flush. See `acquire_delta` for why a keyed table's still waits.
+        None => Some(acquire_delta(&budget.semaphore, shards.clamp(1, total), width_wait).await?),
     };
     let class_label = match class {
         WriteClass::Delta => "delta",
@@ -752,9 +775,16 @@ impl vortex_datafusion::PartitionEncoders for PartitionEncoderBudget {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
+
+    /// [`super::acquire_from`], with a delta write that waits for its width.
+    async fn acquire_from(
+        budget: &EncodeBudget,
+        shards: usize,
+        class: WriteClass,
+    ) -> Option<EncodePermits> {
+        super::acquire_from(budget, shards, class, DELTA_FULL_WIDTH_WAIT).await
+    }
 
     fn budget(total: usize) -> EncodeBudget {
         EncodeBudget {
@@ -1054,7 +1084,7 @@ mod tests {
     async fn acquire_encode_permits_is_noop_when_unset() {
         let _serialized = GLOBAL_ENCODE_BUDGET_TEST_LOCK.lock().await;
         assert!(
-            acquire_encode_permits(8, WriteClass::Delta, false)
+            acquire_encode_permits(8, WriteClass::Delta, false, DELTA_FULL_WIDTH_WAIT)
                 .await
                 .is_none()
         );
@@ -1109,6 +1139,42 @@ mod tests {
         );
     }
 
+    /// A delta write told not to wait takes what is free at once, and with
+    /// nothing free takes the first permit released, without holding up the
+    /// writes behind it for more.
+    #[tokio::test(start_paused = true)]
+    async fn a_delta_write_without_a_wait_takes_what_is_free() {
+        let b = budget(4);
+        let held = acquire_from(&b, 2, WriteClass::Maintenance)
+            .await
+            .expect("maintenance permits");
+        let start = tokio::time::Instant::now();
+        let first = super::acquire_from(&b, 4, WriteClass::Delta, Duration::ZERO)
+            .await
+            .expect("delta permits");
+        assert_eq!(first.granted(), 2, "it takes the two permits that are free");
+        assert_eq!(start.elapsed(), Duration::ZERO, "without waiting");
+
+        let mut queued = std::pin::pin!(super::acquire_from(
+            &b,
+            4,
+            WriteClass::Delta,
+            Duration::ZERO
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), &mut queued)
+                .await
+                .is_err(),
+            "with nothing free it still waits for a permit"
+        );
+        drop(held);
+        assert_eq!(
+            queued.await.expect("delta permits").granted(),
+            1,
+            "the first permit released is enough to start"
+        );
+    }
+
     /// REGRESSION (spiceai/spiceai#11818): a coupled write must proceed
     /// ungated even when the budget is fully held. Partitioned-table inserts
     /// feed their per-partition writes through one bounded-channel demux, so a
@@ -1124,7 +1190,7 @@ mod tests {
 
         let exempt = tokio::time::timeout(
             Duration::from_millis(500),
-            acquire_for_write(&b, 1, WriteClass::Delta, true),
+            acquire_for_write(&b, 1, WriteClass::Delta, true, DELTA_FULL_WIDTH_WAIT),
         )
         .await
         .expect("a coupled write must never block on the budget");
@@ -1149,7 +1215,7 @@ mod tests {
 
         let exempt = tokio::time::timeout(
             Duration::from_millis(500),
-            acquire_for_write(&b, 1, WriteClass::Maintenance, true),
+            acquire_for_write(&b, 1, WriteClass::Maintenance, true, DELTA_FULL_WIDTH_WAIT),
         )
         .await
         .expect("a coupled maintenance write must never block on the gate");
@@ -1163,11 +1229,17 @@ mod tests {
     #[tokio::test]
     async fn uncoupled_writes_stay_gated() {
         let b = budget(2);
-        let held = acquire_for_write(&b, 2, WriteClass::Delta, false).await;
+        let held = acquire_for_write(&b, 2, WriteClass::Delta, false, DELTA_FULL_WIDTH_WAIT).await;
         assert!(held.is_some(), "a gated acquire succeeds under headroom");
         assert_eq!(b.semaphore.available_permits(), 0);
 
-        let mut pending = std::pin::pin!(acquire_for_write(&b, 1, WriteClass::Delta, false));
+        let mut pending = std::pin::pin!(acquire_for_write(
+            &b,
+            1,
+            WriteClass::Delta,
+            false,
+            DELTA_FULL_WIDTH_WAIT
+        ));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut pending)
                 .await
@@ -1425,7 +1497,7 @@ mod tests {
 
         // Replaced after the grant, before the source is built.
         set_global_encode_concurrency(8);
-        let grant = acquire_encode_permits(1, WriteClass::Delta, false)
+        let grant = acquire_encode_permits(1, WriteClass::Delta, false, DELTA_FULL_WIDTH_WAIT)
             .await
             .expect("a grant from the installed budget");
         set_global_encode_concurrency(REPLACED_BY);
@@ -1443,7 +1515,7 @@ mod tests {
 
         // Replaced after the source is built.
         set_global_encode_concurrency(8);
-        let grant = acquire_encode_permits(1, WriteClass::Delta, false)
+        let grant = acquire_encode_permits(1, WriteClass::Delta, false, DELTA_FULL_WIDTH_WAIT)
             .await
             .expect("a grant from the installed budget");
         let delta = PartitionEncoderBudget::new(WriteClass::Delta, Some(grant));

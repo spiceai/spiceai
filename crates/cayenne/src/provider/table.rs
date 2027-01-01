@@ -21058,6 +21058,9 @@ impl CayenneTableProvider {
                     shard_count,
                     write_class,
                     self.context.is_coupled_writer(),
+                    super::write_budget::delta_width_wait(
+                        !self.table_metadata.primary_key.is_empty(),
+                    ),
                 )
                 .await
             }

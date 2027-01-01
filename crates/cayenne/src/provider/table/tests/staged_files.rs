@@ -4503,10 +4503,8 @@ async fn a_staged_batch_is_one_encode_stream_and_one_file() {
 }
 
 /// A staged write asks the encode budget for its one encoder's permit, not
-/// the table's whole write concurrency. Asking for 4 of a budget another
-/// writer holds 3 of, it would wait out `DELTA_FULL_WIDTH_WAIT` for its full
-/// width before taking the one permit free, and on a budget of 7 only one such
-/// write could run at a time.
+/// the table's whole write concurrency: of a free budget of 4 it leaves 3, so
+/// other writes can run beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_staged_write_asks_for_one_encode_permit() {
     // Dropped after `_installed`, which removes the budget first.
@@ -4523,21 +4521,26 @@ async fn a_staged_write_asks_for_one_encode_permit() {
         4,
         "premise: the table's writes may fan out to 4 encode shards"
     );
-    let held = crate::provider::write_budget::acquire_encode_permits(
-        3,
-        crate::provider::delta_encoding::WriteClass::Delta,
-        false,
-    )
-    .await
-    .expect("the budget is installed");
-
-    let ids = [1, 2, 3];
-    let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+    let rows = 500_000;
     let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
         schema(),
-        futures::stream::iter(vec![Ok(id_value_batch(schema(), &ids, &values))]),
+        futures::stream::iter(vec![Ok(id_value_batch_for_range(schema(), 1, rows))]),
     ));
-    let start = std::time::Instant::now();
+    let staged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fewest_free = std::thread::spawn({
+        let staged = Arc::clone(&staged);
+        move || {
+            let mut fewest = u64::MAX;
+            while !staged.load(std::sync::atomic::Ordering::SeqCst) {
+                let free = crate::provider::write_budget::encode_budget_snapshot()
+                    .expect("the budget is installed")
+                    .available;
+                fewest = fewest.min(free);
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            fewest
+        }
+    });
     let batch = fixture
         .provider
         .stage_append_files(
@@ -4549,8 +4552,7 @@ async fn a_staged_write_asks_for_one_encode_permit() {
         )
         .await
         .expect("stage the batch");
-    let elapsed = start.elapsed();
-    drop(held);
+    staged.store(true, std::sync::atomic::Ordering::SeqCst);
 
     assert_eq!(
         unpack_write_shape(
@@ -4563,15 +4565,16 @@ async fn a_staged_write_asks_for_one_encode_permit() {
         0,
         "a staged write records no write shape: its one encoder says nothing about how the table's own writes are sharded"
     );
-    assert!(
-        elapsed < crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT,
-        "the write waited {elapsed:?} for permits it did not need"
+    assert_eq!(
+        fewest_free.join().expect("the sampling thread"),
+        3,
+        "the write takes one permit of the 4"
     );
     assert_eq!(names(&batch).len(), 1, "one file: {:?}", names(&batch));
     fixture.commit(batch).await;
     assert_eq!(
         collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
-        rows_of(ids),
+        rows_of(1..=rows),
     );
 
     // And it does take that permit: with the whole budget held, it waits, and
@@ -4594,14 +4597,19 @@ async fn a_staged_write_asks_for_one_encode_permit() {
         4,
         crate::provider::delta_encoding::WriteClass::Delta,
         false,
+        crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT,
     )
     .await
     .expect("the budget is installed");
     assert_eq!(free(), 0, "premise: the whole budget is held");
-    let blocked_ids = [4];
+    let blocked_ids = [rows + 1];
     let blocked = Box::pin(RecordBatchStreamAdapter::new(
         schema(),
-        futures::stream::iter(vec![Ok(id_value_batch(schema(), &blocked_ids, &[40]))]),
+        futures::stream::iter(vec![Ok(id_value_batch(
+            schema(),
+            &blocked_ids,
+            &[(rows + 1) * 10],
+        ))]),
     ));
     let mut waiting = Box::pin(fixture.provider.stage_append_files(
         blocked,
@@ -4631,8 +4639,71 @@ async fn a_staged_write_asks_for_one_encode_permit() {
     fixture.commit(staged).await;
     assert_eq!(
         collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
-        rows_of([1, 2, 3, 4]),
+        rows_of(1..=rows + 1),
     );
+}
+
+/// A table's write that asks for more encode permits than are free: into a table
+/// without a primary key it starts at once on what is free, and into a keyed one
+/// it waits `DELTA_FULL_WIDTH_WAIT` for the rest first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_keyed_tables_write_waits_for_its_full_width() {
+    use crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT;
+
+    let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
+        .lock()
+        .await;
+    let _installed = InstalledEncodeBudget;
+    let config = VortexConfig {
+        // Encode shards of 1 MiB, so the write below asks for all 4.
+        target_vortex_file_size_mb: 1,
+        write_concurrency: Some(4),
+        ..Fixture::staging_every_append(VortexConfig::default())
+    };
+    let ctx = SessionContext::new();
+    let plain = Fixture::with_config("width_wait_plain", &ctx, config.clone()).await;
+    let (keyed, _catalog, _tmp) =
+        create_cdc_upsert_table_with_vortex_config("width_wait_keyed", ctx.runtime_env(), config)
+            .await;
+    let rows = 400_000;
+    for (provider, name, waits) in [
+        (&plain.provider, plain.name, false),
+        (&keyed, "width_wait_keyed", true),
+    ] {
+        // A write into an empty table is a bulk load, which has its own rules.
+        insert_batch(provider, id_value_batch_for_range(schema(), 0, 1)).await;
+        crate::provider::write_budget::set_global_encode_concurrency(4);
+        let held = crate::provider::write_budget::acquire_encode_permits(
+            1,
+            crate::provider::delta_encoding::WriteClass::Maintenance,
+            false,
+            DELTA_FULL_WIDTH_WAIT,
+        )
+        .await
+        .expect("the budget is installed");
+        let start = std::time::Instant::now();
+        insert_batch(provider, id_value_batch_for_range(schema(), 1, rows)).await;
+        let elapsed = start.elapsed();
+        drop(held);
+        assert_eq!(
+            unpack_write_shape(
+                provider
+                    .last_write_shape
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            )
+            .0,
+            4,
+            "premise: the write into {name} asks for 4 permits"
+        );
+        assert_eq!(
+            elapsed >= DELTA_FULL_WIDTH_WAIT,
+            waits,
+            "the write into {name} took {elapsed:?}"
+        );
+        let found = collect_id_value_pairs(&ctx, provider, name).await;
+        let expected: Vec<(i64, i64)> = (0..=rows).map(|id| (id, id * 10)).collect();
+        assert!(found == expected, "{name} holds every row once");
+    }
 }
 
 /// A store that counts the size reads (`HEAD`s) of data files, each delayed
