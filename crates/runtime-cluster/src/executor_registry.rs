@@ -1467,11 +1467,13 @@ impl ExecutorRegistry {
 
     /// Whether each partition of `table` is loaded on an executor a query can
     /// be sent to: a ready one that holds no partition the table assigns only
-    /// to others. False without partition metadata, and while the executors are
-    /// changing. Unlike a query, the check does not decide which partitions
-    /// later queries may skip.
+    /// to others. When the executors share one copy of the table (`shared`),
+    /// any ready one that loaded it serves every partition. False without
+    /// partition metadata, and while the executors are changing. Unlike a
+    /// query, the check does not decide which partitions later queries may
+    /// skip.
     #[must_use]
-    pub fn serves_every_partition(&self, table: &TableReference) -> bool {
+    pub fn serves_every_partition(&self, table: &TableReference, shared: bool) -> bool {
         let (Ok(connections), Ok(flight_sql_clients)) = (
             self.connections.try_read(),
             self.flight_sql_clients.try_read(),
@@ -1488,6 +1490,19 @@ impl ExecutorRegistry {
         else {
             return false;
         };
+        let mut readable: HashMap<&String, &HashSet<PartitionKey>> = coverage
+            .get(&normalized_table_name(table))
+            .into_iter()
+            .flat_map(|coverage| &coverage.loaded)
+            .filter(|(executor_id, loaded)| {
+                executors.contains_key(*executor_id)
+                    && self.current_process(executor_id) == loaded.process_id
+            })
+            .map(|(executor_id, loaded)| (executor_id, &loaded.partitions))
+            .collect();
+        if shared {
+            return !readable.is_empty();
+        }
         let owners: HashMap<PartitionKey, &[String]> = metadata
             .partitions
             .iter()
@@ -1498,21 +1513,13 @@ impl ExecutorRegistry {
                 )
             })
             .collect();
-        let readable: HashMap<&String, &HashSet<PartitionKey>> = coverage
-            .get(&normalized_table_name(table))
-            .into_iter()
-            .flat_map(|coverage| &coverage.loaded)
-            .filter(|(executor_id, loaded)| {
-                executors.contains_key(*executor_id)
-                    && self.current_process(executor_id) == loaded.process_id
-                    && loaded.partitions.iter().all(|key| {
-                        owners
-                            .get(key)
-                            .is_none_or(|assigned| assigned.contains(executor_id))
-                    })
+        readable.retain(|executor_id, loaded| {
+            loaded.iter().all(|key| {
+                owners
+                    .get(key)
+                    .is_none_or(|assigned| assigned.contains(executor_id))
             })
-            .map(|(executor_id, loaded)| (executor_id, &loaded.partitions))
-            .collect();
+        });
         owners.iter().all(|(key, assigned)| {
             assigned.iter().any(|executor_id| {
                 readable
@@ -4081,6 +4088,7 @@ mod tests {
         ready_executor(&registry, "executor-2", "").await;
         let table = seed_assigned(&registry, &[]).await;
 
+        assert!(!registry.serves_every_partition(&table, true));
         let error = registry
             .resolve_accelerated_partitions(&table, &id_schema(), true, true)
             .expect_err("no executor has loaded the table");
@@ -4096,6 +4104,7 @@ mod tests {
             &table,
             HashMap::from([("executor-2".to_string(), loaded("", &[]))]),
         );
+        assert!(registry.serves_every_partition(&table, true));
         let partitions = registry
             .resolve_accelerated_partitions(&table, &id_schema(), true, true)
             .expect("an executor loaded the table");
@@ -4322,7 +4331,10 @@ mod tests {
                 ("executor-2".to_string(), loaded("", &[1])),
             ]),
         );
-        assert!(!registry.serves_every_partition(&table), "one is not ready");
+        assert!(
+            !registry.serves_every_partition(&table, false),
+            "one is not ready"
+        );
         ready_executor(&registry, "executor-2", "").await;
         for (why, first, whole) in [
             ("each holds its partition", loaded("p2", &[0]), true),
@@ -4337,7 +4349,15 @@ mod tests {
                     ("executor-2".to_string(), loaded("", &[1])),
                 ]),
             );
-            assert_eq!(registry.serves_every_partition(&table), whole, "{why}");
+            assert_eq!(
+                registry.serves_every_partition(&table, false),
+                whole,
+                "{why}"
+            );
+            assert!(
+                registry.serves_every_partition(&table, true),
+                "{why}: the other executor serves all of a shared copy"
+            );
         }
         let coverage = registry.coverage.read();
         assert_eq!(coverage[&normalized_table_name(&table)].last_complete, None);

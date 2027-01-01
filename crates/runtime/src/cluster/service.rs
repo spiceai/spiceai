@@ -73,9 +73,10 @@ use tonic::{
     transport::{ClientTlsConfig, Endpoint},
 };
 
+use crate::accelerated::AcceleratedTable;
 use crate::cluster::peer::{Advertised, authorize_executor_claim, registered_elsewhere_message};
 use crate::cluster::{
-    ExecutorRegistry, TablePartitions,
+    ExecutorRegistry, TablePartitions, accelerated_partition_provider,
     {SchedulerPeers, partition::partition_value_to_bytes},
 };
 use crate::datafusion::{
@@ -1650,9 +1651,8 @@ pub(crate) async fn evaluate_table_readiness(datafusion: &DataFusion, table: &Ta
         // exhausts the memory pool. The executor always reports per served
         // table it is assigned (unknown stats when unavailable — see
         // `local_executor_table_statistics`), after its load report and
-        // periodically. A table without partitions has no rows to size and no
-        // executor reports on it. Only gates distributed mode: single-node has
-        // no registry.
+        // periodically. A table without partitions may never get a report. Only
+        // gates distributed mode: single-node has no registry.
         if let Some(registry) = registry
             && !metadata.partitions.is_empty()
             && !registry.has_statistics_for(table)
@@ -1694,11 +1694,13 @@ async fn queries_can_read(
     registry: &ExecutorRegistry,
     table: &TableReference,
 ) -> bool {
-    if datafusion.get_table(table).await.is_none() {
+    let Some(provider) = datafusion.get_table(table).await else {
         return false;
-    }
+    };
+    let shared = accelerated_partition_provider::executor_held(provider.as_ref())
+        .is_some_and(AcceleratedTable::executors_share);
     update_table_coverage(datafusion, table).await;
-    registry.serves_every_partition(table)
+    registry.serves_every_partition(table, shared)
 }
 
 /// Re-evaluates readiness for every table with at least one recorded executor
