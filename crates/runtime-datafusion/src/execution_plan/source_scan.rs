@@ -207,14 +207,14 @@ mod tests {
 
     /// Answers `support` for every filter and records what a scan is handed.
     #[derive(Debug)]
-    struct Source {
+    struct RecordingSource {
         rows: MemTable,
         support: TableProviderFilterPushDown,
         handed: Mutex<Vec<Handed>>,
     }
 
     #[async_trait]
-    impl TableProvider for Source {
+    impl TableProvider for RecordingSource {
         fn schema(&self) -> SchemaRef {
             self.rows.schema()
         }
@@ -244,7 +244,7 @@ mod tests {
         }
     }
 
-    fn source(support: TableProviderFilterPushDown) -> Source {
+    fn source(support: TableProviderFilterPushDown) -> RecordingSource {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("city", DataType::Utf8, true),
@@ -266,7 +266,7 @@ mod tests {
             ],
         )
         .expect("batch builds");
-        Source {
+        RecordingSource {
             rows: MemTable::try_new(
                 schema,
                 vec![vec![batch.slice(0, 2)], vec![batch.slice(2, 2)]],
@@ -277,7 +277,7 @@ mod tests {
         }
     }
 
-    async fn ids(source: &Source, filters: &[Expr], limit: Option<usize>) -> Vec<i64> {
+    async fn ids(source: &RecordingSource, filters: &[Expr], limit: Option<usize>) -> Vec<i64> {
         let ctx = SessionContext::new();
         // The accelerator holds text as another type than the source.
         let table = Schema::new(vec![
