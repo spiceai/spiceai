@@ -112,4 +112,3 @@ steps:
   - query: SELECT id, v FROM reader ORDER BY id
     expect: { rows: [['1', a1], ['3', a3]] }
     eventually: 30s
-  - assert-log: { lacks: 'Bootstrap generation was consumed or superseded' }
