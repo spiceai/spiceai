@@ -199,9 +199,28 @@ impl AzureBlobFS {
     /// once the connector is created, and the stores the dataset reads are built after that.
     fn check_store_settings(&self, dataset: &DatasetSpec) -> DataConnectorResult<()> {
         self.check_store_of(dataset, dataset.from.as_str())?;
-        match dataset.params.get("schema_source_path") {
-            Some(schema_source) => self.check_store_of(dataset, schema_source),
-            None => Ok(()),
+        let Some(schema_source) = dataset.params.get("schema_source_path") else {
+            return Ok(());
+        };
+        let names_account = |url: &str| Url::parse(url).is_ok_and(|url| !url.username().is_empty());
+        if !self.is_set("account") && names_account(&dataset.from) && !names_account(schema_source)
+        {
+            return Err(self.refused(
+                dataset,
+                "`schema_source_path` names no storage account. Set `abfs_account`, or write it as 'abfs://<container>@<account>.dfs.core.windows.net/<path>'.",
+            ));
+        }
+        self.check_store_of(dataset, schema_source)
+    }
+
+    fn refused(&self, dataset: &DatasetSpec, cause: &str) -> DataConnectorError {
+        DataConnectorError::InvalidConfigurationNoSource {
+            dataconnector: format!("{self}"),
+            message: format!(
+                "{} Verify `from` and the dataset's `params`. For details, visit: {ABFS_DOCS}#params",
+                self.params.redact_error_message(cause)
+            ),
+            connector_component: ConnectorComponent::from(dataset),
         }
     }
 
@@ -212,14 +231,15 @@ impl AzureBlobFS {
                 .into_owned()
                 .collect();
         url.set_fragment(None);
-        let refused = |cause: String| DataConnectorError::InvalidConfigurationNoSource {
-            dataconnector: format!("{self}"),
-            message: format!(
-                "{} Verify `from` and the dataset's `params`. For details, visit: {ABFS_DOCS}#params",
-                self.params.redact_error_message(&cause)
-            ),
-            connector_component: ConnectorComponent::from(dataset),
-        };
+        let refused = |cause: String| self.refused(dataset, &cause);
+        if !matches!(
+            Url::parse(from).as_ref().map(Url::scheme),
+            Ok("abfs" | "abfss")
+        ) {
+            return Err(refused(format!(
+                "'{from}' is not an 'abfs://' or 'abfss://' URL."
+            )));
+        }
         ListingTableUrl::parse(from).map_err(|error| refused(format!("{error}.")))?;
         url.set_scheme("abfss")
             .map_err(|()| refused(format!("'{from}' is not an Azure URL.")))?;
@@ -923,9 +943,8 @@ mod tests {
         assert!(error.is_retriable(), "{message}");
     }
 
-    /// The account in `from` is not the account of a schema source that names none.
     #[tokio::test]
-    async fn a_schema_source_without_an_account_is_refused() {
+    async fn a_schema_source_names_its_own_account_and_an_azure_scheme() {
         let connector = create_test_connector(create_test_parameters(Vec::new()).await);
         let mut dataset = DatasetSpec::new(
             "abfs://container@account.dfs.core.windows.net/path/",
@@ -937,6 +956,10 @@ mod tests {
                 true,
             ),
             ("abfs://container/path/a.csv", false),
+            (
+                "abfsss://container@account.dfs.core.windows.net/path/a.csv",
+                false,
+            ),
         ] {
             dataset
                 .params
