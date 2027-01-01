@@ -97,6 +97,7 @@ mod finish_when_dropped;
 mod first_load_pk;
 pub(crate) mod fsync_tier;
 pub(crate) mod hand_over;
+pub(crate) mod held_rows;
 pub(crate) mod inline_flush;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
@@ -169,6 +170,7 @@ pub use compaction::{
 };
 pub use context::CayenneContext;
 pub use hand_over::WritePermit;
+pub use held_rows::{HeldRows, INGEST_LOG_CHECKPOINT, TableHeldRows};
 pub use inline_flush::{InlineFlushHold, InlineFlushStep};
 pub use mem_tier::SlotAdvancer;
 pub use mem_tier_budget::{
@@ -194,8 +196,9 @@ pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
 pub use staged_files::merged_snapshot::{HandedOutMerge, MergedSnapshot};
 pub use staged_files::{
-    StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows, StagedRowsBound,
-    StagedTextRun, StagedTextRunFile, check_test_settings as check_staged_test_settings,
+    StageAs, StagedBatch, StagedBatchId, StagedCheckpoint, StagedCommit, StagedFile, StagedRows,
+    StagedRowsBound, StagedTextRun, StagedTextRunFile,
+    check_test_settings as check_staged_test_settings,
 };
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
@@ -203,7 +206,7 @@ pub use table::{
     BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
     FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
     LookupIndexSnapshotHold, MergeCommitOutcome, PartlyVisibleBatch, PreparedAppendSnapshotPublish,
-    ScanViewReuse, SnapshotDirPins, TextQueryHold, replica_lags, sort_fits_one_merge,
+    ScanViewReuse, SnapshotDirPins, TextQueryHold, commit_lags, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{

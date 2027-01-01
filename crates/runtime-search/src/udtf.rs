@@ -87,24 +87,68 @@ pub fn searched_table_argument(args: &[Expr]) -> Option<TableReference> {
     }
 }
 
-/// The tables the `text_search` and `vector_search` calls among `args` search. `rrf` and
-/// `rerank` take such calls as arguments.
+/// The tables a call of the table function `function` with `args` reads, when the call
+/// names every one of them: a `text_search` or `vector_search` call names the table it
+/// searches, and an `rrf` or `rerank` call holds such calls as arguments.
+///
+/// `None` when that cannot be shown, and the call may read what it does not name: for
+/// any other function; for a search whose table argument is not a table name; for an
+/// `rrf` or `rerank` that holds no search; and for a call with an argument that is
+/// neither a value computed from the input row nor one of these calls (a subquery, or a
+/// call of any other function, which may be a table function).
 #[must_use]
-pub fn searched_tables_in_arguments(args: &[Expr]) -> Vec<TableReference> {
+pub fn tables_named_by_call(function: &str, args: &[Expr]) -> Option<Vec<TableReference>> {
     let mut tables = Vec::new();
-    for arg in args {
-        // The closure is infallible, so the returned Result cannot be an error.
-        let _ = arg.apply(|expr| {
-            if let Expr::ScalarFunction(call) = expr
-                && is_search_function(call.func.name())
-                && let Some(table) = searched_table_argument(&call.args)
-            {
-                tables.push(table);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        });
+    call_names_its_tables(function, args, &mut tables).then_some(tables)
+}
+
+fn call_names_its_tables(function: &str, args: &[Expr], tables: &mut Vec<TableReference>) -> bool {
+    let searches = is_search_function(function);
+    if searches {
+        let Some(table) = searched_table_argument(args) else {
+            return false;
+        };
+        tables.push(table);
+    } else if function != crate::rrf::RRF_UDF_NAME && function != crate::rerank::RERANK_UDTF_NAME {
+        return false;
     }
-    tables
+    let named_before = tables.len();
+    args.iter()
+        .all(|arg| argument_names_its_tables(arg, tables))
+        && (searches || tables.len() > named_before)
+}
+
+/// Whether `arg` reads no table, or only the tables of the calls it holds, which it
+/// adds to `tables`.
+fn argument_names_its_tables(arg: &Expr, tables: &mut Vec<TableReference>) -> bool {
+    let mut named = true;
+    // The closure is infallible, so the returned Result cannot be an error.
+    let _ = arg.apply(|expr| {
+        let (walk, names) = match expr {
+            // Values of the input row, and a table's name as a search takes it.
+            Expr::Literal(..)
+            | Expr::Column(_)
+            | Expr::OuterReferenceColumn(..)
+            | Expr::Alias(_)
+            | Expr::Cast(_)
+            | Expr::TryCast(_)
+            | Expr::Negative(_)
+            | Expr::BinaryExpr(_) => (TreeNodeRecursion::Continue, true),
+            // A list of queries or of values.
+            Expr::ScalarFunction(call) if call.func.name() == "make_array" => {
+                (TreeNodeRecursion::Continue, true)
+            }
+            // A search, or an `rrf` or `rerank` of searches, checked with its own arguments.
+            Expr::ScalarFunction(call) => (
+                TreeNodeRecursion::Jump,
+                call_names_its_tables(call.func.name(), &call.args, tables),
+            ),
+            _ => (TreeNodeRecursion::Stop, false),
+        };
+        named &= names;
+        Ok(if names { walk } else { TreeNodeRecursion::Stop })
+    });
+    named
 }
 
 /// Whether `name` is `text_search` or `vector_search`, the table functions that search
@@ -475,6 +519,179 @@ impl TextSearchTableFuncArgs {
                     self.tbl
                 ))),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::expr::Alias;
+    use datafusion::logical_expr::{ColumnarValue, LogicalPlanBuilder, Volatility, create_udf};
+
+    use super::*;
+
+    /// A call of the function `name`, as a table function call is held among the
+    /// arguments of another.
+    fn call(name: &str, args: Vec<Expr>) -> Expr {
+        let function = create_udf(
+            name,
+            vec![],
+            DataType::Utf8,
+            Volatility::Stable,
+            Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))),
+        );
+        Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(function), args))
+    }
+
+    fn table(name: &str) -> Expr {
+        Expr::Column(Column::new_unqualified(name))
+    }
+
+    fn text(value: &str) -> Expr {
+        Expr::Literal(ScalarValue::Utf8(Some(value.to_string())), None)
+    }
+
+    /// A column of the `LATERAL` input.
+    fn of_the_row(column: &str) -> Expr {
+        Expr::Column(Column::new(Some("q"), column))
+    }
+
+    fn parameter(name: &str) -> FieldMetadata {
+        FieldMetadata::new(BTreeMap::from([(
+            "spice.parameter_name".to_string(),
+            name.to_string(),
+        )]))
+    }
+
+    /// `name => value` for a literal, and for a value read from the input row.
+    fn named(name: &str, value: Expr) -> Expr {
+        match value {
+            Expr::Literal(value, _) => Expr::Literal(value, Some(parameter(name))),
+            value => Expr::Alias(
+                Alias::new(value, None::<TableReference>, name)
+                    .with_metadata(Some(parameter(name))),
+            ),
+        }
+    }
+
+    fn named_tables(names: &[&str]) -> Option<Vec<TableReference>> {
+        Some(
+            names
+                .iter()
+                .map(|name| TableReference::bare(*name))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_search_call_names_the_table_it_searches() {
+        assert_eq!(
+            tables_named_by_call("text_search", &[table("docs"), of_the_row("term")]),
+            named_tables(&["docs"])
+        );
+        assert_eq!(
+            tables_named_by_call(
+                "text_search",
+                &[
+                    named("limit", Expr::Literal(ScalarValue::Int64(Some(3)), None)),
+                    table("docs"),
+                    of_the_row("term"),
+                ]
+            ),
+            named_tables(&["docs"]),
+            "a named argument first"
+        );
+        assert_eq!(
+            tables_named_by_call(
+                "vector_search",
+                &[
+                    table("vdocs"),
+                    call("make_array", vec![text("a"), of_the_row("term")]),
+                ]
+            ),
+            named_tables(&["vdocs"]),
+            "several queries"
+        );
+    }
+
+    #[test]
+    fn a_fusion_of_searches_names_the_table_of_each() {
+        let fused = vec![
+            call("text_search", vec![table("docs"), text("zulu")]),
+            call("vector_search", vec![table("vdocs"), text("zulu")]),
+            named("limit", of_the_row("n")),
+        ];
+        assert_eq!(
+            tables_named_by_call("rrf", &fused),
+            named_tables(&["docs", "vdocs"])
+        );
+        assert_eq!(
+            tables_named_by_call("rerank", &[call("rrf", fused), text("zulu")]),
+            named_tables(&["docs", "vdocs"])
+        );
+    }
+
+    #[test]
+    fn a_call_that_does_not_name_every_table_it_reads_names_none() {
+        let docs = || call("text_search", vec![table("docs"), text("zulu")]);
+        let subquery = datafusion::logical_expr::scalar_subquery(Arc::new(
+            LogicalPlanBuilder::empty(true).build().expect("plan"),
+        ));
+        for (why, function, args) in [
+            (
+                "a function that is no search",
+                "read_rows",
+                vec![table("docs")],
+            ),
+            (
+                "a search whose table is a string",
+                "text_search",
+                vec![text("docs"), text("zulu")],
+            ),
+            (
+                "a search whose table is computed",
+                "text_search",
+                vec![call("lower", vec![text("docs")]), text("zulu")],
+            ),
+            (
+                "a search with no table",
+                "text_search",
+                vec![named(
+                    "limit",
+                    Expr::Literal(ScalarValue::Int64(Some(3)), None),
+                )],
+            ),
+            (
+                "a search whose query another function computes",
+                "text_search",
+                vec![table("docs"), call("lower", vec![of_the_row("term")])],
+            ),
+            (
+                "a search whose query is a subquery",
+                "text_search",
+                vec![table("docs"), subquery],
+            ),
+            (
+                "a fusion with a search that names no table",
+                "rrf",
+                vec![
+                    docs(),
+                    call("vector_search", vec![text("vdocs"), text("zulu")]),
+                ],
+            ),
+            (
+                "a fusion with a call that is no search",
+                "rrf",
+                vec![docs(), call("read_rows", vec![table("notes")])],
+            ),
+            (
+                "a fusion of no search",
+                "rrf",
+                vec![named("limit", of_the_row("n"))],
+            ),
+        ] {
+            assert_eq!(tables_named_by_call(function, &args), None, "{why}");
         }
     }
 }

@@ -1275,7 +1275,14 @@ impl Query {
         cache_status: CacheStatus,
     ) -> CacheStatus {
         match df.results_cache_provider() {
-            Some(provider) if provider.cache_is_enabled_for_plan(plan) => cache_status,
+            Some(provider)
+                if provider.cache_is_enabled_for_plan_naming(
+                    plan,
+                    &super::search_dependencies::lateral_call_names_its_tables,
+                ) =>
+            {
+                cache_status
+            }
             _ => CacheStatus::CacheDisabled,
         }
     }

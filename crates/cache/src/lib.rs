@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use byte_unit::Byte;
 use datafusion::common::TableReference;
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::table_function::TableFunctionApply;
 use fundu::ParseError;
 use http::HeaderValue;
 use key::CacheKey;
@@ -340,6 +341,10 @@ pub trait CacheProvider<V: Clone + Send + Sync + 'static>:
 pub trait TabledCacheProvider<V: AsTableRefs + Clone + Send + Sync + 'static>:
     CacheProvider<V>
 {
+    /// Fence cached results for a table whose writes are acknowledged on another instance.
+    /// Clearing the fence also rejects results read during the transition.
+    fn set_external_writer(&self, table: &TableReference, external: bool);
+
     /// Invalidates all cache entries for the specified table.
     ///
     /// Awaiting this is what lets an implementation take its work off the calling runtime
@@ -970,6 +975,9 @@ const MOST_TRACKED_TABLES: usize = 2 * MAX_TRACKED_TABLES;
 
 #[derive(Default)]
 pub(crate) struct TableChangeState {
+    /// A different process can publish rows without stamping this clock.
+    /// Keep these dependencies across clock compaction until deregistration.
+    external: HashSet<TableReference>,
     changed_at: std::collections::HashMap<u64, std::time::Instant>,
     /// Stands in for every table dropped from `changed_at`. Holds the
     /// newest instant among the dropped entries, which is `>=` the true
@@ -989,6 +997,47 @@ pub(crate) struct TableChangeState {
 }
 
 impl TableChangeClock {
+    fn set_external_writer(&self, table: &TableReference, external: bool) {
+        self.set_external_writers(&[table.clone()], external);
+    }
+
+    /// Sets or clears the flag of each of `tables` under one lock. Clearing a
+    /// flag that was set records a change of its table now, as any change is
+    /// recorded: counted from the end of the table's read lag.
+    fn set_external_writers(&self, tables: &[TableReference], external: bool) {
+        let tables = tables.iter().map(|table| {
+            TableReference::full(
+                table.catalog().unwrap_or(SPICE_DEFAULT_CATALOG),
+                table.schema().unwrap_or(SPICE_DEFAULT_SCHEMA),
+                table.table(),
+            )
+        });
+        if external {
+            self.state.write().external.extend(tables);
+            return;
+        }
+        // The lag is asked of the table's engine before the lock every lookup takes.
+        let asked = std::time::Instant::now();
+        let cleared: Vec<_> = tables
+            .map(|table| {
+                let key = Self::resolved_key(&table);
+                let readable = self.readable_from(key, asked);
+                (table, key, readable)
+            })
+            .collect();
+        let mut state = self.state.write();
+        // Stamped under the lock, so every read that began while a flag was
+        // still set began before the change it is measured against.
+        let now = std::time::Instant::now();
+        for (table, key, readable) in cleared {
+            if state.external.remove(&table) {
+                let lag = readable.saturating_duration_since(asked);
+                let at = now.checked_add(lag).unwrap_or(readable);
+                Self::record_change_locked(&mut state, key, at);
+            }
+        }
+    }
+
     /// Key a table by a hash of its fully-resolved `catalog.schema.table`
     /// form, so that differently-qualified references to the same physical
     /// table collide — matching [`resolved_table_match`].
@@ -1221,8 +1270,9 @@ impl TableChangeClock {
         latest
     }
 
-    /// Returns `true` if any of `tables` changed at or after `since`, or is
-    /// changing now (between [`Self::begin_change`] and [`Self::end_change`]).
+    /// Returns `true` if any of `tables` changed at or after `since`, is
+    /// changing now (between [`Self::begin_change`] and [`Self::end_change`]),
+    /// or is written by another instance ([`Self::set_external_writer`]).
     ///
     /// Ties count as changed: a change recorded in the same instant
     /// as the read began must be assumed to have happened first, since serving
@@ -1237,6 +1287,13 @@ impl TableChangeClock {
             && tables
                 .iter()
                 .any(|table_ref| state.changing.contains_key(&Self::resolved_key(table_ref)))
+        {
+            return true;
+        }
+        if !state.external.is_empty()
+            && tables
+                .iter()
+                .any(|table_ref| resolved_table_match(&state.external, table_ref))
         {
             return true;
         }
@@ -1635,6 +1692,22 @@ impl QueryResultsCacheProvider {
         self.cache.invalidate_all().await;
     }
 
+    /// A replica cannot rely on local invalidations for writes acknowledged
+    /// elsewhere. Fence SQL and search-function hits and in-flight stores
+    /// for the duration of that registration.
+    pub fn set_external_writer(&self, table: &TableReference, external: bool) {
+        let table = TableReference::full(
+            table.catalog().unwrap_or(SPICE_DEFAULT_CATALOG),
+            table.schema().unwrap_or(SPICE_DEFAULT_SCHEMA),
+            table.table(),
+        );
+        let dependency = search_function_dependency(&table);
+        // Clearing invalidates reads that overlapped the transition back to
+        // local changes before releasing the clock to cache hits.
+        self.table_changes
+            .set_external_writers(&[table, dependency], external);
+    }
+
     /// Evicts the results read through a search table function over `table`, the
     /// ones that record its [`search_function_dependency`], as a refresh of
     /// `table` evicts its search results.
@@ -1881,10 +1954,25 @@ impl QueryResultsCacheProvider {
     /// `Temporary` table, anywhere including in a subquery, is never cached
     /// either: that is how a table function whose rows can change between
     /// executions is planned (remote and search table functions, and SQL and
-    /// WASM table functions not declared `immutable`). Such queries report no
-    /// results-cache status.
+    /// WASM table functions not declared `immutable`). A bound LATERAL table
+    /// function also cannot be cached: its data dependency is hidden in the
+    /// binding rather than a table scan. Such queries report no results-cache
+    /// status.
     #[must_use]
     pub fn cache_is_enabled_for_plan(&self, plan: &LogicalPlan) -> bool {
+        self.cache_is_enabled_for_plan_naming(plan, &|_| false)
+    }
+
+    /// [`Self::cache_is_enabled_for_plan`], except that a bound LATERAL table
+    /// function is cached when `names_its_tables` answers `true` for it: the
+    /// call itself names every table it reads (a search call names the table
+    /// it searches), and the caller records them with the result.
+    #[must_use]
+    pub fn cache_is_enabled_for_plan_naming(
+        &self,
+        plan: &LogicalPlan,
+        names_its_tables: &dyn Fn(&TableFunctionApply) -> bool,
+    ) -> bool {
         use datafusion::common::tree_node::TreeNodeRecursion;
 
         // `apply_with_subqueries`, not an `inputs()` walk: a subquery in an
@@ -1894,7 +1982,7 @@ impl QueryResultsCacheProvider {
         let mut cacheable = true;
         // The closure is infallible, so the returned Result cannot be an error.
         let _ = plan.apply_with_subqueries(|node| {
-            if self.plan_node_is_cacheable(node) {
+            if self.plan_node_is_cacheable(node, names_its_tables) {
                 Ok(TreeNodeRecursion::Continue)
             } else {
                 cacheable = false;
@@ -1906,7 +1994,14 @@ impl QueryResultsCacheProvider {
     }
 
     /// Checks one plan node, not its inputs or subqueries.
-    fn plan_node_is_cacheable(&self, node: &LogicalPlan) -> bool {
+    fn plan_node_is_cacheable(
+        &self,
+        node: &LogicalPlan,
+        names_its_tables: &dyn Fn(&TableFunctionApply) -> bool,
+    ) -> bool {
+        if let Some(apply) = TableFunctionApply::from_plan(node) {
+            return names_its_tables(apply);
+        }
         match node {
             LogicalPlan::TableScan(source, ..) => {
                 // Table-function providers whose rows can change between
@@ -2042,6 +2137,88 @@ mod tests {
     use utils::tests::parse_sql_to_logical_plan;
 
     use super::*;
+
+    #[test]
+    fn external_writer_fences_only_its_table_and_stamps_the_transition() {
+        let clock = TableChangeClock::default();
+        let remote = TableReference::bare("remote");
+        let local = TableReference::bare("local");
+        let remote_only = HashSet::from([remote.clone()]);
+        let local_only = HashSet::from([local]);
+        let before = Instant::now();
+
+        clock.set_external_writer(&remote, true);
+        assert!(clock.changed_since(&remote_only, before));
+        assert!(!clock.changed_since(&local_only, before));
+
+        clock.set_external_writer(&remote, false);
+        assert!(clock.changed_since(&remote_only, before));
+        assert!(!clock.changed_since(&local_only, before));
+
+        let after = Instant::now();
+        assert!(!clock.changed_since(&remote_only, after));
+    }
+
+    /// A table written by another instance and under a publication mark at once
+    /// stays out of the caches until both have ended, whichever ends first. The
+    /// flag's end is a change of the table like any other: a read is kept again
+    /// only from that instant plus the table's read lag.
+    #[test]
+    fn an_external_writer_and_a_publication_mark_keep_a_table_out_until_both_end() {
+        use std::time::Duration;
+
+        const LAG: Duration = Duration::from_secs(10);
+        const LONG_AFTER: Duration = Duration::from_hours(1);
+
+        for flag_ends_first in [true, false] {
+            let clock = TableChangeClock::default();
+            let docs = TableReference::bare("docs");
+            let read_docs: HashSet<TableReference> = [docs.clone()].into();
+            let other: HashSet<TableReference> = [TableReference::bare("other")].into();
+            let table = Arc::new(LAG);
+            clock.add_read_lag(&docs, lag_of(&table));
+            let before = Instant::now();
+
+            clock.set_external_writer(&docs, true);
+            clock.begin_change(&docs);
+            assert!(clock.changed_since(&read_docs, before + LONG_AFTER));
+            assert!(!clock.changed_since(&other, before));
+
+            // The mark ends at `before`: what keeps the table out from here on,
+            // and what decides when it is kept again, is the flag alone.
+            let (cleared_after, cleared_by);
+            if flag_ends_first {
+                cleared_after = Instant::now();
+                clock.set_external_writer(&docs, false);
+                cleared_by = Instant::now();
+                assert!(
+                    clock.changed_since(&read_docs, before + LONG_AFTER),
+                    "the mark is still open"
+                );
+                clock.end_change(&docs, Some(before));
+            } else {
+                clock.end_change(&docs, Some(before));
+                assert!(
+                    clock.changed_since(&read_docs, before + LONG_AFTER),
+                    "the flag is still set"
+                );
+                cleared_after = Instant::now();
+                clock.set_external_writer(&docs, false);
+                cleared_by = Instant::now();
+            }
+
+            let counted_from = clock
+                .latest_change(&read_docs)
+                .expect("the flag's end is recorded");
+            assert!(
+                cleared_after + LAG <= counted_from && counted_from <= cleared_by + LAG,
+                "flag_ends_first={flag_ends_first}: the change counts from the cleared instant plus the read lag"
+            );
+            assert!(clock.changed_since(&read_docs, counted_from));
+            assert!(!clock.changed_since(&read_docs, counted_from + Duration::from_nanos(1)));
+            assert!(!clock.changed_since(&other, before));
+        }
+    }
 
     #[test]
     fn resolved_table_match_bare_vs_fully_qualified() {
@@ -3793,6 +3970,84 @@ mod tests {
         }
     }
 
+    /// What a table function bound to the rows of a `LATERAL` input returns.
+    #[derive(Debug)]
+    struct BoundRows(arrow::datatypes::SchemaRef);
+
+    impl datafusion::logical_expr::table_function::TableFunctionSource for BoundRows {
+        fn schema(&self) -> arrow::datatypes::SchemaRef {
+            Arc::clone(&self.0)
+        }
+    }
+
+    /// `input` with the table function `function` bound to each of its rows, as
+    /// `FROM input CROSS JOIN LATERAL function(...)` is planned.
+    fn lateral_call(function: &str, input: LogicalPlan) -> LogicalPlan {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::logical_expr::table_function::BoundTableFunction;
+
+        let rows = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        TableFunctionApply {
+            function_name: function.to_string(),
+            call_arguments: Vec::new(),
+            schema: Arc::clone(input.schema()),
+            input: Arc::new(input),
+            function: BoundTableFunction {
+                source: Arc::new(BoundRows(rows)),
+                arguments: Vec::new(),
+                is_volatile: false,
+            },
+            preserve_unmatched: false,
+            predicate: None,
+            projection: Vec::new(),
+        }
+        .into_plan()
+    }
+
+    /// A table function bound to the rows of a `LATERAL` input reads what no scan
+    /// of the plan names, so its plan is not cached, wherever the call is in the
+    /// plan. It is cached only when the caller answers that the call itself
+    /// names every table it reads, and a call the caller does not know stays out.
+    #[tokio::test]
+    async fn test_cache_is_disabled_for_a_lateral_table_function_unless_it_names_its_tables() {
+        let cache_provider =
+            QueryResultsCacheProvider::try_new(&SQLResultsCacheConfig::default(), Box::new([]))
+                .expect("valid cache provider");
+        let customers = parse_sql_to_logical_plan("SELECT * FROM customer").await;
+        assert!(
+            cache_provider.cache_is_enabled_for_plan(&customers),
+            "premise: the input alone is cached"
+        );
+
+        let bound = lateral_call("read_rows", customers.clone());
+        let under_a_limit = datafusion::logical_expr::LogicalPlanBuilder::from(lateral_call(
+            "read_rows",
+            customers.clone(),
+        ))
+        .limit(0, Some(1))
+        .expect("limit")
+        .build()
+        .expect("plan");
+        let names = |apply: &TableFunctionApply| apply.function_name == "names_its_table";
+        for plan in [&bound, &under_a_limit] {
+            assert!(!cache_provider.cache_is_enabled_for_plan(plan));
+            assert!(!cache_provider.cache_is_enabled_for_plan_naming(plan, &|_| false));
+            assert!(
+                !cache_provider.cache_is_enabled_for_plan_naming(plan, &names),
+                "a call the caller does not know"
+            );
+            assert!(cache_provider.cache_is_enabled_for_plan_naming(plan, &|_| true));
+        }
+        let named = lateral_call("names_its_table", customers.clone());
+        assert!(!cache_provider.cache_is_enabled_for_plan(&named));
+        assert!(cache_provider.cache_is_enabled_for_plan_naming(&named, &names));
+        let both = lateral_call("read_rows", named);
+        assert!(
+            !cache_provider.cache_is_enabled_for_plan_naming(&both, &names),
+            "one call of two names its tables"
+        );
+    }
+
     /// A recursive CTE's work table is a `Temporary` scan of the rows the query
     /// derives itself, so it leaves a recursive query cacheable; a volatile
     /// function or a `Temporary` table function inside the recursion still
@@ -4146,6 +4401,7 @@ mod tests {
     struct RecordingCache<V> {
         fails: bool,
         calls: Arc<std::sync::atomic::AtomicUsize>,
+        external: parking_lot::Mutex<HashSet<TableReference>>,
         _marker: std::marker::PhantomData<fn() -> V>,
     }
 
@@ -4156,6 +4412,7 @@ mod tests {
                 Arc::new(Self {
                     fails,
                     calls: Arc::clone(&calls),
+                    external: parking_lot::Mutex::new(HashSet::new()),
                     _marker: std::marker::PhantomData,
                 }),
                 calls,
@@ -4229,6 +4486,15 @@ mod tests {
 
     #[async_trait]
     impl<V: AsTableRefs + Clone + Send + Sync + 'static> TabledCacheProvider<V> for RecordingCache<V> {
+        fn set_external_writer(&self, table: &TableReference, external: bool) {
+            let mut writers = self.external.lock();
+            if external {
+                writers.insert(table.clone());
+            } else {
+                writers.remove(table);
+            }
+        }
+
         async fn invalidate_for_table(&self, _table_ref: TableReference) -> Result<()> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.fails {
@@ -4239,8 +4505,10 @@ mod tests {
                 Ok(())
             }
         }
-        fn tables_changed_since(&self, _tables: &HashSet<TableReference>, _since: Instant) -> bool {
-            false
+        fn tables_changed_since(&self, tables: &HashSet<TableReference>, _since: Instant) -> bool {
+            tables
+                .iter()
+                .any(|table| self.external.lock().contains(table))
         }
         fn begin_table_change(&self, _table_ref: &TableReference) {}
         fn end_table_change(&self, _table_ref: &TableReference, _changed_at: Option<Instant>) {}

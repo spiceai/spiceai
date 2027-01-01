@@ -22,7 +22,8 @@ limitations under the License.
 //! searches. After `LATERAL` it is planned as a [`TableFunctionApply`], which keeps the
 //! call as written. `rrf` and `rerank` are planned as `Temporary` scans, which are never
 //! cached, except after `LATERAL`, where they too are a [`TableFunctionApply`] that holds
-//! the searches they fuse or rerank as arguments.
+//! the searches they fuse or rerank as arguments. A `LATERAL` call is cached only when
+//! it names every table it reads ([`lateral_call_names_its_tables`]).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -31,9 +32,7 @@ use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::table_function::TableFunctionApply;
-use runtime_search::udtf::{
-    is_search_function, searched_table_argument, searched_tables_in_arguments,
-};
+use runtime_search::udtf::tables_named_by_call;
 
 /// The table a `text_search` or `vector_search` provider searches, or `None` for
 /// any other provider.
@@ -42,15 +41,19 @@ fn searched_table(provider: &dyn TableProvider) -> Option<TableReference> {
         .or_else(|| crate::embeddings::udtf::searched_table(provider))
 }
 
-/// The tables the `LATERAL` call `apply` searches: the table of a `text_search` or
-/// `vector_search` call, or of each such call among the arguments of another function.
-fn lateral_searched_tables(apply: &TableFunctionApply) -> Vec<TableReference> {
-    if is_search_function(&apply.function_name) {
-        return searched_table_argument(&apply.call_arguments)
-            .into_iter()
-            .collect();
-    }
-    searched_tables_in_arguments(&apply.call_arguments)
+/// The tables the `LATERAL` call `apply` reads, when the call names every one of
+/// them (see [`tables_named_by_call`]): the table of a `text_search` or
+/// `vector_search` call, or those of the searches an `rrf` or `rerank` call holds.
+/// `None` for a call that does not name what it reads.
+fn lateral_searched_tables(apply: &TableFunctionApply) -> Option<Vec<TableReference>> {
+    tables_named_by_call(&apply.function_name, &apply.call_arguments)
+}
+
+/// Whether the results of a plan that holds the `LATERAL` call `apply` may be cached:
+/// only when the call names every table it reads, which [`with_searched_tables`]
+/// then records. Any other bound table function reads what the plan does not show.
+pub(super) fn lateral_call_names_its_tables(apply: &TableFunctionApply) -> bool {
+    lateral_searched_tables(apply).is_some()
 }
 
 /// The tables the plan node `node` reads through a search table function.
@@ -62,7 +65,9 @@ fn node_searched_tables(node: &LogicalPlan) -> Vec<TableReference> {
             .into_iter()
             .collect();
     }
-    TableFunctionApply::from_plan(node).map_or_default(lateral_searched_tables)
+    TableFunctionApply::from_plan(node)
+        .and_then(lateral_searched_tables)
+        .unwrap_or_default()
 }
 
 /// The table set a results-cache entry for `plan` records: `input_tables` and the

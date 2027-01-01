@@ -385,6 +385,10 @@ impl<
     H: Hasher + Send + Sync + 'static,
 > TabledCacheProvider<V> for LruCache<V, T, H>
 {
+    fn set_external_writer(&self, table: &TableReference, external: bool) {
+        self.table_changes.set_external_writer(table, external);
+    }
+
     async fn invalidate_for_table(&self, table_ref: TableReference) -> Result<()> {
         let table_name = crate::invalidated_table_name(&table_ref);
 
