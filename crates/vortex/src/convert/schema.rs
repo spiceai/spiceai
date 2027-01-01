@@ -31,6 +31,20 @@ pub fn calculate_physical_schema(
     reference_logical_schema: &Schema,
     arrow_session: &ArrowSession,
 ) -> DFResult<Schema> {
+    calculate_scanned_schema(dtype, reference_logical_schema, arrow_session, |_| true)
+}
+
+/// [`calculate_physical_schema`] for a scan that reads only the columns `is_read` accepts.
+///
+/// A column the scan does not read keeps the file's own type when it does not fit the logical
+/// one, so files that disagree on it can still be read for the others. `is_read` is asked only
+/// about such a column.
+pub fn calculate_scanned_schema(
+    dtype: &DType,
+    reference_logical_schema: &Schema,
+    arrow_session: &ArrowSession,
+    is_read: impl Fn(&str) -> bool,
+) -> DFResult<Schema> {
     let DType::Struct(struct_dtype, _) = dtype else {
         return Err(exec_datafusion_err!(
             "Expected struct dtype for schema conversion"
@@ -60,11 +74,13 @@ pub fn calculate_physical_schema(
         .zip(struct_dtype.fields())
         .map(|(name, field_dtype)| {
             let logical_field = logical_by_name.get(name.as_ref()).copied();
-            let arrow_type = match &logical_field {
-                Some(lf) => {
-                    calculate_physical_field_type(&field_dtype, lf.data_type(), arrow_session)?
-                }
-                None => arrow_session
+            let reconciled = logical_field.map(|lf| {
+                calculate_physical_field_type(&field_dtype, lf.data_type(), arrow_session)
+            });
+            let arrow_type = match reconciled {
+                Some(Ok(arrow_type)) => arrow_type,
+                Some(Err(e)) if is_read(name.as_ref()) => return Err(e),
+                Some(Err(_)) | None => arrow_session
                     .to_arrow_field(name.as_ref(), &field_dtype)
                     .map_err(|e| exec_datafusion_err!("Failed to convert dtype to arrow: {e}"))?
                     .data_type()

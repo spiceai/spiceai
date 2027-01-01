@@ -36,6 +36,7 @@ mod disabled_segment_cache;
 mod footer_cache_on_read;
 mod footer_cache_reuse;
 mod process_segment_cache;
+mod unused_column_types;
 
 /// Fails the calling test unless it runs in a process of its own.
 ///

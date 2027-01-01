@@ -87,6 +87,7 @@ use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::ProcessedProjection;
 use crate::convert::exprs::make_vortex_predicate;
 use crate::convert::schema::calculate_physical_schema;
+use crate::convert::schema::calculate_scanned_schema;
 use crate::metrics::PARTITION_LABEL;
 use crate::metrics::PATH_LABEL;
 use crate::persistent::cache::CachedVortexMetadata;
@@ -443,10 +444,21 @@ impl FileOpener for VortexOpener {
 
             // This is the expected arrow types of the actual columns in the file, which might have different types
             // from the unified logical schema or miss
-            let this_file_schema = Arc::new(calculate_physical_schema(
+            let this_file_schema = Arc::new(calculate_scanned_schema(
                 vxf.dtype(),
                 &unified_file_schema,
                 &session.arrow(),
+                |name| {
+                    projection
+                        .iter()
+                        .map(|projected| &projected.expr)
+                        .chain(filter.iter())
+                        .any(|expr| {
+                            collect_columns(expr)
+                                .iter()
+                                .any(|column| column.name() == name)
+                        })
+                },
             )?);
 
             let projected_physical_schema = projection.project_schema(&unified_file_schema)?;
