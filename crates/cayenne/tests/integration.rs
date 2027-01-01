@@ -110,6 +110,7 @@ mod lookup_index_budget_test;
 mod lookup_index_composition_test;
 mod lookup_index_lifecycle_test;
 mod lookup_index_memory_mode_test;
+mod lookup_index_paging_test;
 mod lookup_index_test;
 mod lookup_index_widening_test;
 mod maintained_aggregate_filter_test;

@@ -210,6 +210,10 @@ name = "lookup_index_freshness"
 
 [[bench]]
 harness = false
+name = "lookup_index_paging"
+
+[[bench]]
+harness = false
 name = "wide_column_point_lookup"
 
 [[bench]]
