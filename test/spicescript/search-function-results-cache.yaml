@@ -17,7 +17,10 @@ description: >
   The table is found when a named argument is written before it, and inside a
   `LATERAL rrf` whose option reads the input row (the one `rrf` that is cached).
   A `LATERAL rrf` of a search of `docs` and a search of `vdocs` reads both: the
-  refresh of each evicts it.
+  refresh of each evicts it. A `LATERAL` search whose query a function computes
+  is not cached, asked directly or through a view that holds it; a view that
+  holds a `LATERAL` search of a named table is cached and evicted as the search
+  is.
 
 sources:
   lake: { kind: files }
@@ -48,6 +51,13 @@ spicepod:
       columns:
         - name: body
           embeddings: [{ from: potion, row_id: [id] }]
+  views:
+    - name: shouted_hits
+      dependsOn: [docs]
+      sql: SELECT t.id FROM (VALUES ('ZULU')) AS q(term) CROSS JOIN LATERAL text_search(docs, lower(q.term)) AS t
+    - name: named_hits
+      dependsOn: [docs]
+      sql: SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t
 
 steps:
   - source-exec:
@@ -89,6 +99,16 @@ steps:
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.id" }
     expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.id" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+  # A search whose query a function computes from the input row is not cached,
+  # asked directly or through a view. A view over a search of a named table is.
+  - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('ZULU')) AS q(term) CROSS JOIN LATERAL text_search(docs, lower(q.term)) AS t ORDER BY t.id" }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM shouted_hits ORDER BY id" }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM named_hits ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM named_hits ORDER BY id" }
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
   # A named argument written before the table, and a fusion of two searches whose
   # option reads the input row, which is cached where a plain `rrf` is not.
@@ -165,6 +185,14 @@ steps:
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"id":5}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM docs WHERE id IN (SELECT id FROM text_search(docs, 'zulu'))" }
     expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM shouted_hits ORDER BY id" }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":5}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM named_hits ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":5}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM named_hits ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"id":5}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('ZULU')) AS q(term) CROSS JOIN LATERAL text_search(docs, lower(q.term)) AS t ORDER BY t.id" }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":5}]' }
   # A refresh leaves SQL that only scans the dataset to its `item_ttl`.
   - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM docs WHERE body LIKE '%zulu%'" }
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":0' }
