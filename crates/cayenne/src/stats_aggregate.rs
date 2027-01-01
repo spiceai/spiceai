@@ -177,16 +177,10 @@ fn count_target(expressions: &[Arc<dyn PhysicalExpr>]) -> Option<CountTarget> {
     }
 }
 
-/// Extract the single input-column index for `SUM`/`AVG`/`MIN`/`MAX`, seeing
-/// through a value-preserving numeric *widening* cast.
-///
-/// `DataFusion` coerces an integer argument before aggregating — e.g. `AVG(i64)`
-/// becomes `avg(CAST(col AS Float64))` — so the physical input is a `CastExpr`
-/// over a `Column`, not a bare `Column`. We read the aggregate from the
-/// *original* column's footer stats (`sum`/`min`/`max`/`null_count`), so unwrapping is
-/// sound exactly when the cast is a numeric widening: it preserves the column
-/// sum (hence `AVG`), and being monotonic it preserves `MIN`/`MAX`. We then cast
-/// the folded scalar to the aggregate's output type, matching the query.
+/// Look through the numeric casts `DataFusion` inserts for aggregates.
+/// For example, `AVG(i64)` becomes `avg(CAST(col AS Float64))`. These casts
+/// preserve order for `MIN` and `MAX`. For integer inputs to floating-point
+/// `SUM` and `AVG`, `scalar_for_kind` also checks for rounding.
 fn single_column_index(
     expressions: &[Arc<dyn PhysicalExpr>],
     input_schema: &Schema,
@@ -205,12 +199,7 @@ fn single_column_index(
     is_numeric_widening_cast(source, cast.cast_type()).then_some(column.index())
 }
 
-/// Whether casting `source` to `target` is a value-preserving numeric widening:
-/// integers widen to their family's 64-bit type or to `Float64`, floats widen to
-/// `Float64`. These are the implicit coercions `DataFusion` inserts for `SUM`/`AVG`
-/// and they preserve sum (and order, for `MIN`/`MAX`). Narrowing or lossy casts
-/// (e.g. `Float64 -> Int32`, anything non-numeric) are rejected so we never fold
-/// a stat that does not match the query's casted values.
+/// Numeric widenings eligible for folding, subject to the statistics checks.
 fn is_numeric_widening_cast(source: &DataType, target: &DataType) -> bool {
     use DataType::{
         Float16, Float32, Float64, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64,
@@ -254,9 +243,11 @@ pub fn stats_aggregate_batch(
         return Ok(None);
     };
 
+    let input_schema = query_aggregate.input().schema();
     let mut columns = Vec::with_capacity(kinds.len());
     for (field, kind) in schema.fields().iter().zip(&kinds) {
-        let Some(scalar) = scalar_for_kind(*kind, num_rows, input_stats, field)? else {
+        let Some(scalar) = scalar_for_kind(*kind, num_rows, input_stats, &input_schema, field)?
+        else {
             return Ok(None);
         };
         columns.push(scalar.to_array_of_size(1)?);
@@ -273,9 +264,25 @@ fn scalar_for_kind(
     kind: StatsAggKind,
     num_rows: usize,
     stats: &Statistics,
+    input_schema: &Schema,
     field: &FieldRef,
 ) -> DataFusionResult<Option<ScalarValue>> {
     let column = |index: usize| -> Option<&ColumnStatistics> { stats.column_statistics.get(index) };
+
+    if let StatsAggKind::Sum(index) | StatsAggKind::Avg(index) = kind
+        && field.data_type() == &DataType::Float64
+        && input_schema.field(index).data_type().is_integer()
+    {
+        let Some(stats) = column(index) else {
+            return Ok(None);
+        };
+        if num_rows == 0 || stats.null_count == Precision::Exact(num_rows) {
+            return Ok(Some(ScalarValue::Float64(None)));
+        }
+        if !integer_sum_fits_f64(stats, num_rows) {
+            return Ok(None);
+        }
+    }
 
     let scalar = match kind {
         StatsAggKind::CountStar => {
@@ -407,6 +414,23 @@ fn cast_scalar(scalar: ScalarValue, field: &FieldRef) -> DataFusionResult<Scalar
     scalar.cast_to(field.data_type())
 }
 
+const MAX_EXACT_F64_INTEGER: u128 = 1_u128 << f64::MANTISSA_DIGITS;
+
+/// A scan converts each value before adding. Cancellation can hide rounding
+/// in either the inputs or a partial sum. Bound every possible partial sum
+/// by the largest absolute input times the row count, in any scan order.
+fn integer_sum_fits_f64(column: &ColumnStatistics, num_rows: usize) -> bool {
+    let (Precision::Exact(min), Precision::Exact(max)) = (&column.min_value, &column.max_value)
+    else {
+        return false;
+    };
+    let (Some(min), Some(max)) = (integer_scalar_magnitude(min), integer_scalar_magnitude(max))
+    else {
+        return false;
+    };
+    min.max(max).saturating_mul(num_rows as u128) <= MAX_EXACT_F64_INTEGER
+}
+
 /// Convert a numeric scalar to `f64` for AVG. Returns `None` for non-numeric or
 /// null inputs (callers handle the null/empty case separately).
 ///
@@ -415,7 +439,6 @@ fn cast_scalar(scalar: ScalarValue, field: &FieldRef) -> DataFusionResult<Scalar
 /// silently inexact. This mirrors the denominator guard in `usize_to_exact_f64`
 /// and keeps the fold sound, falling back to a real scan instead.
 fn scalar_to_f64(scalar: &ScalarValue) -> Option<f64> {
-    const MAX_EXACT_F64_INTEGER: u128 = 1_u128 << f64::MANTISSA_DIGITS;
     if let Some(magnitude) = integer_scalar_magnitude(scalar)
         && magnitude > MAX_EXACT_F64_INTEGER
     {
@@ -455,9 +478,8 @@ fn integer_scalar_magnitude(scalar: &ScalarValue) -> Option<u128> {
 /// integer is exactly representable (±2^53). Beyond that an AVG computed via f64
 /// division could be silently inexact, so we fall back to a real scan.
 fn usize_to_exact_f64(value: usize) -> Option<f64> {
-    const MAX_EXACT_F64_INTEGER: u64 = 1_u64 << f64::MANTISSA_DIGITS;
     let value = u64::try_from(value).ok()?;
-    if value > MAX_EXACT_F64_INTEGER {
+    if u128::from(value) > MAX_EXACT_F64_INTEGER {
         return None;
     }
     #[expect(
@@ -649,6 +671,60 @@ mod tests {
             folded_scalar(&exec, &exact_stats()),
             Some(ScalarValue::Float64(Some(2.0)))
         );
+    }
+
+    #[test]
+    fn integer_sum_and_avg_require_exact_partial_sums_in_f64() {
+        let cast_arg = cast(value_col(), &value_schema(), DataType::Float64).expect("cast");
+        let sum = single_aggregate(vec![agg(
+            sum_udaf().as_ref().clone(),
+            Arc::clone(&cast_arg),
+            "sum(value)",
+        )]);
+        let avg = single_aggregate(vec![agg(
+            avg_udaf().as_ref().clone(),
+            cast_arg,
+            "avg(value)",
+        )]);
+        let bound = 1_i64 << (f64::MANTISSA_DIGITS - 1);
+        let exact = |v| Precision::Exact(ScalarValue::Int64(Some(v)));
+        let pair = |lo, hi| {
+            stats(
+                Precision::Exact(2),
+                exact(lo + hi),
+                Precision::Exact(0),
+                exact(lo),
+                exact(hi),
+            )
+        };
+
+        // At the inclusive bound every intermediate sum is exact.
+        let safe = pair(-bound, bound);
+        for exec in [&sum, &avg] {
+            assert_eq!(
+                folded_scalar(exec, &safe),
+                Some(ScalarValue::Float64(Some(0.0)))
+            );
+
+            // Cancellation leaves a small sum even when one input rounds.
+            let limit = 2 * bound;
+            for unsafe_pair in [
+                pair(-limit, limit + 1),
+                pair(-limit - 1, limit),
+                pair(-bound, bound + 1),
+                pair(-bound - 1, bound),
+            ] {
+                assert_eq!(folded_scalar(exec, &unsafe_pair), None);
+            }
+
+            let mut unknown = safe.clone();
+            unknown.column_statistics[0].min_value = Precision::Absent;
+            assert_eq!(folded_scalar(exec, &unknown), None);
+            let mut inexact = safe.clone();
+            inexact.column_statistics[0].max_value =
+                Precision::Inexact(ScalarValue::Int64(Some(bound)));
+            assert_eq!(folded_scalar(exec, &inexact), None);
+        }
     }
 
     #[test]

@@ -1,0 +1,117 @@
+name: cayenne-integer-float-aggregates
+duration: 5s
+description: >
+  Whole-table SUM and AVG over BIGINT values converted to DOUBLE agree
+  with a scan that converts each value first, including after updates
+  and deletes. Small integer averages can use file statistics.
+
+sources:
+  ref: { kind: duckdb }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-integer-float-aggregates
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: 'file:${instance.dir}/values.parquet'
+      name: numbers
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration }
+
+steps:
+  - source-exec:
+      ref: |
+        COPY (SELECT i AS id, i % 5 AS "SmallValue",
+            CASE i WHEN 1 THEN 9007199254740993 WHEN 2 THEN -9007199254740992
+                   WHEN 3 THEN NULL ELSE 0 END::BIGINT AS v
+            FROM range(1, 200001) r(i)) TO '${instance.dir}/values.parquet';
+  - start: {}
+  - query: SELECT COUNT(*), COUNT(v) FROM numbers
+    expect: { rows: [['200000', '199999']] }
+  - explain: SELECT AVG("SmallValue") FROM numbers
+    contains: [MaintainedAggregateExec]
+  - query: SELECT AVG("SmallValue" + 0) AS a FROM numbers
+    id: small
+    expect: { rows: [['2']] }
+  - query: SELECT AVG("SmallValue") AS a FROM numbers
+    expect: { same-as: small }
+  - explain: &scan_sum SELECT SUM(CAST(v AS DOUBLE) + 0) AS s FROM numbers
+    contains: [CayenneAccelerationExec]
+  - explain: &scan_avg SELECT AVG(v + 0) AS a FROM numbers
+    contains: [CayenneAccelerationExec]
+
+  - query: *scan_sum
+    id: positive-sum
+    expect: { rows: [['0']] }
+  - query: &sum SELECT SUM(CAST(v AS DOUBLE)) AS s FROM numbers
+    expect: { same-as: positive-sum }
+  - query: *scan_avg
+    id: positive-avg
+    expect: { rows: [['0']] }
+  - query: &avg SELECT AVG(v) AS a FROM numbers
+    expect: { same-as: positive-avg }
+  - query: &cast_avg SELECT AVG(CAST(v AS DOUBLE)) AS a FROM numbers
+    expect: { same-as: positive-avg }
+
+  - spice-exec: UPDATE numbers SET v = -v WHERE id <= 2
+  - query: *scan_sum
+    id: negative-sum
+    expect: { rows: [['0']] }
+  - query: *sum
+    expect: { same-as: negative-sum }
+  - query: *scan_avg
+    id: negative-avg
+    expect: { rows: [['0']] }
+  - query: *avg
+    expect: { same-as: negative-avg }
+  - query: *cast_avg
+    expect: { same-as: negative-avg }
+
+  - spice-exec: UPDATE numbers SET v = CASE id WHEN 1 THEN -9007199254740991 ELSE 9007199254740992 END WHERE id <= 2
+  - query: *scan_sum
+    id: below-sum
+    expect: { rows: [['1']] }
+  - query: *sum
+    expect: { same-as: below-sum }
+  - query: *scan_avg
+    id: below-avg
+    expect: { rows: [['0.000005000025000125']] }
+  - query: *avg
+    expect: { same-as: below-avg }
+  - query: *cast_avg
+    expect: { same-as: below-avg }
+
+  - spice-exec: DELETE FROM numbers WHERE v IS NOT NULL
+  - query: SELECT COUNT(*), COUNT(v) FROM numbers
+    expect: { rows: [['1', '0']] }
+  - query: *scan_sum
+    id: nulls-sum
+    expect: { rows: [[null]] }
+  - query: *sum
+    expect: { same-as: nulls-sum }
+  - query: *scan_avg
+    id: nulls-avg
+    expect: { rows: [[null]] }
+  - query: *avg
+    expect: { same-as: nulls-avg }
+  - query: *cast_avg
+    expect: { same-as: nulls-avg }
+
+  - spice-exec: DELETE FROM numbers WHERE v IS NULL
+  - query: SELECT COUNT(*) FROM numbers
+    expect: { rows: [['0']] }
+  - query: *scan_sum
+    id: empty-sum
+    expect: { rows: [[null]] }
+  - query: *sum
+    expect: { same-as: empty-sum }
+  - query: *scan_avg
+    id: empty-avg
+    expect: { rows: [[null]] }
+  - query: *avg
+    expect: { same-as: empty-avg }
+  - query: *cast_avg
+    expect: { same-as: empty-avg }
