@@ -1325,7 +1325,7 @@ async fn commit_one_record(
     catalog: &dyn MetadataCatalog,
     prepared: &PreparedOnConflictDeletionPublish,
     files: &[SnapshotFile],
-    full_text_runs: &[crate::metadata::IndexRunRecord],
+    full_text_runs: &[crate::full_text_index::FullTextRun],
     lookup_runs: &[crate::metadata::IndexRunRecord],
 ) -> CatalogResult<()> {
     let Some(mut publication) = prepared.catalog_publication() else {
@@ -2603,6 +2603,10 @@ struct RawScanInput {
     read_schema: SchemaRef,
     /// Canonical stored schema captured with the scan, before view conversion.
     file_statistics_schema: SchemaRef,
+    /// The native full-text runs and the manifest row counts of the files
+    /// above, read under the same fence from the same catalog state; `None`
+    /// for a table without a native text index.
+    text_index: Option<Arc<native_fts_demo::CapturedTextIndex>>,
 }
 
 impl RawScanInput {
@@ -2638,6 +2642,7 @@ impl RawScanInput {
                 .lookup_index
                 .as_ref()
                 .map(|index| Arc::as_ptr(index).addr()),
+            text_runs: self.text_index.as_ref().map(|index| index.runs_key()),
         }
     }
 }
@@ -2806,6 +2811,10 @@ struct ScanViewKey {
     /// A background build publishing for the same snapshot must mint a new
     /// view, or cached views would keep scanning without it.
     lookup_index_ptr: Option<usize>,
+    /// The native full-text runs captured with the files. A view is served
+    /// only for the runs it holds, so a confirmation of its files never
+    /// extends its deadline over a run the catalog no longer names.
+    text_runs: Option<native_fts_demo::TextRunsKey>,
 }
 
 /// A scan-ready, internally-consistent view of the table: a [`RawScanInput`]
@@ -3953,8 +3962,8 @@ impl LastSmallFileCompactPath {
 
 /// A full-text run uploaded for a commit, with the data files it covers.
 pub(crate) struct StagedFullTextRun {
-    /// The run as the metastore records it.
-    pub(crate) record: crate::metadata::IndexRunRecord,
+    /// The run as the metastore registers it, with the keys it covers.
+    pub(crate) run: crate::full_text_index::FullTextRun,
     /// `(table-relative key, physical rows)` of each file the run covers, in
     /// the run's order.
     pub(crate) files: Vec<(String, u64)>,
@@ -4378,7 +4387,8 @@ pub struct CayenneTableProvider {
     /// before its counters are. Consumed on first fire.
     #[cfg(test)]
     test_followed_inline_entries_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
-    /// Test-only seam after selecting a scan view, before building its file plan.
+    /// Test-only seam after selecting a scan view, before building its file plan
+    /// or, for a native text search, before reading anything.
     /// Consumed on first fire, outside the listing fence.
     #[cfg(test)]
     pub(crate) test_post_scan_view_selection_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
@@ -7822,7 +7832,7 @@ struct CheckpointCommitExtras {
     keep_file_statistics_of: Option<String>,
     /// See [`MemTierDurableCommit::manifest_files`].
     manifest_files: Vec<SnapshotFile>,
-    full_text_runs: Vec<crate::metadata::IndexRunRecord>,
+    full_text_runs: Vec<crate::full_text_index::FullTextRun>,
     lookup_runs: Vec<crate::metadata::IndexRunRecord>,
 }
 
@@ -15370,7 +15380,7 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
         sequence: Option<i64>,
-        full_text_runs: &[crate::metadata::IndexRunRecord],
+        full_text_runs: &[crate::full_text_index::FullTextRun],
         lookup_runs: &[crate::metadata::IndexRunRecord],
         requires_current: bool,
     ) -> Result<()> {
@@ -15499,11 +15509,11 @@ impl CayenneTableProvider {
         write_key: &str,
         snapshot_id: &str,
         files: &[(String, u64)],
-    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+    ) -> Result<Vec<crate::full_text_index::FullTextRun>> {
         let runs = self
             .stage_covering_full_text_runs(write_key, snapshot_id, files)
             .await?;
-        Ok(runs.into_iter().map(|run| run.record).collect())
+        Ok(runs.into_iter().map(|run| run.run).collect())
     }
 
     /// [`Self::stage_full_text_run`], with the files each run covers.
@@ -15574,20 +15584,30 @@ impl CayenneTableProvider {
                             ),
                         });
                     }
-                    early.push((upload.clone(), vec![(key, observed.row_count() as u64)]));
+                    early.push((upload.clone(), key, observed.row_count() as u64));
                 }
                 crate::full_text_index::ObservedContent::Rows { .. } => rest.push((key, observed)),
             }
         }
         // An early run's upload can be awaited again, so a retried publication reuses it.
-        let mut records =
-            futures::future::try_join_all(early.into_iter().map(|(upload, files)| async move {
-                upload
+        let mut records = futures::future::try_join_all(early.into_iter().map(
+            |(upload, key, rows)| async move {
+                let record = upload
                     .await
-                    .map(|record| StagedFullTextRun { record, files })
-            }))
-            .await
-            .map_err(|error| error.into_table_error(table))?;
+                    .map_err(|error| error.into_table_error(table))?;
+                // An early run covers exactly the one file it was built for.
+                let covers = cayenne_metastore_actions::state::RunCoverage::new([key.clone()])
+                    .ok_or_else(|| Error::Internal {
+                        table: table.to_owned(),
+                        message: "A full-text run must cover at least one data file".to_owned(),
+                    })?;
+                Ok::<_, Error>(StagedFullTextRun {
+                    run: crate::full_text_index::FullTextRun { record, covers },
+                    files: vec![(key, rows)],
+                })
+            },
+        ))
+        .await?;
         // Consecutive files, about `target_rows` rows per group; a file is never split.
         let mut groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>> = Vec::new();
         let mut group_rows = 0_usize;
@@ -15614,11 +15634,18 @@ impl CayenneTableProvider {
                 let prefix = url.prefix().clone();
                 let table_id = self.table_id().to_owned();
                 let config = Arc::clone(config);
+                let covers = cayenne_metastore_actions::state::RunCoverage::new(
+                    group.iter().map(|(key, _)| key.clone()),
+                );
                 let files: Vec<(String, u64)> = group
                     .iter()
                     .map(|(key, observed)| (key.clone(), observed.row_count() as u64))
                     .collect();
                 async move {
+                    let covers = covers.ok_or_else(|| Error::Internal {
+                        table: table.to_owned(),
+                        message: "A full-text run must cover at least one data file".to_owned(),
+                    })?;
                     let (send, receive) = tokio::sync::oneshot::channel();
                     rayon::spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -15654,7 +15681,10 @@ impl CayenneTableProvider {
                         source,
                     })?;
                     drop(run_memory);
-                    Ok::<_, Error>(StagedFullTextRun { record, files })
+                    Ok::<_, Error>(StagedFullTextRun {
+                        run: crate::full_text_index::FullTextRun { record, covers },
+                        files,
+                    })
                 }
             };
         let parallelism = cpu_budget::cpu_budget()
@@ -17052,7 +17082,116 @@ impl CayenneTableProvider {
         let forget_deferred = self.delete_retired_files().await;
         #[cfg(test)]
         self.run_test_after_retired_deletes_hook().await;
-        (self.forget_replaced_snapshots().await, forget_deferred)
+        let next_due = self.forget_replaced_snapshots().await;
+        // After the forgets, which are what make a covered file unreadable.
+        if let Err(error) = self.retire_unreadable_full_text_runs().await {
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table = self.table_name(),
+                %error,
+                "Did not retire the full-text runs whose data files are gone; a later sweep retries"
+            );
+        }
+        (next_due, forget_deferred)
+    }
+
+    /// Unregister and retire, in one commit, the table's full-text runs of
+    /// which no covered data file is readable, and start their retention: the
+    /// retirement sweep deletes them once it has passed. Runs a log registered
+    /// before coverage was recorded first get their coverage from their
+    /// headers. Only the instance that writes the table does this. Returns the
+    /// keys retired.
+    async fn retire_unreadable_full_text_runs(&self) -> Result<Vec<String>> {
+        if !self.data_in_object_native_location()
+            || !self.table_writes.allows()
+            || self.publication_outcome_unknown.load(Ordering::Acquire)
+        {
+            return Ok(Vec::new());
+        }
+        let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return Ok(Vec::new());
+        };
+        let table_id = self.table_metadata.table_id.as_str();
+        self.record_full_text_coverage(native, table_id).await?;
+        // Before the state is read: a write records its files in the state
+        // before it stops holding them.
+        let held = self.uncommitted_files.held_keys();
+        let Some(retired) = native
+            .retire_full_text_runs(table_id, &held)
+            .await
+            .map_err(|source| Error::Catalog { source })?
+        else {
+            return Ok(Vec::new());
+        };
+        if !retired.is_empty() {
+            let now = Instant::now();
+            let mut timers = self.retired_file_timers.lock();
+            for key in &retired {
+                timers.entry(key.clone()).or_insert(now);
+            }
+            drop(timers);
+            self.follow_up_retired_snapshot_dirs(crate::metastore_layout::data_file_reclaim_after());
+            tracing::debug!(
+                table = self.table_name(),
+                retired = retired.len(),
+                "Retired the full-text runs whose data files are all gone; the retirement sweep deletes them after the retention"
+            );
+        }
+        Ok(retired)
+    }
+
+    /// Record the coverage of the full-text runs registered without it, read
+    /// from each run's header. A run whose header cannot be read now keeps no
+    /// coverage, so it is never retired, and a later sweep tries again.
+    async fn record_full_text_coverage(
+        &self,
+        native: &crate::metastore::object_native::ObjectNativeCatalog,
+        table_id: &str,
+    ) -> Result<()> {
+        let runs = native
+            .full_text_runs_without_coverage(table_id)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let store = Arc::clone(&self.require_object_store()?.store);
+        let table_root = ObjectStorePath::from(self.snapshot_root_key_prefix()?);
+        let headers = self.context.full_text_index().run_headers();
+        let text_search = self
+            .full_text_write()
+            .map_or_default(|write| write.search_config().text_search);
+        let mut covered = Vec::with_capacity(runs.len());
+        for (index_key, run_name, size_bytes) in runs {
+            let run = cayenne_text_search::query::RunObject {
+                path: cayenne_text_search::object_path(&table_root, &index_key, &run_name),
+                size_bytes,
+            };
+            match headers.read(store.as_ref(), &run, &text_search).await {
+                Ok(header) => {
+                    if let Some(covers) = cayenne_metastore_actions::state::RunCoverage::new(
+                        header.files().iter().map(|file| file.name.to_string()),
+                    ) {
+                        covered.push((index_key, run_name, covers));
+                    }
+                }
+                Err(error) => tracing::debug!(
+                    table = self.table_name(),
+                    run = %run.path,
+                    %error,
+                    "Could not read a full-text run's header to learn which data files it covers; a later sweep retries"
+                ),
+            }
+        }
+        native
+            .record_full_text_coverage(table_id, &covered)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        Ok(())
     }
 
     /// The deleting half of [`Self::sweep_retired_files`]. Returns whether a
@@ -17181,8 +17320,9 @@ impl CayenneTableProvider {
                 allowed = batch
                     .iter()
                     .filter(|key| {
-                        key.split_once('/')
-                            .is_none_or(|(dir, _)| dir != LOOKUP_INDEX_DIR_NAME)
+                        key.split_once('/').is_none_or(|(dir, _)| {
+                            dir != LOOKUP_INDEX_DIR_NAME && dir != cayenne_text_search::INDEX_DIR
+                        })
                     })
                     .cloned()
                     .collect::<Vec<_>>();
@@ -20589,7 +20729,7 @@ impl CayenneTableProvider {
         &self,
         snapshot_id: &str,
         sequence_number: i64,
-        full_text_runs: &[crate::metadata::IndexRunRecord],
+        full_text_runs: &[crate::full_text_index::FullTextRun],
         lookup_runs: &[crate::metadata::IndexRunRecord],
     ) -> CatalogResult<()> {
         self.sync_local_snapshot_dir(snapshot_id).await?;
@@ -36078,7 +36218,7 @@ impl CayenneTableProvider {
                     )
                     .await
                 {
-                    Ok(runs) => runs.into_iter().map(|run| run.record).collect(),
+                    Ok(runs) => runs.into_iter().map(|run| run.run).collect::<Vec<_>>(),
                     Err(error) => {
                         self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                             .await;
@@ -36108,7 +36248,7 @@ impl CayenneTableProvider {
                 .fold(0, u64::saturating_add);
             let run_rows: u64 = full_text_runs
                 .iter()
-                .map(|run| run.row_count)
+                .map(|run| run.record.row_count)
                 .fold(0, u64::saturating_add);
             if run_rows != output_rows {
                 self.cleanup_failed_compaction_snapshot(new_snapshot_id)
@@ -37698,6 +37838,17 @@ impl CayenneTableProvider {
         report.retired_index_runs = self
             .retire_unregistered_index_runs(native, &table_id, &table_prefix, &objects)
             .await?;
+        report.retired_full_text_orphans = self
+            .retire_unregistered_full_text_runs(
+                native,
+                &table_id,
+                &table_prefix,
+                &objects,
+                store_now,
+                floor,
+            )
+            .await?;
+        report.retired_full_text_runs = self.retire_unreadable_full_text_runs().await?;
         // After the held keys are read: an upload they miss either began after
         // `store_now`, and is young, or has completed or been aborted, and an
         // abort of it changes nothing.
@@ -38024,6 +38175,136 @@ impl CayenneTableProvider {
             }
         }
         retired.sort();
+        Ok(retired)
+    }
+
+    /// Retire the full-text run objects under the table's `_fts_index/` that no
+    /// run is registered for, that the store dates older than `floor` against
+    /// `store_now`, and of which no covered data file is readable: the runs a
+    /// write uploads before the commit that would register them, left behind
+    /// when that write never committed (an aborted compaction, a failed or
+    /// crashed write). A run is registered only with the commit that makes its
+    /// data files live, so a run whose files are all gone is never registered.
+    /// Their covered files come from each run's header. Returns the keys
+    /// retired.
+    async fn retire_unregistered_full_text_runs(
+        &self,
+        native: &crate::metastore::object_native::ObjectNativeCatalog,
+        table_id: &str,
+        table_prefix: &ObjectStorePath,
+        objects: &[ObjectMeta],
+        store_now: chrono::DateTime<chrono::Utc>,
+        floor: std::time::Duration,
+    ) -> Result<Vec<String>> {
+        if !self.table_writes.allows() {
+            return Ok(Vec::new());
+        }
+        let registered: HashSet<(String, String)> = self
+            .catalog
+            .list_index_runs(table_id)
+            .await?
+            .into_iter()
+            .map(|run| (run.index_key, run.run_name))
+            .collect();
+        let store = Arc::clone(&self.require_object_store()?.store);
+        let headers = self.context.full_text_index().run_headers();
+        let text_search = self
+            .full_text_write()
+            .map_or_default(|write| write.search_config().text_search);
+        let mut found: Vec<(
+            &str,
+            &str,
+            cayenne_metastore_actions::state::RunCoverage,
+            u64,
+        )> = Vec::new();
+        for meta in objects {
+            let Some(relative) = crate::object_relative(table_prefix, &meta.location) else {
+                continue;
+            };
+            let mut parts = relative.split('/');
+            let (Some(dir), Some(key), Some(name), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let is_run = std::path::Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension == "fts");
+            if dir != cayenne_text_search::INDEX_DIR
+                || !crate::full_text_index::owns_index_key(key)
+                || !is_run
+                || registered.contains(&(key.to_string(), name.to_string()))
+                || !super::orphan_sweep::older_than_floor(meta.last_modified, store_now, floor)
+            {
+                continue;
+            }
+            let run = cayenne_text_search::query::RunObject {
+                path: meta.location.clone(),
+                size_bytes: meta.size,
+            };
+            // A header that cannot be read now is tried again by the next sweep.
+            let Ok(header) = headers.read(store.as_ref(), &run, &text_search).await else {
+                continue;
+            };
+            let Some(covers) = cayenne_metastore_actions::state::RunCoverage::new(
+                header.files().iter().map(|file| file.name.to_string()),
+            ) else {
+                continue;
+            };
+            found.push((key, name, covers, meta.size));
+        }
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        let runs: Vec<crate::metastore::object_native::FullTextRunObject<'_>> = found
+            .iter()
+            .map(|(index_key, run_name, covers, size)| {
+                crate::metastore::object_native::FullTextRunObject {
+                    index_key,
+                    run_name,
+                    covers,
+                    size: *size,
+                }
+            })
+            .collect();
+        // Before the state is read: a write records its files in the state
+        // before it stops holding them.
+        let held = self.uncommitted_files.held_keys();
+        let Some(retired) = native
+            .retire_orphan_full_text_runs(table_id, &runs, &held)
+            .await
+            .map_err(|source| Error::Catalog { source })?
+        else {
+            return Ok(Vec::new());
+        };
+        if !retired.is_empty() {
+            let sizes: HashMap<String, u64> = found
+                .iter()
+                .map(|(index_key, run_name, _, size)| {
+                    (
+                        crate::full_text_index::retired_key(index_key, run_name),
+                        *size,
+                    )
+                })
+                .collect();
+            let mut orphans = self.retired_orphan_sizes.lock();
+            for key in &retired {
+                orphans.insert(key.clone(), sizes.get(key).copied().unwrap_or(0));
+            }
+            drop(orphans);
+            let now = Instant::now();
+            let mut timers = self.retired_file_timers.lock();
+            for key in &retired {
+                timers.entry(key.clone()).or_insert(now);
+            }
+            drop(timers);
+            self.follow_up_retired_snapshot_dirs(crate::metastore_layout::data_file_reclaim_after());
+            tracing::debug!(
+                table = self.table_name(),
+                retired = retired.len(),
+                "The orphan sweep retired full-text runs that no commit registered; the retirement sweep deletes them after the retention"
+            );
+        }
         Ok(retired)
     }
 
@@ -48379,7 +48660,7 @@ impl CayenneTableProvider {
     async fn stage_compaction_full_text_runs(
         &self,
         snapshot_id: &str,
-    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+    ) -> Result<Vec<crate::full_text_index::FullTextRun>> {
         let Some(config) = &self.full_text_write else {
             return Ok(Vec::new());
         };
@@ -48393,7 +48674,7 @@ impl CayenneTableProvider {
             .stage_observed_full_text_runs(config, snapshot_id, snapshot_id, &files)
             .await
         {
-            Ok(runs) => Ok(runs.into_iter().map(|run| run.record).collect()),
+            Ok(runs) => Ok(runs.into_iter().map(|run| run.run).collect()),
             Err(error) => {
                 self.cleanup_failed_compaction_snapshot(snapshot_id).await;
                 Err(error)
@@ -51769,6 +52050,17 @@ impl CayenneTableProvider {
         // Acquire the write lock so no insert/delete is in-flight while we reload state.
         let _write_guard = self.write_lock.lock().await;
         self.reload_from_catalog().await.map(|_| ())
+    }
+
+    /// The read deadline of a query planned now: limited while the table
+    /// serves writes made elsewhere (see [`crate::provider::scan::ReadDeadline`]).
+    fn query_read_deadline(&self) -> Option<crate::provider::scan::ReadDeadline> {
+        self.serves_from_writer().then(|| {
+            crate::provider::scan::ReadDeadline::new(
+                crate::metastore_layout::data_file_retention(),
+                Arc::from(self.table_metadata.table_name.as_str()),
+            )
+        })
     }
 
     /// Whether this table serves writes made elsewhere: its data is in an
@@ -57352,6 +57644,7 @@ impl CayenneTableProvider {
         // `table_schema` (which a concurrent `evolve_schema_live` could swap mid-plan).
         let file_statistics_schema = self.table_schema();
         let read_schema = self.read_schema();
+        let text_index = self.capture_text_index().await?;
 
         // Pin the snapshot dirs this scan reads (the captured current snapshot + all
         // protected snapshots) against concurrent-compaction GC for the FULL scan
@@ -57397,6 +57690,7 @@ impl CayenneTableProvider {
             scan_guard,
             read_schema,
             file_statistics_schema,
+            text_index,
         })
     }
 
@@ -71044,7 +71338,6 @@ impl CayenneTableProvider {
                 hook().await;
             }
         }
-        let follows = self.serves_from_writer();
         let overtaken = !confirm_head
             && self.data_in_object_native_location()
             && self.write_admission.is_replaced();
@@ -71068,12 +71361,7 @@ impl CayenneTableProvider {
         // are reused until a write replaces them, and its sweep is its own.
         // Decided for this scan alone: the view may be cached across a change
         // of role, and a scan planned earlier keeps the deadline it got.
-        let read_deadline = (follows || overtaken).then(|| {
-            crate::provider::scan::ReadDeadline::new(
-                crate::metastore_layout::data_file_retention(),
-                Arc::from(self.table_metadata.table_name.as_str()),
-            )
-        });
+        let read_deadline = self.query_read_deadline();
         let held = match held {
             // A receiver can lose its lease after admitting an export.
             // Until the followed version covers it, it is still readable here.
@@ -123882,9 +124170,11 @@ mod tests {
     mod inline_backlog_drain;
     mod inline_json_keys;
     mod layered_upsert_state;
+    mod native_text_read_contract;
     mod ndv_publish;
     mod object_native_append_during_compaction;
     mod object_native_follow_during_capture;
+    mod object_native_full_text_runs;
     mod object_native_index_run_reload;
     mod object_native_interrupted_reload;
     mod object_native_listing_statistics;

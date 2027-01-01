@@ -1314,6 +1314,7 @@ impl MetadataCatalog for Domain {
                 run_name: run.run_name.clone(),
                 rows: run.row_count,
                 size: run.size_bytes,
+                covers: Vec::new(),
             }))])
             .await
     }
@@ -1332,6 +1333,7 @@ impl MetadataCatalog for Domain {
                 run_name: run_name.to_string(),
                 rows: 0,
                 size: 0,
+                covers: Vec::new(),
             }))])
             .await
     }
@@ -1944,26 +1946,183 @@ impl Domain {
         table: &'a cayenne_metastore_actions::TableState,
         in_flight: &'a std::collections::HashSet<String>,
     ) -> std::collections::HashSet<&'a str> {
-        fn name(key: &str) -> &str {
-            key.rsplit('/').next().unwrap_or(key)
+        table.undeleted_file_names(in_flight.iter().map(String::as_str))
+    }
+
+    /// Unregister and retire, in one commit, every registered full-text run of
+    /// `table_id` of which no covered data file is readable
+    /// ([`cayenne_metastore_actions::TableState::readable_file_names`], with
+    /// `in_flight`, the files this process's writes hold uncommitted, read
+    /// before this call). A run keeps its registration while any one of its
+    /// files is readable, so a replace of part of its files keeps it. Returns
+    /// the retired keys, relative to the table's directory, or `None`,
+    /// committing nothing, while the log is stopped, a change to the table is
+    /// not committed, or a transaction reserves the table.
+    pub(super) async fn retire_full_text_runs(
+        &self,
+        table_id: &str,
+        in_flight: &std::collections::HashSet<String>,
+    ) -> CatalogResult<Option<Vec<String>>> {
+        let mut inner = self.inner.take().await;
+        if inner.stop.is_some() || inner.has_uncommitted(table_id) || inner.reserved(table_id) {
+            return Ok(None);
         }
-        // Every snapshot's manifest rows (the live snapshots' among them), the
-        // entries replaced snapshots keep, and every deletion vector: the live
-        // keys, and the manifested.
-        table
-            .files
-            .keys()
-            .map(|(_, path)| name(path))
-            .chain(
-                table
-                    .replaced
-                    .values()
-                    .flat_map(|delta| delta.own.keys().map(|path| name(path))),
-            )
-            .chain(table.delete_files.values().map(|dv| name(&dv.path)))
-            .chain(table.retired.keys().map(|key| name(key)))
-            .chain(in_flight.iter().map(String::as_str))
-            .collect()
+        let table = inner.table(table_id)?;
+        let readable = table.readable_file_names(in_flight.iter().map(String::as_str));
+        let gone: Vec<(String, String)> = table
+            .full_text_runs_covering_none(&readable)
+            .map(|(key, name)| (key.to_string(), name.to_string()))
+            .collect();
+        let objects: Vec<(String, u64)> = gone
+            .iter()
+            .map(|(key, name)| {
+                let size = table
+                    .index_runs
+                    .get(&(key.clone(), name.clone()))
+                    .map_or(0, |run| run.size);
+                (crate::full_text_index::retired_key(key, name), size)
+            })
+            .filter(|(key, _)| !table.retired.contains_key(key))
+            .collect();
+        drop(readable);
+        if gone.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut actions: Vec<Action> = gone
+            .into_iter()
+            .map(|(index_key, run_name)| {
+                Action::new(Kind::RemoveIndexRun(proto::IndexRun {
+                    table_id: table_id.to_string(),
+                    index_key,
+                    run_name,
+                    ..proto::IndexRun::default()
+                }))
+            })
+            .collect();
+        if !objects.is_empty() {
+            actions.push(actions::retire_files(table_id, &objects));
+        }
+        inner.commit(actions).await?;
+        Ok(Some(objects.into_iter().map(|(key, _)| key).collect()))
+    }
+
+    /// The full-text runs of `table_id` registered without the data files they
+    /// cover, as `(index_key, run_name, size)`: runs a log written before
+    /// coverage was recorded registered.
+    pub(super) async fn full_text_runs_without_coverage(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Vec<(String, String, u64)>> {
+        let inner = self.inner.take().await;
+        Ok(inner
+            .table(table_id)?
+            .full_text_runs_without_coverage()
+            .map(|(key, name, size)| (key.to_string(), name.to_string(), size))
+            .collect())
+    }
+
+    /// Record, in one commit, the coverage of full-text runs registered
+    /// without it, as read from each run's header: `runs` holds
+    /// `(index_key, run_name, coverage)`. A run no longer registered, or whose
+    /// coverage is recorded already, is left. Returns whether it committed,
+    /// `false` while the log is stopped or a transaction reserves the table.
+    pub(super) async fn record_full_text_coverage(
+        &self,
+        table_id: &str,
+        runs: &[(
+            String,
+            String,
+            cayenne_metastore_actions::state::RunCoverage,
+        )],
+    ) -> CatalogResult<bool> {
+        let mut inner = self.inner.take().await;
+        if inner.stop.is_some() || inner.reserved(table_id) {
+            return Ok(false);
+        }
+        let table = inner.table(table_id)?;
+        let actions: Vec<Action> = runs
+            .iter()
+            .filter_map(|(index_key, run_name, covers)| {
+                let run = table
+                    .index_runs
+                    .get(&(index_key.clone(), run_name.clone()))
+                    .filter(|run| run.covers.is_none())?;
+                if table
+                    .retired
+                    .contains_key(&cayenne_metastore_actions::state::index_run_key(
+                        index_key, run_name,
+                    ))
+                {
+                    return None;
+                }
+                let registration = cayenne_metastore_actions::state::IndexRunEntry {
+                    covers: Some(covers.clone()),
+                    ..run.clone()
+                }
+                .to_proto(table_id, index_key, run_name);
+                Some(Action::new(Kind::AddIndexRun(registration)))
+            })
+            .collect();
+        if actions.is_empty() {
+            return Ok(true);
+        }
+        inner.commit(actions).await?;
+        Ok(true)
+    }
+
+    /// Retire, in one commit, the full-text run objects of `runs` that no run
+    /// is registered for and of which no covered data file is readable
+    /// (`in_flight`, the files this process's writes hold uncommitted, read
+    /// before this call, are). Such a run can never be registered: a run is
+    /// registered only by the commit that makes its data files live. Returns
+    /// the retired keys, relative to the table's directory, or `None`,
+    /// committing nothing, while the log is stopped, a change to the table is
+    /// not committed, or a transaction reserves the table.
+    ///
+    /// The record goes through this log's fenced publication, as
+    /// [`Self::retire_orphans`] does.
+    pub(super) async fn retire_orphan_full_text_runs(
+        &self,
+        table_id: &str,
+        runs: &[super::FullTextRunObject<'_>],
+        in_flight: &std::collections::HashSet<String>,
+    ) -> CatalogResult<Option<Vec<String>>> {
+        let mut inner = self.inner.take().await;
+        if inner.stop.is_some() || inner.has_uncommitted(table_id) || inner.reserved(table_id) {
+            return Ok(None);
+        }
+        let table = inner.table(table_id)?;
+        let readable = table.readable_file_names(in_flight.iter().map(String::as_str));
+        let mut objects: Vec<(String, u64)> = runs
+            .iter()
+            .filter(|run| {
+                !table
+                    .index_runs
+                    .contains_key(&(run.index_key.to_string(), run.run_name.to_string()))
+                    && run
+                        .covers
+                        .keys()
+                        .iter()
+                        .all(|file| !readable.contains(file.rsplit('/').next().unwrap_or(file)))
+            })
+            .map(|run| {
+                (
+                    crate::full_text_index::retired_key(run.index_key, run.run_name),
+                    run.size,
+                )
+            })
+            .filter(|(key, _)| !table.retired.contains_key(key))
+            .collect();
+        drop(readable);
+        objects.sort();
+        objects.dedup_by(|a, b| a.0 == b.0);
+        if objects.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        inner
+            .commit(vec![actions::retire_files(table_id, &objects)])
+            .await?;
+        Ok(Some(objects.into_iter().map(|(key, _)| key).collect()))
     }
 
     /// Files that committed state permits background lookup-index persistence
@@ -2016,7 +2175,9 @@ impl Domain {
         if table
             .index_runs
             .get(&(run.index_key.clone(), run.run_name.clone()))
-            == Some(&(run.row_count, run.size_bytes))
+            .is_some_and(|registered| {
+                (registered.rows, registered.size) == (run.row_count, run.size_bytes)
+            })
         {
             return Ok(true);
         }
@@ -2028,6 +2189,7 @@ impl Domain {
                 run_name: run.run_name.clone(),
                 rows: run.row_count,
                 size: run.size_bytes,
+                covers: Vec::new(),
             }))])
             .await?;
         Ok(true)
@@ -2070,7 +2232,7 @@ impl Domain {
                 let size = table
                     .index_runs
                     .get(&id)
-                    .map_or(run.size, |&(_, size)| size);
+                    .map_or(run.size, |entry| entry.size);
                 if table.index_runs.contains_key(&id) {
                     unregistered.insert(id);
                 }
@@ -2090,6 +2252,7 @@ impl Domain {
                     run_name,
                     rows: 0,
                     size: 0,
+                    covers: Vec::new(),
                 }))
             })
             .collect();

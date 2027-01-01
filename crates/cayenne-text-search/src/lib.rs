@@ -107,7 +107,8 @@ const MIN_HEADER_BYTES: u64 = PREFIX_BYTES + 6;
 const DICTIONARY_BLOCK_TERMS: usize = 32;
 /// Most physical rows in one data file, so every row number fits in a `u32`.
 pub const MAX_FILE_ROWS: u64 = 1 << 32;
-const INDEX_DIR: &str = "_fts_index";
+/// Directory under a table's storage root that holds its full-text runs.
+pub const INDEX_DIR: &str = "_fts_index";
 
 /// The column and analyzer that give a run's terms and positions their meaning.
 pub struct FullTextColumn<'a> {

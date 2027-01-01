@@ -1,0 +1,224 @@
+name: cayenne-fts-runs-after-compaction
+duration: 75s
+description: >
+  A Cayenne dataset with full-text search and no primary key, with its data in
+  an object-native S3 state location, takes eight rounds of four SQL inserts,
+  each of different rows. Each insert writes a data file with its own
+  full-text run, and small-file compaction merges the files and writes a run
+  for its output. A full-text run leaves the registry once no data file it
+  covers can be read, and the retirement sweep then deletes its object after
+  the retention (5 s here, so the script sees it). After the rounds, the run
+  objects under the table's index prefix fall to the runs of the live files,
+  the row count equals DuckDB's, and `text_search` answers equal DuckDB's
+  over the same rows, before and after a restart. Without the retirement,
+  every run stays: 40 runs for one live file after eight rounds.
+
+sources:
+  # The state location. An S3-compatible store keeps no lock file beside an
+  # object, so `assert-objects` counts the run objects alone.
+  state: { kind: rustfs }
+  # The rows `spiced` reads. `spiced` holds this file's lock while it runs.
+  rows: { kind: duckdb }
+  # The oracle, which the steps redefine while `spiced` runs.
+  duck: { kind: duckdb }
+
+variants:
+  object-native-s3:
+    env:
+      SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '5'
+      SPICED_LOG: 'info,cayenne::native_fts=debug'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-fts-runs-after-compaction
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.state.bucket}/state/
+      params:
+        s3_endpoint: ${sources.state.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.state.key}
+        s3_secret: ${sources.state.secret}
+        allow_http: 'true'
+  datasets:
+    # Starts empty (DuckDB's `seed`), then takes SQL writes.
+    - from: duckdb:seed
+      name: docs
+      params: ${sources.rows.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_on_startup: auto
+        write_mode: acceleration
+        params:
+          cayenne_compaction_trigger_files: '4'
+          cayenne_compaction_max_files_per_pick: '4'
+          cayenne_compaction_background_interval_ms: '500'
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+    # The rows to insert, read from DuckDB.
+    - from: duckdb:comments
+      name: comments_src
+      params: ${sources.rows.params}
+
+defaults:
+  expect: { oracle: duck }
+
+steps:
+  # TPC-H order comments (synthetic), generated the same way in both
+  # databases. In the oracle, `docs` is the rows the dataset should hold.
+  - source-exec:
+      rows: |
+        CALL dbgen(sf = 0.01);
+        CREATE TABLE comments AS SELECT o_orderkey AS "DocId", o_comment AS "Body" FROM orders;
+        CREATE TABLE seed AS SELECT * FROM comments WHERE false;
+  - source-exec:
+      duck: |
+        CALL dbgen(sf = 0.01);
+        CREATE TABLE comments AS SELECT o_orderkey AS "DocId", o_comment AS "Body" FROM orders;
+        CREATE VIEW docs AS SELECT * FROM comments WHERE false;
+        CREATE MACRO toks(s) AS list_filter(regexp_split_to_array(lower(s), '[^\p{L}\p{N}]+'), lambda x: x <> '');
+        CREATE MACRO has(s, t) AS coalesce(list_contains(toks(s), t), false);
+        CREATE MACRO phrase(s, p) AS coalesce((' ' || array_to_string(toks(s), ' ') || ' ') LIKE ('% ' || p || ' %'), false);
+        -- Tantivy 0.26 rounds a field length down to one of these steps (`FIELD_NORMS_TABLE`).
+        CREATE MACRO qlen(x) AS list_max(list_filter([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,42,44,46,48,50,52,54,56,60,64,68,72,76,80,84,88,96,104,112,120,128,136,144,152,168,184,200,216,232,248,264,280,312,344,376,408,440,472,504,536,600,664,728,792,856,920,984], lambda v: v <= x));
+        CREATE MACRO bm25(t) AS TABLE
+          WITH d AS (SELECT "DocId" AS id, coalesce(strlen("Body"), 0)::DOUBLE AS dl, coalesce(len(list_filter(toks("Body"), lambda x: x = t)), 0)::DOUBLE AS f FROM docs),
+               s AS (SELECT count(*)::DOUBLE AS n, sum(dl) / count(*) AS avgdl, (count(*) FILTER (WHERE f > 0))::DOUBLE AS df FROM d)
+          SELECT id, ln(1 + (s.n - s.df + 0.5) / (s.df + 0.5)) * f * 2.2 / (f + 1.2 * (1 - 0.75 + 0.75 * qlen(dl) / s.avgdl)) AS score
+          FROM d, s WHERE f > 0;
+  - start: {}
+
+  # Round 1: four inserts (one file and one run each), then a committed compaction.
+  - mark-metrics: round-1
+  - spice-exec: INSERT INTO docs SELECT "DocId", "Body" FROM comments_src WHERE "DocId" % 4 = ${i} - 1 AND ("DocId" / 32) % 8 = 0
+    times: 4
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: docs, outcome: committed }
+      increases: true
+      since: round-1
+      timeout: 120s
+  - source-exec:
+      duck: CREATE OR REPLACE VIEW docs AS SELECT * FROM comments WHERE ("DocId" / 32) % 8 < 1;
+  - query: SELECT count(*) FROM docs
+
+  # Round 2: four inserts (one file and one run each), then a committed compaction.
+  - mark-metrics: round-2
+  - spice-exec: INSERT INTO docs SELECT "DocId", "Body" FROM comments_src WHERE "DocId" % 4 = ${i} - 1 AND ("DocId" / 32) % 8 = 1
+    times: 4
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: docs, outcome: committed }
+      increases: true
+      since: round-2
+      timeout: 120s
+  - source-exec:
+      duck: CREATE OR REPLACE VIEW docs AS SELECT * FROM comments WHERE ("DocId" / 32) % 8 < 2;
+  - query: SELECT count(*) FROM docs
+
+  # Round 3: four inserts (one file and one run each), then a committed compaction.
+  - mark-metrics: round-3
+  - spice-exec: INSERT INTO docs SELECT "DocId", "Body" FROM comments_src WHERE "DocId" % 4 = ${i} - 1 AND ("DocId" / 32) % 8 = 2
+    times: 4
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: docs, outcome: committed }
+      increases: true
+      since: round-3
+      timeout: 120s
+  - source-exec:
+      duck: CREATE OR REPLACE VIEW docs AS SELECT * FROM comments WHERE ("DocId" / 32) % 8 < 3;
+  - query: SELECT count(*) FROM docs
+
+  # Round 4: four inserts (one file and one run each), then a committed compaction.
+  - mark-metrics: round-4
+  - spice-exec: INSERT INTO docs SELECT "DocId", "Body" FROM comments_src WHERE "DocId" % 4 = ${i} - 1 AND ("DocId" / 32) % 8 = 3
+    times: 4
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: docs, outcome: committed }
+      increases: true
+      since: round-4
+      timeout: 120s
+  - source-exec:
+      duck: CREATE OR REPLACE VIEW docs AS SELECT * FROM comments WHERE ("DocId" / 32) % 8 < 4;
+  - query: SELECT count(*) FROM docs
+
+  # Round 5: four inserts (one file and one run each), then a committed compaction.
+  - mark-metrics: round-5
+  - spice-exec: INSERT INTO docs SELECT "DocId", "Body" FROM comments_src WHERE "DocId" % 4 = ${i} - 1 AND ("DocId" / 32) % 8 = 4
+    times: 4
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: docs, outcome: committed }
+      increases: true
+      since: round-5
+      timeout: 120s
+  - source-exec:
+      duck: CREATE OR REPLACE VIEW docs AS SELECT * FROM comments WHERE ("DocId" / 32) % 8 < 5;
+  - query: SELECT count(*) FROM docs
+
+  # Round 6: four inserts (one file and one run each), then a committed compaction.
+  - mark-metrics: round-6
+  - spice-exec: INSERT INTO docs SELECT "DocId", "Body" FROM comments_src WHERE "DocId" % 4 = ${i} - 1 AND ("DocId" / 32) % 8 = 5
+    times: 4
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: docs, outcome: committed }
+      increases: true
+      since: round-6
+      timeout: 120s
+  - source-exec:
+      duck: CREATE OR REPLACE VIEW docs AS SELECT * FROM comments WHERE ("DocId" / 32) % 8 < 6;
+  - query: SELECT count(*) FROM docs
+
+  # Round 7: four inserts (one file and one run each), then a committed compaction.
+  - mark-metrics: round-7
+  - spice-exec: INSERT INTO docs SELECT "DocId", "Body" FROM comments_src WHERE "DocId" % 4 = ${i} - 1 AND ("DocId" / 32) % 8 = 6
+    times: 4
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: docs, outcome: committed }
+      increases: true
+      since: round-7
+      timeout: 120s
+  - source-exec:
+      duck: CREATE OR REPLACE VIEW docs AS SELECT * FROM comments WHERE ("DocId" / 32) % 8 < 7;
+  - query: SELECT count(*) FROM docs
+
+  # Round 8: four inserts (one file and one run each), then a committed compaction.
+  - mark-metrics: round-8
+  - spice-exec: INSERT INTO docs SELECT "DocId", "Body" FROM comments_src WHERE "DocId" % 4 = ${i} - 1 AND ("DocId" / 32) % 8 = 7
+    times: 4
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: docs, outcome: committed }
+      increases: true
+      since: round-8
+      timeout: 120s
+  - source-exec:
+      duck: CREATE OR REPLACE VIEW docs AS SELECT * FROM comments WHERE ("DocId" / 32) % 8 < 8;
+  - query: SELECT count(*) FROM docs
+
+  # Past the retention of the replaced files and then of their runs, only the
+  # runs of the live files are left: the last compaction's output, and at
+  # most one more file whose compaction is still to come.
+  - assert-objects: { source: state, prefix: state/, contains: /_fts_index/fts-, max: 2 }
+    eventually: 90s
+  - query: SELECT count(*) FROM docs
+  - corpus: corpus/cayenne-native-fts-tpch-docs.sql
+
+  # The same after a restart: the registered runs and the live files read back
+  # from the state location, and nothing more comes back.
+  - restart: {}
+  - query: SELECT count(*) FROM docs
+  - corpus: corpus/cayenne-native-fts-tpch-docs.sql
+  - assert-objects: { source: state, prefix: state/, contains: /_fts_index/fts-, max: 2 }

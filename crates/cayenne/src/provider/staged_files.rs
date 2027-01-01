@@ -596,11 +596,12 @@ pub struct StagedTextRunFile {
 
 impl From<super::table::StagedFullTextRun> for StagedTextRun {
     fn from(run: super::table::StagedFullTextRun) -> Self {
+        let record = run.run.record;
         Self {
-            index_key: run.record.index_key,
-            run_name: run.record.run_name,
-            row_count: run.record.row_count,
-            size_bytes: run.record.size_bytes,
+            index_key: record.index_key,
+            run_name: record.run_name,
+            row_count: record.row_count,
+            size_bytes: record.size_bytes,
             files: run
                 .files
                 .into_iter()
@@ -614,7 +615,7 @@ impl From<super::table::StagedFullTextRun> for StagedTextRun {
 /// Empty for a batch that adds no file, or one of a table that indexes no
 /// column.
 #[derive(Debug, Default)]
-struct CheckedTextRuns(Vec<crate::metadata::IndexRunRecord>);
+struct CheckedTextRuns(Vec<crate::full_text_index::FullTextRun>);
 
 /// The rows of a keyless append, written and not yet committed: as data
 /// files, or, for a small batch, as the rows themselves ([`StagedRows`]).
@@ -3056,12 +3057,23 @@ impl CayenneTableProvider {
                 )));
             }
             covered_rows = covered_rows.saturating_add(run_rows);
-            checked.push(crate::metadata::IndexRunRecord {
-                table_id: self.table_id().to_string(),
-                index_key: run.index_key,
-                run_name: run.run_name,
-                row_count: run.row_count,
-                size_bytes: run.size_bytes,
+            let Some(covers) = cayenne_metastore_actions::state::RunCoverage::new(
+                run.files.iter().map(|file| file.name.clone()),
+            ) else {
+                return Err(refused(format!(
+                    "its full-text run '{}' covers no file",
+                    run.run_name
+                )));
+            };
+            checked.push(crate::full_text_index::FullTextRun {
+                record: crate::metadata::IndexRunRecord {
+                    table_id: self.table_id().to_string(),
+                    index_key: run.index_key,
+                    run_name: run.run_name,
+                    row_count: run.row_count,
+                    size_bytes: run.size_bytes,
+                },
+                covers,
             });
         }
         if let Some(name) = uncovered.keys().min() {
@@ -3984,7 +3996,7 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
         sequence: Option<i64>,
-        full_text_runs: &[crate::metadata::IndexRunRecord],
+        full_text_runs: &[crate::full_text_index::FullTextRun],
         position: &SlicePosition<'_>,
     ) -> Result<()> {
         // The slice's file time commits with its files, so a retirement that

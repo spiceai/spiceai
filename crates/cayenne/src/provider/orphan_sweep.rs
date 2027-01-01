@@ -114,6 +114,14 @@ pub struct OrphanSweep {
     /// because a data file they cover is gone, by their keys relative to the
     /// table's directory.
     pub retired_index_runs: Vec<String>,
+    /// Full-text run objects no run is registered for that were retired,
+    /// because no data file they cover is readable, by their keys relative to
+    /// the table's directory: the runs of writes that never committed, such
+    /// as an aborted compaction's.
+    pub retired_full_text_orphans: Vec<String>,
+    /// Registered full-text runs that were unregistered and retired, because
+    /// no data file they cover is readable any more.
+    pub retired_full_text_runs: Vec<String>,
     /// Unnamed objects kept because they are younger than the floor.
     pub kept_young: usize,
     /// Unnamed objects kept because a write in this process holds them.
