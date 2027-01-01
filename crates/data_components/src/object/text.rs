@@ -119,11 +119,13 @@ impl ObjectStoreTextTable {
         Ok(Arc::new(StringArray::from(vec![utf8])))
     }
 
+    /// The objects to read, and whether the listing held a file of this dataset at all, which
+    /// `filters` can leave out.
     async fn list_and_filter_objects(
         &self,
         filters: &[Expr],
         limit: Option<usize>,
-    ) -> DataFusionResult<Vec<ObjectMeta>> {
+    ) -> DataFusionResult<(Vec<ObjectMeta>, bool)> {
         let mut object_stream = self
             .ctx
             .store
@@ -131,6 +133,7 @@ impl ObjectStoreTextTable {
             .chunks(128);
 
         let mut all_metas = Vec::new();
+        let mut has_file = false;
 
         while let Some(items) = object_stream.next().await {
             if limit.is_some_and(|l| all_metas.len() >= l) {
@@ -142,6 +145,7 @@ impl ObjectStoreTextTable {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| DataFusionError::Execution(format!("{e}")))?;
 
+            has_file |= metas.iter().any(|meta| self.ctx.filename_in_scan(meta));
             let filtered = filter_object_meta(filters, &metas)?
                 .into_iter()
                 .filter(|meta| self.ctx.filename_in_scan(meta))
@@ -149,7 +153,7 @@ impl ObjectStoreTextTable {
             all_metas.extend(filtered);
         }
 
-        Ok(all_metas)
+        Ok((all_metas, has_file))
     }
 
     async fn to_record_batch(
@@ -215,13 +219,13 @@ impl TableProvider for ObjectStoreTextTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let mut object_metas = self.list_and_filter_objects(filters, limit).await?;
+        let (mut object_metas, has_file) = self.list_and_filter_objects(filters, limit).await?;
         // A full refresh would replace the accelerated rows with none. An appending one replaces
-        // nothing, and filters can leave out every file of a source that has some.
-        if object_metas.is_empty()
+        // nothing, and a limit of zero lists nothing.
+        if !has_file
+            && limit != Some(0)
             && is_acceleration_refresh(state)
             && !is_appending_acceleration_refresh(state)
-            && self.list_and_filter_objects(&[], Some(1)).await?.is_empty()
         {
             return Err(DataFusionError::External(Box::new(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -478,5 +482,12 @@ mod tests {
                     .expect("the source has a file");
             }
         }
+
+        // A refresh that reads no row lists nothing.
+        let session = sessions[2].state();
+        table
+            .scan(&session, None, &[], Some(0))
+            .await
+            .expect("no row is wanted");
     }
 }
