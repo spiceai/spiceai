@@ -117,12 +117,12 @@ impl ObjectStoreContext {
         let one = |meta| stream::once(future::ready(meta)).boxed();
         let first = match listed.next().await {
             None => return stream::empty().boxed(),
-            Some(Ok(meta)) if meta.location == path && meta.size > 0 => return one(Ok(meta)),
             Some(Ok(meta)) if meta.location == path => {
                 let found = self.store.head(&path).await;
-                match resolve_empty(meta, found) {
+                match resolve(meta, found) {
                     None => None,
                     Some(Ok(Listed::File(meta))) => return one(Ok(meta)),
+                    Some(Ok(Listed::FileOrMarker(meta))) if meta.size > 0 => return one(Ok(meta)),
                     Some(Ok(Listed::FileOrMarker(meta))) => {
                         return one(match self.store.list(Some(&path)).next().await {
                             None => Ok(meta),
@@ -183,7 +183,7 @@ impl ObjectStoreContext {
                     match meta {
                         Ok(meta) if lists_markers && meta.size == 0 => {
                             let found = store.head(&meta.location).await;
-                            resolve_empty(meta, found)
+                            resolve(meta, found)
                         }
                         meta => Some(meta.map(Listed::File)),
                     }
@@ -241,7 +241,7 @@ impl ReadFiles {
 
 enum Listed {
     File(ObjectMeta),
-    /// An empty object that could not be looked up.
+    /// An object that could not be looked up.
     FileOrMarker(ObjectMeta),
 }
 
@@ -256,8 +256,9 @@ impl Listed {
     }
 }
 
-/// What a scan reads for the empty object `listed`, given the lookup of its location.
-fn resolve_empty(
+/// What a scan reads for the object `listed`, given the lookup of its location. A store lists the
+/// key `a.txt/` as `a.txt`, and the lookup finds only a file.
+fn resolve(
     listed: ObjectMeta,
     found: object_store::Result<ObjectMeta>,
 ) -> Option<object_store::Result<Listed>> {
@@ -317,14 +318,14 @@ pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error
         "sharepoint" => Ok(PathBuf::from(Path::from_url_path(url.path())?.to_string())),
         _ => {
             let source_scheme = runtime_object_store::registry::source_scheme(url.scheme());
-            let mut source_url =
-                runtime_object_store::registry::replace_scheme(url, source_scheme)?;
-            // An error quotes the URL, and only its path is needed.
-            source_url.set_fragment(None);
-            source_url.set_query(None);
-            let _ = source_url.set_username("");
-            let _ = source_url.set_password(None);
-            let (_, obj_prefix) = object_store::parse_url(&source_url)?;
+            let source_url = runtime_object_store::registry::replace_scheme(url, source_scheme)?;
+            // The error quotes the URL, which can hold credentials.
+            let (_, obj_prefix) =
+                object_store::ObjectStoreScheme::parse(&source_url).map_err(|error| {
+                    error
+                        .to_string()
+                        .replace(source_url.as_str(), &format!("{source_scheme}://..."))
+                })?;
             let obj_prefix_path = PathBuf::from(&obj_prefix.to_string()); // Convert to std::path::PathBuf
             Ok(obj_prefix_path)
         }
@@ -420,6 +421,12 @@ mod tests {
         )
         .expect_err("a scheme that is not known");
         assert!(!format!("{error} {error:?}").contains("CANARY"), "{error}");
+        assert!(error.to_string().contains("smb://..."), "{error}");
+        // The user of an Azure URL is the container.
+        assert_eq!(
+            select("abfs://data@account.dfs.core.windows.net/d/n.txt", None),
+            expected("d/", "object d/n.txt")
+        );
         assert_eq!(select("sftp://host//a//b/", None), expected("a/b", "all"));
         assert_eq!(
             select(
@@ -584,7 +591,16 @@ mod tests {
             (true, &["d/a.txt/"], Ok(&[])),
             (true, &["d/a.txt0", "d/b.txt"], Ok(&[])),
             (false, &["d/a.txt", "d/a.txt/b.txt"], Ok(&["d/a.txt"])),
-            (false, &["d/a.txt/b.txt", "error"], Ok(&["d/a.txt/b.txt"])),
+            (
+                true,
+                &["d/a.txt/ 7", "d/a.txt/b.txt"],
+                Ok(&["d/a.txt/b.txt"]),
+            ),
+            (
+                false,
+                &["d/a.txt/b.txt", "error"],
+                Err("the next page failed"),
+            ),
             (false, &["d/a.txt 0"], Ok(&["d/a.txt 0"])),
             (false, &["d/a.txt 0", "d/a.txt/b.txt"], Err(LIST_ONLY)),
             (false, &["d/a.txt 0", "d/a.txt/"], Err(LIST_ONLY)),
@@ -603,9 +619,7 @@ mod tests {
             let url = Url::parse("s3://bucket/d/a.txt").expect("valid url");
             let ctx =
                 ObjectStoreContext::try_new(store, &url, Some(".txt".into())).expect("parses");
-            // As a query with a `LIMIT` of the number of rows expected, where there are any.
-            let limit = expected.map_or(usize::MAX, |keys| keys.len().max(1));
-            let found: Result<Vec<_>, _> = ctx.list().take(limit).try_collect().await;
+            let found: Result<Vec<_>, _> = ctx.list().try_collect().await;
             match (found, expected) {
                 (Ok(found), Ok(expected)) => {
                     let found: Vec<String> = found
@@ -625,8 +639,53 @@ mod tests {
         }
     }
 
+    /// A query with a `LIMIT` reads no page of the listing that it does not need.
+    #[tokio::test]
+    async fn a_limit_stops_the_listing() {
+        use super::*;
+        use arrow_array::RecordBatch;
+
+        for (readable, keys) in [
+            (true, &["d/a.txt", "error"]),
+            (false, &["d/a.txt", "error"]),
+            (false, &["d/a.txt/b.txt", "error"]),
+        ] {
+            let store: Arc<dyn ObjectStore> = Arc::new(ListingStore {
+                readable,
+                keys: keys.to_vec(),
+            });
+            let url = Url::parse("s3://bucket/d/a.txt").expect("valid url");
+            let ctx = datafusion::prelude::SessionContext::new();
+            let text = text::ObjectStoreTextTable::try_new(
+                Arc::clone(&store),
+                &url,
+                Some(".txt".into()),
+                None,
+                None,
+            );
+            ctx.register_table("text", Arc::new(text.expect("parses")))
+                .expect("registers");
+            let metadata =
+                metadata::ObjectStoreMetadataTable::try_new(store, &url, Some(".txt".into()));
+            ctx.register_table("metadata", metadata.expect("parses"))
+                .expect("registers");
+            for table in ["text", "metadata"] {
+                let query = format!("SELECT location FROM {table}");
+                let limited = ctx.sql(&format!("{query} LIMIT 1")).await.expect("plans");
+                let rows = limited.collect().await.expect("one row");
+                assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+
+                // One file is all there is to read, and a folder can have more.
+                let all = ctx.sql(&query).await.expect("plans").collect().await;
+                let folder = keys[0] != "d/a.txt";
+                assert_eq!(all.is_err(), folder, "{table} {keys:?}: {all:?}");
+            }
+        }
+    }
+
     /// Lists `keys` in their order, as S3 does: a key that ends with `/` is an empty marker, one
-    /// that ends with ` 0` an empty file, and `error` a page that fails.
+    /// that ends with ` 0` an empty file, one that ends with `/ 7` holds data although its name
+    /// is a marker's, and `error` is a page that fails.
     #[derive(Debug)]
     struct ListingStore {
         readable: bool,
@@ -641,11 +700,11 @@ mod tests {
 
     impl ListingStore {
         fn meta(key: &str) -> super::ObjectMeta {
-            let name = key.trim_end_matches(" 0");
+            let name = key.trim_end_matches(" 0").trim_end_matches(" 7");
             super::ObjectMeta {
                 location: super::Path::parse(name).expect("a valid path"),
                 last_modified: chrono::DateTime::UNIX_EPOCH,
-                size: if name != key || key.ends_with('/') {
+                size: if key.ends_with(" 0") || key.ends_with('/') {
                     0
                 } else {
                     7
@@ -671,7 +730,7 @@ mod tests {
                     source: "refused".into(),
                 });
             }
-            let file = |key: &&&str| !key.ends_with('/') && key.trim_end_matches(" 0") == path;
+            let file = |key: &&&str| key.trim_end_matches(" 0") == path;
             let Some(key) = self.keys.iter().find(file) else {
                 return Err(object_store::Error::NotFound {
                     path,
@@ -903,13 +962,13 @@ mod tests {
         };
         let listed = meta(0, 1_487, None);
 
-        assert!(resolve_empty(listed.clone(), error(true)).is_none());
+        assert!(resolve(listed.clone(), error(true)).is_none());
         for (found, expected) in [
             (Ok(meta(0, 1_000, Some("v1"))), listed.clone()),
             (Ok(meta(0, 2_000, Some("v1"))), meta(0, 2_000, None)),
             (Ok(meta(7, 1_000, Some("v1"))), meta(7, 1_000, None)),
         ] {
-            let Some(Ok(Listed::File(resolved))) = resolve_empty(listed.clone(), found) else {
+            let Some(Ok(Listed::File(resolved))) = resolve(listed.clone(), found) else {
                 panic!("a file");
             };
             assert_eq!(resolved, expected);
@@ -917,7 +976,7 @@ mod tests {
 
         // Refused, it can still be a marker. It hides no file, in either order.
         let refused = || {
-            resolve_empty(listed.clone(), error(false))
+            resolve(listed.clone(), error(false))
                 .expect("a row")
                 .expect("no error")
         };
@@ -936,7 +995,7 @@ mod tests {
             source: "timed out".into(),
         };
         assert!(matches!(
-            resolve_empty(listed, Err(timeout)),
+            resolve(listed, Err(timeout)),
             Some(Err(object_store::Error::Generic { .. }))
         ));
     }
