@@ -424,3 +424,188 @@ async fn join_keys_answer_as_in_a_hash_join_impl(fixture: TestFixture) -> TestRe
 }
 
 test_on_data_store!(join_keys_answer_as_in_a_hash_join_impl);
+
+/// Types of a float key that `cayenne` hands to a sort-merge join when nothing of
+/// the key follows it.
+const FLOAT_TYPES: &[&str] = &[
+    "Float64",
+    "Float32",
+    "Float16",
+    "Dictionary(Int32, Float64)",
+];
+
+/// An id, the leading key `g` and the float key `z`.
+type FloatRow = (i32, i32, Option<f64>);
+
+/// Every `g` repeats with every kind of float, except that `7.5` replaces the zero
+/// of `missing_zero`'s sign.
+fn float_rows(count: i32, missing_zero: Option<f64>) -> Vec<FloatRow> {
+    (1..=count)
+        .map(|id| {
+            let z = match id % 6 {
+                0 => Some(-0.0),
+                1 => Some(0.0),
+                2 => Some(1.5),
+                3 => Some(f64::NAN),
+                4 => None,
+                _ => Some(-2.5_f64),
+            };
+            let missing = missing_zero.map(f64::to_bits) == z.map(f64::to_bits) && z.is_some();
+            (id, id % 25, if missing { Some(7.5) } else { z })
+        })
+        .collect()
+}
+
+fn float_batch(rows: &[FloatRow]) -> TestResult<RecordBatch> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("g", DataType::Int32, false),
+        Field::new("z", DataType::Float64, true),
+    ]));
+    Ok(RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|row| row.1))),
+            Arc::new(rows.iter().map(|row| row.2).collect::<Float64Array>()),
+        ],
+    )?)
+}
+
+/// SQL equality of floats: `-0.0` equals `0.0`, `NaN` equals `NaN`, `NULL` equals
+/// nothing.
+#[expect(clippy::float_cmp, reason = "a join key matches only an equal value")]
+fn floats_match(left: Option<f64>, right: Option<f64>) -> bool {
+    matches!((left, right), (Some(l), Some(r)) if l == r || (l.is_nan() && r.is_nan()))
+}
+
+/// A float as the only or the last join key. The expected rows come from a nested
+/// loop over the input, not from another join operator.
+async fn last_float_keys_match_every_pair_impl(fixture: TestFixture) -> TestResult<()> {
+    // In the second pair of tables only zeros of opposite signs can match.
+    let inputs = [
+        ("l", float_rows(300, None), "r", float_rows(360, None)),
+        (
+            "l_neg",
+            float_rows(300, Some(0.0)),
+            "r_pos",
+            float_rows(360, Some(-0.0)),
+        ),
+    ];
+    let mut tables = Vec::new();
+    for (left_name, left, right_name, right) in &inputs {
+        for (name, rows) in [(left_name, left), (right_name, right)] {
+            tables.push((
+                *name,
+                file_backed_table(&fixture, name, float_batch(rows)?).await?,
+            ));
+        }
+    }
+
+    for partitions in [1, 4] {
+        let (with_rewriter, reference) = (session(true, partitions), session(false, partitions));
+        for ctx in [&with_rewriter, &reference] {
+            for (name, table) in &tables {
+                ctx.register_table(*name, Arc::clone(table) as Arc<dyn TableProvider>)?;
+            }
+            ctx.sql("SET datafusion.execution.batch_size = 4").await?;
+        }
+        for (table, zeros) in [
+            ("l", &["-0.0", "0.0"][..]),
+            ("r", &["-0.0", "0.0"]),
+            ("l_neg", &["-0.0"]),
+            ("r_pos", &["0.0"]),
+        ] {
+            let sql = format!("SELECT z FROM {table} WHERE z = 0.0");
+            let mut stored = rows(&reference, &sql).await?;
+            stored.sort_unstable();
+            stored.dedup();
+            assert_eq!(stored, zeros, "precondition: the zeros of {table}");
+        }
+
+        for float_type in FLOAT_TYPES {
+            for leading_key in [false, true] {
+                for (left_name, left, right_name, right) in &inputs {
+                    let (l, r) = (format!("{left_name} l"), format!("{right_name} r"));
+                    let mut on = format!(
+                        "arrow_cast(l.z, '{float_type}') = arrow_cast(r.z, '{float_type}')"
+                    );
+                    if leading_key {
+                        on = format!("l.g = r.g AND {on}");
+                    }
+                    let matches = |l: &FloatRow, r: &FloatRow| {
+                        (!leading_key || l.1 == r.1) && floats_match(l.2, r.2)
+                    };
+
+                    let mut pairs = Vec::new();
+                    for l in left {
+                        for r in right {
+                            if matches(l, r) {
+                                pairs.push(format!("{},{}", l.0, r.0));
+                            }
+                        }
+                    }
+                    let left_ids = |matched: bool| -> Vec<String> {
+                        left.iter()
+                            .filter(|l| right.iter().any(|r| matches(l, r)) == matched)
+                            .map(|l| l.0.to_string())
+                            .collect()
+                    };
+                    let right_ids = |matched: bool| -> Vec<String> {
+                        right
+                            .iter()
+                            .filter(|r| left.iter().any(|l| matches(l, r)) == matched)
+                            .map(|r| r.0.to_string())
+                            .collect()
+                    };
+                    let left_only = || left_ids(false).into_iter().map(|id| format!("{id},"));
+                    let right_only = || right_ids(false).into_iter().map(|id| format!(",{id}"));
+                    let with = |extra: Vec<String>| [pairs.clone(), extra].concat();
+                    let join =
+                        |kind: &str| format!("SELECT l.id, r.id FROM {l} {kind} JOIN {r} ON {on}");
+                    let exists = |outer: &str, id: &str, inner: &str, not: &str| {
+                        format!(
+                            "SELECT {id} FROM {outer} WHERE {not} EXISTS \
+                             (SELECT 1 FROM {inner} WHERE {on})"
+                        )
+                    };
+                    let cases = [
+                        (join("INNER"), pairs.clone()),
+                        (join("LEFT"), with(left_only().collect())),
+                        (join("RIGHT"), with(right_only().collect())),
+                        (
+                            join("FULL"),
+                            with(left_only().chain(right_only()).collect()),
+                        ),
+                        (exists(&l, "l.id", &r, ""), left_ids(true)),
+                        (exists(&l, "l.id", &r, "NOT"), left_ids(false)),
+                        (exists(&r, "r.id", &l, ""), right_ids(true)),
+                        (exists(&r, "r.id", &l, "NOT"), right_ids(false)),
+                    ];
+                    for (sql, mut expected) in cases {
+                        assert!(!expected.is_empty(), "precondition: {sql} returns rows");
+                        expected.sort_unstable();
+                        for (ctx, operator) in
+                            [(&with_rewriter, "SortMergeJoin"), (&reference, "HashJoin")]
+                        {
+                            let plan = plan_of(ctx, &sql).await?;
+                            assert!(plan.contains(operator), "{operator}: {sql}\n{plan}");
+                            let mut got = rows(ctx, &sql).await?;
+                            got.sort_unstable();
+                            assert!(
+                                got == expected,
+                                "{operator}, {partitions} partitions: {} rows, expected {}: \
+                                 {sql}\n{plan}",
+                                got.len(),
+                                expected.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+test_on_data_store!(last_float_keys_match_every_pair_impl);

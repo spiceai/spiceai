@@ -2933,7 +2933,7 @@ mod tests {
         Column, DynamicFilterPhysicalExpr, cast, col, lit,
     };
     use datafusion_physical_expr::projection::ProjectionExprs;
-    use datafusion_physical_expr::{PhysicalExpr, conjunction};
+    use datafusion_physical_expr::{AcrossPartitions, PhysicalExpr, conjunction};
     use datafusion_physical_plan::DisplayFormatType;
     use datafusion_physical_plan::filter_pushdown::{FilterPushdownPropagation, PushedDown};
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
@@ -6819,6 +6819,62 @@ mod tests {
             let sort = sort.downcast_ref::<SortExec>().expect("a restored order");
             assert_eq!(sort.fetch(), sort_fetch, "join fetch {fetch:?}");
             assert_eq!(sort.expr(), &probe_order);
+        }
+    }
+
+    /// A coalesced sort-merge join mixes partitions, so it is refused when a column
+    /// is constant in each partition but differs between them.
+    #[test]
+    fn a_constant_that_differs_between_partitions_is_not_coalesced() {
+        use datafusion::logical_expr::Operator;
+        use datafusion_physical_expr::expressions::BinaryExpr;
+        use datafusion_physical_plan::filter::FilterExec;
+
+        let schema = order_line_schema();
+        let side = |warehouses: [i64; 2]| -> Arc<dyn ExecutionPlan> {
+            let inputs = warehouses
+                .into_iter()
+                .map(|warehouse| {
+                    let predicate = Arc::new(BinaryExpr::new(
+                        col("warehouse_id", &schema).expect("the column exists"),
+                        Operator::Eq,
+                        lit(warehouse),
+                    ));
+                    let scan = large_exact_cayenne_file_exec(&schema, "order_line.vortex");
+                    Arc::new(FilterExec::try_new(predicate, scan).expect("a filter"))
+                        as Arc<dyn ExecutionPlan>
+                })
+                .collect();
+            UnionExec::try_new(inputs).expect("a union")
+        };
+        for (left, right, coalesced) in [
+            ([1, 1], [1, 1], true),
+            ([1, 2], [1, 1], false),
+            ([1, 1], [1, 2], false),
+        ] {
+            let join = hash_join_with_join_type(
+                side(left),
+                side(right),
+                "order_id",
+                "order_id",
+                JoinType::Inner,
+                NullEquality::NullEqualsNothing,
+            );
+            let constants = join.properties().equivalence_properties().constants();
+            let differs = |index| {
+                let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("warehouse_id", index));
+                let constant = constants.iter().find(|constant| constant.expr.eq(&column));
+                constant.expect("a constant").across_partitions == AcrossPartitions::Heterogeneous
+            };
+            let right_index = schema.fields().len() + 1;
+            assert_eq!(differs(1), left[0] != left[1], "precondition: left");
+            assert_eq!(
+                differs(right_index),
+                right[0] != right[1],
+                "precondition: right"
+            );
+            let rewritten = super::finish_sort_merge_rewrite(&join, true).expect("it plans");
+            assert_eq!(rewritten.is_some(), coalesced, "{left:?} {right:?}");
         }
     }
 
