@@ -7002,6 +7002,22 @@ mod tests {
             matches!(&recorded[..], [error] if error.starts_with(stopped)),
             "failed while the runtime shuts down: {recorded:?}"
         );
+
+        // A write that fails during shutdown is no error, but no result either.
+        let unwritable = Arc::new(datafusion::datasource::empty::EmptyTable::new(
+            source.schema(),
+        )) as Arc<dyn TableProvider>;
+        let task = event_task(&source, &unwritable);
+        task.runtime_status.mark_shutdown();
+        assert_eq!(
+            task.run(event_append()).await.expect("no error"),
+            RefreshOutcome::Interrupted
+        );
+        let recorded = errors.take();
+        assert!(
+            matches!(&recorded[..], [error] if error.starts_with(stopped)),
+            "interrupted while the runtime shuts down: {recorded:?}"
+        );
     }
 
     #[tokio::test]
