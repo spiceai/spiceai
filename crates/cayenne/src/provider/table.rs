@@ -33590,10 +33590,15 @@ impl CayenneTableProvider {
         // A table `auto` put on position deletes takes no guards: its rewrite runs
         // alongside writers (see `position_rewrites_exclude_writers`).
         let position_guards = if self.position_rewrites_exclude_writers() {
-            Some(PositionRewriteGuards {
-                _write: self.write_lock_arc().lock_owned().await,
-                _visibility: self.visibility_lock_arc().lock_owned().await,
-            })
+            let Some(guards) = self.hold_writers_for_position_rewrite().await else {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::SubsetCurrent,
+                    CompactionOutcome::DeclinedStagingInflight,
+                );
+                return Ok(false);
+            };
+            Some(guards)
         } else {
             None
         };
@@ -42540,10 +42545,17 @@ impl CayenneTableProvider {
             // current writer instead, then exclude writers for the rest of the
             // rewrite. Deadlock-safe: every other caller holds `compaction_lock`
             // and never `write_lock`, so this can't re-enter the lock.
-            None if uses_position_deletes => Some(PositionRewriteGuards {
-                _write: self.write_lock_arc().lock_owned().await,
-                _visibility: self.visibility_lock_arc().lock_owned().await,
-            }),
+            None if uses_position_deletes => {
+                let Some(guards) = self.hold_writers_for_position_rewrite().await else {
+                    maintenance_metrics::track_compaction(
+                        table_name,
+                        CompactionKind::Full,
+                        CompactionOutcome::DeclinedStagingInflight,
+                    );
+                    return Ok(false);
+                };
+                Some(guards)
+            }
             None => None,
         };
 
@@ -42711,17 +42723,6 @@ impl CayenneTableProvider {
             // `write_lock` this arm already holds for the whole rewrite.
             self.drain_mem_tier_before_rewrite_scan().await?;
             if self.cached_inlined_row_count() > 0 {
-                // A write staged before this pass took `write_lock` may hold an
-                // unpublished tombstone for an inline row, which would not reach
-                // the row's copy in a file.
-                if self.pending_inline_tombstones() > 0 {
-                    maintenance_metrics::track_compaction(
-                        table_name,
-                        CompactionKind::Full,
-                        CompactionOutcome::DeclinedStagingInflight,
-                    );
-                    return Ok(false);
-                }
                 self.checkpoint_inlined_data().await?;
             }
             let folded_before = self.protected_snapshot_ids();
@@ -49462,22 +49463,48 @@ impl CayenneTableProvider {
         if !self.key_tombstones_wait_for_staged_appends() {
             return Ok(Some(self.write_lock_arc().lock_owned().await));
         }
-        let abandoned = async {
-            while self
-                .staged_inline_tombstones
-                .load()
-                .abandoned
-                .load(Ordering::Acquire)
-                == 0
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
         tokio::select! {
             biased;
-            () = abandoned => Ok(None),
+            () = self.staged_inline_tombstone_abandoned() => Ok(None),
             guard = self.lock_write_after_staged_appends(write) => guard.map(Some),
         }
+    }
+
+    /// Ends once a staged write left an inline tombstone that no write will publish
+    /// ([`StagedInlineTombstones::abandoned`]).
+    async fn staged_inline_tombstone_abandoned(&self) {
+        while self
+            .staged_inline_tombstones
+            .load()
+            .abandoned
+            .load(Ordering::Acquire)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The locks of a rewrite that applies position deletes. On a table that
+    /// upserts they are taken once the staged writes have published: a staged
+    /// write's delete names a row of a file the rewrite replaces, or an inline
+    /// row it moves to a file, and would not reach the row's new copy.
+    ///
+    /// `None` when those writes did not publish within the drain timeout, or one
+    /// ended unpublished: the pass must decline.
+    async fn hold_writers_for_position_rewrite(&self) -> Option<PositionRewriteGuards> {
+        let write = if self.upsert_bloom_eligible() {
+            tokio::select! {
+                biased;
+                () = self.staged_inline_tombstone_abandoned() => return None,
+                write = self.lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT) => write?,
+            }
+        } else {
+            self.write_lock_arc().lock_owned().await
+        };
+        Some(PositionRewriteGuards {
+            _write: write,
+            _visibility: self.visibility_lock_arc().lock_owned().await,
+        })
     }
 
     /// Apply retention filters by running the configured delete sink against

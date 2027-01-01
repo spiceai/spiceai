@@ -390,6 +390,42 @@ impl FileBasedDeletionSink {
         }
     }
 
+    /// The expired files of each protected snapshot, and the snapshots that removing
+    /// them empties. Registers an empty snapshot if none would be left and the main
+    /// snapshot keeps files ([`Self::replace_last_protected_snapshot`]).
+    async fn plan_protected_deletions(
+        &self,
+        ctx: &SessionContext,
+        retention_col: &str,
+        threshold: &ScalarValue,
+        main_keeps_files: bool,
+    ) -> crate::provider::Result<(
+        Vec<(Arc<ListingTable>, DeletionCheckScanResult)>,
+        Vec<String>,
+    )> {
+        let snapshot_tables = if self.provider.is_position_based() {
+            Vec::new()
+        } else {
+            self.provider.build_protected_snapshot_listing_tables()?
+        };
+        let mut emptied = Vec::new();
+        let mut scans = Vec::with_capacity(snapshot_tables.len());
+        for (snapshot_id, _, snapshot_table) in snapshot_tables {
+            let scan = self
+                .retention_eligible_files(ctx, &snapshot_table, retention_col, threshold)
+                .await?;
+            // One that holds no file only hides superseded rows of the main snapshot.
+            if scan.all_matched || (scan.no_files && !main_keeps_files) {
+                emptied.push(snapshot_id);
+            }
+            scans.push((snapshot_table, scan));
+        }
+        if main_keeps_files {
+            self.replace_last_protected_snapshot(&emptied).await?;
+        }
+        Ok((scans, emptied))
+    }
+
     /// Internal implementation that returns structured deletion results
     /// including cleanup metadata for post-delete operations.
     pub(crate) async fn delete_from_internal(
@@ -447,42 +483,25 @@ impl FileBasedDeletionSink {
             .retention_eligible_files(&ctx, &listing_table, &col_name, &threshold)
             .await?;
         let main_keeps_files = !(main_scan.all_matched || main_scan.no_files);
-        let protected_snapshot_tables = if self.provider.is_position_based() {
-            Vec::new()
-        } else {
-            self.provider.build_protected_snapshot_listing_tables()?
-        };
-        let mut emptied_snapshot_ids = Vec::new();
-        let mut protected_scans = Vec::with_capacity(protected_snapshot_tables.len());
-        for (snapshot_id, _, snapshot_table) in protected_snapshot_tables {
-            let scan = self
-                .retention_eligible_files(&ctx, &snapshot_table, &col_name, &threshold)
-                .await?;
-            // One that holds no file only hides superseded rows of the main snapshot.
-            if scan.all_matched || (scan.no_files && !main_keeps_files) {
-                emptied_snapshot_ids.push(snapshot_id);
-            }
-            protected_scans.push((snapshot_table, scan));
-        }
-        if main_keeps_files
-            && let Err(error) = self
-                .replace_last_protected_snapshot(&emptied_snapshot_ids)
-                .await
-        {
-            if !matches!(self.source, DeletionRequestSource::TimeRetention)
-                || main_scan.files.is_empty()
+        let protected = self
+            .plan_protected_deletions(&ctx, &col_name, &threshold, main_keeps_files)
+            .await;
+        let (protected_scans, emptied_snapshot_ids) = match protected {
+            Ok(planned) => planned,
+            // The main snapshot's files go without the rest, which frees space on a
+            // full volume.
+            Err(error)
+                if matches!(self.source, DeletionRequestSource::TimeRetention)
+                    && !main_scan.files.is_empty() =>
             {
-                return Err(error);
+                tracing::warn!(
+                    "Failed to remove some expired files of dataset '{}' (cayenne), so they keep using disk space until a later retention check removes them. Cause: {error}",
+                    self.table_name
+                );
+                (Vec::new(), Vec::new())
             }
-            // The main snapshot's files need no empty snapshot, and removing them frees
-            // space on a full volume.
-            tracing::warn!(
-                "Failed to remove some expired files of dataset '{}' (cayenne), so they keep using disk space until a later retention check removes them. Cause: {error}",
-                self.table_name
-            );
-            emptied_snapshot_ids.clear();
-            protected_scans.clear();
-        }
+            Err(error) => return Err(error),
+        };
 
         // 2. Delete them.
         if !main_scan.files.is_empty() {

@@ -400,71 +400,105 @@ async fn an_inline_flush_for_a_delete_is_refused_while_a_staged_write_replaces_a
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn position_compaction_keeps_one_row_for_an_inline_row_a_staged_write_replaces() {
+    compact_during_a_staged_write(1, [(1, 2), (2, 2), (3, 1), (5, 1)]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn position_compaction_keeps_one_row_for_a_file_row_a_staged_write_replaces() {
+    compact_during_a_staged_write(3, [(1, 0), (2, 2), (3, 2), (5, 1)]).await;
+}
+
 /// A write stages between the check for staged writes that compaction of a table with
 /// position deletes makes and its `write_lock`. The write replaces key 1, which is
 /// inline, or key 3, which is in a file the pass rewrites.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn position_compaction_keeps_one_row_for_a_key_a_staged_write_replaces() {
-    for (replaced, rows) in [
-        (1, [(1, 2), (2, 2), (3, 1), (5, 1)]),
-        (3, [(1, 0), (2, 2), (3, 2), (5, 1)]),
-    ] {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let catalog = catalog_in(&dir).await;
-        let table = Table::empty(
-            "file_delete_position",
-            &dir,
-            &catalog,
-            DeletionMode::Position,
-        )
-        .await;
-        let held = table.provider.hold_post_write_maintenance();
-        for rows in [&[(3, 0), (5, 0)][..], &[(3, 1), (5, 1)], &[(1, 0)]] {
-            table.write(rows).await;
-        }
-        assert_eq!(
-            table.provider.cached_inlined_row_count(),
-            1,
-            "premise: key 1 is inline"
-        );
-        let writer = table.provider.write_lock_arc().lock_owned().await;
-        let table = Arc::new(table);
-        let (writing, compacting) = (Arc::clone(&table), Arc::clone(&table));
-        // `write_lock` is fair: the write, which asks first, takes it first.
-        let stage = tokio::spawn(async move { writing.stage(&[(replaced, 2), (2, 2)]).await });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let compaction = tokio::spawn(async move {
-            compacting
-                .provider
-                .compact_current_snapshot_small_files()
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            !compaction.is_finished(),
-            "premise: compaction waits for `write_lock`"
-        );
-        drop(writer);
-        let staged = stage.await.expect("the write stages");
-        let compacted = tokio::time::timeout(TIMEOUT, compaction).await;
-        let compacted = compacted
-            .expect("compaction ends")
-            .expect("compaction runs");
-        staged.finish().await.expect("the write publishes");
-        assert_eq!(table.rows().await, rows, "key {replaced}");
-        assert_eq!(
-            compacted.expect("compaction"),
-            replaced == 3,
-            "key {replaced}: a pass that would flush a replaced row is left to the next trigger"
-        );
-        let compacted = table.provider.compact_current_snapshot_small_files().await;
-        assert!(compacted.expect("compaction"), "the next pass compacts");
-        assert_eq!(table.rows().await, rows, "key {replaced}: compacted");
-        drop(held);
-        let mut table = Arc::into_inner(table).expect("the tasks ended");
-        table.reopen().await;
-        assert_eq!(table.rows().await, rows, "key {replaced}: reopened");
+async fn compact_during_a_staged_write(replaced: i64, rows: [(i64, i64); 4]) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let catalog = catalog_in(&dir).await;
+    let table = Table::empty(
+        "file_delete_position",
+        &dir,
+        &catalog,
+        DeletionMode::Position,
+    )
+    .await;
+    let held = table.provider.hold_post_write_maintenance();
+    for rows in [&[(3, 0), (5, 0)][..], &[(3, 1), (5, 1)], &[(1, 0)]] {
+        table.write(rows).await;
     }
+    assert_eq!(
+        table.provider.cached_inlined_row_count(),
+        1,
+        "premise: key 1 is inline"
+    );
+    let writer = table.provider.write_lock_arc().lock_owned().await;
+    let table = Arc::new(table);
+    let (writing, compacting) = (Arc::clone(&table), Arc::clone(&table));
+    // `write_lock` is fair: the write, which asks first, takes it first.
+    let stage = tokio::spawn(async move { writing.stage(&[(replaced, 2), (2, 2)]).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let compaction = tokio::spawn(async move {
+        compacting
+            .provider
+            .compact_current_snapshot_small_files()
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !compaction.is_finished(),
+        "premise: compaction waits for `write_lock`"
+    );
+    drop(writer);
+    let staged = stage.await.expect("the write stages");
+    let deadline = Instant::now() + TIMEOUT;
+    while !(compaction.is_finished() || table.provider.append_admission_held_exclusively()) {
+        assert!(
+            Instant::now() < deadline,
+            "compaction neither waits nor ends"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    staged.finish().await.expect("the write publishes");
+    let compacted = tokio::time::timeout(TIMEOUT, compaction).await;
+    let compacted = compacted
+        .expect("compaction ends")
+        .expect("compaction runs");
+    assert_eq!(table.rows().await, rows, "key {replaced}");
+    assert!(compacted.expect("compaction"), "key {replaced}: compacted");
+    drop(held);
+    let mut table = Arc::into_inner(table).expect("the tasks ended");
+    table.reopen().await;
+    assert_eq!(table.rows().await, rows, "key {replaced}: reopened");
+}
+
+/// Position compaction leaves its pass, without waiting, after a write that ended
+/// unpublished, and compacts once the table is open again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn position_compaction_declines_after_a_write_that_ended_unpublished() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let catalog = catalog_in(&dir).await;
+    let mode = DeletionMode::Position;
+    let mut table = Table::empty("file_delete_position_ended", &dir, &catalog, mode).await;
+    let held = table.provider.hold_post_write_maintenance();
+    for rows in [&[(3, 0), (5, 0)][..], &[(3, 1), (5, 1)], &[(1, 0)]] {
+        table.write(rows).await;
+    }
+    drop(table.stage_replacement().await);
+    let pass = table.provider.rewrite_current_snapshot_for_compaction();
+    let pass = tokio::time::timeout(TIMEOUT, pass).await;
+    assert!(!pass.expect("the pass ends").expect("the pass runs"));
+    assert_eq!(table.rows().await, [(1, 0), (3, 1), (5, 1)]);
+    drop(held);
+    table.reopen().await;
+    let rows = [(1, 1), (2, 1), (3, 1), (5, 1)];
+    assert_eq!(table.rows().await, rows, "reopened");
+    let pass = table
+        .provider
+        .rewrite_current_snapshot_for_compaction()
+        .await;
+    assert!(pass.expect("the pass runs"), "the next pass commits");
+    assert_eq!(table.rows().await, rows, "compacted");
 }
 
 /// Key 7 is current in the main snapshot, and an expired version in the only
@@ -615,4 +649,58 @@ async fn a_failed_registration_of_the_empty_snapshot_removes_no_protected_file()
         .expect("accept new snapshots");
     assert_eq!(ended(table.start_delete(true)).await, Ok(2), "keys 3 and 7");
     assert_eq!(table.rows().await, [(8, 0)]);
+}
+
+/// A protected snapshot that cannot be read does not stop scheduled retention from
+/// removing the expired files of the main snapshot. A client's delete removes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_removes_the_main_files_beside_an_unreadable_snapshot() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let catalog = catalog_in(&dir).await;
+    let mut table = Table::empty("file_delete_unreadable", &dir, &catalog, DeletionMode::Key).await;
+    // The overwrite gives key 9 a file of its own.
+    table.overwrite(&[(7, 0), (8, 0), (9, EXPIRED)]).await;
+    table.write(&[(3, EXPIRED), (7, EXPIRED)]).await;
+    table.reopen().await;
+    let _held = table.provider.hold_post_write_maintenance();
+    let snapshot = table.provider.protected_snapshot_ids();
+    let [snapshot] = snapshot.iter().collect::<Vec<_>>()[..] else {
+        panic!("premise: one protected snapshot");
+    };
+    let directory = walk(&dir.path().join("data"))
+        .into_iter()
+        .find(|path| path.is_dir() && path.ends_with(snapshot))
+        .expect("the snapshot's directory");
+    let [file] = &walk(&directory)[..] else {
+        panic!("premise: one file");
+    };
+    let content = std::fs::read(file).expect("read the file");
+    std::fs::write(file, vec![0; content.len()]).expect("damage the file");
+    let refused = ended(table.start_delete(false)).await;
+    refused.expect_err("the client's delete fails");
+    assert_eq!(ended(table.start_delete(true)).await, Ok(1), "key 9");
+    let refused = ended(table.start_delete(true)).await;
+    refused.expect_err("nothing else can be removed");
+    std::fs::write(file, content).expect("repair the file");
+    table.reopen().await;
+    assert_eq!(
+        table.rows().await,
+        [(3, EXPIRED), (7, EXPIRED), (8, 0)],
+        "no replaced row came back"
+    );
+    assert_eq!(ended(table.start_delete(true)).await, Ok(2), "keys 3 and 7");
+    assert_eq!(table.rows().await, [(8, 0)]);
+}
+
+/// Every file and directory under `directory`.
+fn walk(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(directory).expect("list a directory") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
 }
