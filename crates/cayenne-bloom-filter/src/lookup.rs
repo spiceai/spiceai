@@ -18,11 +18,12 @@ limitations under the License.
 
 use vortex::error::VortexResult;
 use vortex::expr::BoundExpression;
+use vortex::functions::list_contains::{InList, ListContains};
 use vortex::scalar::Scalar;
-use vortex::scalar_fn::fns::binary::Binary;
-use vortex::scalar_fn::fns::list_contains::ListContains;
-use vortex::scalar_fn::fns::literal::Literal;
-use vortex::scalar_fn::fns::operators::Operator;
+use vortex::scalar_fn::builtin::boolean::Boolean;
+use vortex::scalar_fn::builtin::compare::Compare;
+use vortex::scalar_fn::builtin::literal::Literal;
+use vortex::scalar_fn::builtin::operators::{BooleanOperator, CompareMode, CompareOperator};
 
 use crate::filter::{hash_scalar, is_supported, may_hold_any};
 
@@ -48,31 +49,40 @@ impl Lookup {
         expr: &BoundExpression,
         filters: &impl Fn(&BoundExpression) -> Option<u32>,
     ) -> VortexResult<Option<Self>> {
-        if let Some(operator) = expr.as_opt::<Binary>() {
+        if let Some(compare) = expr.as_opt::<Compare>() {
             let (left, right) = (expr.child(0), expr.child(1));
-            return match operator {
-                Operator::Eq => match (left.as_opt::<Literal>(), right.as_opt::<Literal>()) {
-                    (None, Some(value)) => any_of(left, [value], filters),
-                    (Some(value), None) => any_of(right, [value], filters),
-                    _ => Ok(None),
-                },
-                Operator::And => Ok(
-                    match (Self::of(left, filters)?, Self::of(right, filters)?) {
-                        (Some(left), Some(right)) => Some(Self::Both(left.into(), right.into())),
-                        (left, right) => left.or(right),
-                    },
-                ),
-                Operator::Or => Ok(Self::of(left, filters)?
-                    .zip(Self::of(right, filters)?)
-                    .map(|(left, right)| Self::Either(left.into(), right.into()))),
+            let mode = compare.compare_mode();
+            return match (left.as_opt::<Literal>(), right.as_opt::<Literal>()) {
+                _ if compare.operator() != CompareOperator::Eq => Ok(None),
+                (None, Some(value)) => any_of(left, [value], mode, filters),
+                (Some(value), None) => any_of(right, [value], mode, filters),
                 _ => Ok(None),
             };
         }
-        if expr.is::<ListContains>()
-            && let Some(list) = expr.child(0).as_opt::<Literal>()
+        if let Some(operator) = expr.as_opt::<Boolean>() {
+            let left = Self::of(expr.child(0), filters)?;
+            let right = Self::of(expr.child(1), filters)?;
+            return Ok(match (operator, left, right) {
+                (BooleanOperator::And, Some(left), Some(right)) => {
+                    Some(Self::Both(left.into(), right.into()))
+                }
+                (BooleanOperator::And, left, right) => left.or(right),
+                (BooleanOperator::Or, left, right) => left
+                    .zip(right)
+                    .map(|(left, right)| Self::Either(left.into(), right.into())),
+            });
+        }
+        let membership = if let Some(mode) = expr.as_opt::<ListContains>() {
+            Some((expr.child(0), expr.child(1), *mode))
+        } else {
+            expr.as_opt::<InList>()
+                .map(|mode| (expr.child(1), expr.child(0), *mode))
+        };
+        if let Some((list, column, mode)) = membership
+            && let Some(list) = list.as_opt::<Literal>()
             && let Some(values) = list.as_list_opt().and_then(|list| list.elements())
         {
-            return any_of(expr.child(1), &values, filters);
+            return any_of(column, &values, mode, filters);
         }
         Ok(None)
     }
@@ -101,10 +111,12 @@ impl Lookup {
     }
 }
 
-/// `column` equal to one of `values`; a NULL among them equals nothing.
+/// `column` equal, as `mode` compares, to one of `values`; a NULL among them equals
+/// nothing.
 fn any_of<'a>(
     column: &BoundExpression,
     values: impl IntoIterator<Item = &'a Scalar>,
+    mode: CompareMode,
     filters: &impl Fn(&BoundExpression) -> Option<u32>,
 ) -> VortexResult<Option<Lookup>> {
     let Some(first_segment) = filters(column).filter(|_| is_supported(column.dtype())) else {
@@ -112,7 +124,10 @@ fn any_of<'a>(
     };
     let mut hashes = Vec::new();
     for value in values {
-        if !value.dtype().eq_ignore_nullability(column.dtype()) {
+        // Equal values must have equal bytes: the filters hold hashes of those.
+        let by_bytes =
+            mode.agrees_with_total_order(CompareOperator::Eq, column.dtype(), Some(value));
+        if !by_bytes || !value.dtype().eq_ignore_nullability(column.dtype()) {
             return Ok(None);
         }
         hashes.extend(hash_scalar(value)?);

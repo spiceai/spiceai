@@ -29,9 +29,10 @@ on:
         required: false
         type: string
       rate:
-        description: 'Target OLTP transaction rate (txns/sec); empty = unlimited'
+        description: 'Target OLTP transactions per second'
         required: false
         type: string
+        default: '10000'
       duration:
         description: 'Duration of the HTAP workload in seconds'
         required: false

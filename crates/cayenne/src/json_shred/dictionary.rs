@@ -44,7 +44,7 @@ const DICTIONARY_LAYOUT: &str = "vortex.dict";
 /// dictionary: a quarter of the 8,192-row block a scan reads at a time.
 pub(crate) const MAX_DICTIONARY_VALUES: u64 = 2_048;
 /// Zone maps over a data child: the data is the column's.
-const ZONED_LAYOUTS: [&str; 2] = ["vortex.zoned", "vortex.stats"];
+const ZONED_LAYOUTS: [&str; 3] = ["vortex.zoned.v2", "vortex.zoned", "vortex.stats"];
 const CHUNKED_LAYOUT: &str = "vortex.chunked";
 
 /// Whether the file whose footer is `footer` has a top-level column `column`
@@ -135,9 +135,8 @@ mod tests {
     use crate::metadata::DictionaryColumn;
     use vortex::layout::LayoutChildType;
 
-    /// The footer of a file holding `batch`, written by the default strategy,
-    /// whose dictionary layout encodes columns whose values repeat.
-    async fn footer_of(batch: RecordBatch) -> vortex::file::Footer {
+    /// Keep the file alive because lazy footer children need its session.
+    async fn file_of(batch: RecordBatch) -> vortex::file::VortexFile {
         let session = vortex_session::VortexSession::default();
         let schema = batch.schema();
         let arrow = session.arrow();
@@ -155,13 +154,11 @@ mod tests {
             .open_options()
             .open_buffer(file.freeze())
             .expect("open the file")
-            .footer()
-            .clone()
     }
 
-    /// The footer of a file of three columns: one of 7 values repeated, one whose
+    /// A file of three columns: one of 7 values repeated, one whose
     /// values are all distinct, and one stored as a dictionary of 4,096 values.
-    async fn three_columns_footer() -> vortex::file::Footer {
+    async fn three_columns_file() -> vortex::file::VortexFile {
         let rows: usize = 40_000;
         let many = usize::try_from(super::MAX_DICTIONARY_VALUES).expect("fits") * 2;
         let repeated: StringArray = (0..rows)
@@ -188,7 +185,7 @@ mod tests {
             vec![Arc::new(repeated), Arc::new(distinct), Arc::new(large)],
         )
         .expect("batch");
-        footer_of(batch).await
+        file_of(batch).await
     }
 
     /// A column of few repeated values is a dictionary; one whose values are all
@@ -196,12 +193,13 @@ mod tests {
     /// one, and a column the file does not have are not.
     #[tokio::test]
     async fn a_footer_tells_a_dictionary_column_from_others() {
-        let footer = three_columns_footer().await;
-        assert!(stores_dictionary(&footer, "repeated"));
-        assert!(!stores_dictionary(&footer, "distinct"));
-        assert!(!stores_dictionary(&footer, "large"));
-        assert!(!stores_dictionary(&footer, "absent"));
-        assert!(!stores_dictionary(&footer, ""));
+        let file = three_columns_file().await;
+        let footer = file.footer();
+        assert!(stores_dictionary(footer, "repeated"));
+        assert!(!stores_dictionary(footer, "distinct"));
+        assert!(!stores_dictionary(footer, "large"));
+        assert!(!stores_dictionary(footer, "absent"));
+        assert!(!stores_dictionary(footer, ""));
         // The large column is a dictionary layout; only its size rules it out.
         let root = footer.layout();
         let large = (0..root.nslots())
@@ -227,8 +225,9 @@ mod tests {
     /// listing answers as [`stores_dictionary`] does for every column.
     #[tokio::test]
     async fn a_footer_lists_its_dictionary_columns_with_their_sizes() {
-        let footer = three_columns_footer().await;
-        let listed = dictionary_columns(&footer);
+        let file = three_columns_file().await;
+        let footer = file.footer();
+        let listed = dictionary_columns(footer);
         let many = super::MAX_DICTIONARY_VALUES * 2;
         assert_eq!(
             listed,
@@ -248,7 +247,7 @@ mod tests {
                 listed.iter().any(
                     |listed| listed.name == column && returned_as_dictionary(listed.max_values)
                 ),
-                stores_dictionary(&footer, column),
+                stores_dictionary(footer, column),
                 "the listing and the footer disagree on column '{column}'"
             );
         }

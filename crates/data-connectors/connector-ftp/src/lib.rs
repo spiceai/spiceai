@@ -127,6 +127,8 @@ impl ListingTableConnector for FTP {
             vec!["port", "user", "pass", "client_timeout"],
         )));
 
+        listing::scope_dataset_store_url(&mut ftp_url, dataset, CONNECTOR_NAME)?;
+
         Ok(ftp_url)
     }
 }

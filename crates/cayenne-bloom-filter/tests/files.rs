@@ -40,7 +40,7 @@ use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, IntoArray as _, VortexSessionExecute as _};
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::{DType, Nullability};
-use vortex::expr::{Expression, and, eq, get_item, gt, in_list, lit, or, root};
+use vortex::expr::{Expression, and, eq, get_item, gt, in_list, list_contains, lit, or, root};
 use vortex::file::{
     OpenOptionsSessionExt as _, VortexFile, VortexWriteOptions, WriteOptionsSessionExt as _,
     WriteStrategyBuilder,
@@ -257,6 +257,19 @@ async fn scan(
         .expect("prune")
         .await
         .expect("prune");
+    if !reader.can_prune_file(&bound).expect("file statistics") {
+        // What a scan asks for each of its splits.
+        let split = reader
+            .split_pruning_evaluation(
+                &(0..reader.row_count()),
+                &bound,
+                Mask::new_true(rows_in_file),
+            )
+            .expect("prune")
+            .await
+            .expect("prune");
+        assert_eq!(split, left, "{filter}");
+    }
     let zones = (0..rows_in_file)
         .step_by(ZONE_ROWS)
         .filter(|&row| left.value(row))
@@ -441,7 +454,7 @@ async fn an_in_list_skips_the_zones_without_any_of_its_values() {
     let file = file_of(&session, &["id", "ordered"], ROWS).await;
     // A list's values are nullable only when one of them is NULL, as Cayenne's
     // conversion of an `IN` list has it.
-    let list = |rows: &[Option<usize>]| {
+    let list = |rows: &[Option<usize>], in_sql: bool| {
         let nullability = Nullability::from(rows.contains(&None));
         let values = rows.iter().map(|row| match row {
             Some(row) => Scalar::utf8(format!("{:032x}", mix(*row)), nullability),
@@ -452,7 +465,11 @@ async fn an_in_list_skips_the_zones_without_any_of_its_values() {
             values.collect::<Vec<_>>(),
             Nullability::Nullable,
         );
-        in_list(get_item("id", root()), lit(list))
+        if in_sql {
+            in_list(get_item("id", root()), lit(list))
+        } else {
+            list_contains(lit(list), get_item("id", root()))
+        }
     };
 
     let looked_for = [Some(5), Some(4 * ZONE_ROWS + 9), Some(ROWS + 3)];
@@ -467,16 +484,18 @@ async fn an_in_list_skips_the_zones_without_any_of_its_values() {
         .count();
     assert!(allowed < ZONES, "{allowed} zones may hold a value");
     for looked_for in [&looked_for[..], &[&looked_for[..], &[None]].concat()] {
-        let (rows, zones) = scan(&session, &file, &list(looked_for)).await;
-        assert_eq!(rows, [5, 4 * ZONE_ROWS as u64 + 9]);
-        assert_eq!(zones, allowed, "{looked_for:?}");
+        for in_sql in [true, false] {
+            let (rows, zones) = scan(&session, &file, &list(looked_for, in_sql)).await;
+            assert_eq!(rows, [5, 4 * ZONE_ROWS as u64 + 9]);
+            assert_eq!(zones, allowed, "{looked_for:?} {in_sql}");
+        }
     }
 
     let many: Vec<usize> = (0..ROWS).step_by(97).collect();
     let (rows, zones) = scan(
         &session,
         &file,
-        &list(&many.iter().copied().map(Some).collect::<Vec<_>>()),
+        &list(&many.iter().copied().map(Some).collect::<Vec<_>>(), true),
     )
     .await;
     assert_eq!(rows, many.iter().map(|&row| row as u64).collect::<Vec<_>>());

@@ -1933,6 +1933,9 @@ impl Refresher {
                         tracing::debug!("Starting scheduled refresh");
                         let request_id = issue_refresh_request(refresh_completion.as_ref());
                         if let Err(err) = start_refresh.send((request_id, None)).await {
+                            if refresh_status.is_shutdown() {
+                                return;
+                            }
                             tracing::error!("Failed to execute refresh: {err}");
                         }
                     },
@@ -1967,6 +1970,9 @@ impl Refresher {
                         // already running cannot claim.
                         let request_id = issue_refresh_request(refresh_completion.as_ref());
                         if let Err(err) = start_refresh.send((request_id, overrides_opt)).await {
+                            if refresh_status.is_shutdown() {
+                                return;
+                            }
                             tracing::error!("Failed to execute refresh: {err}");
                         }
                     },
@@ -3150,6 +3156,52 @@ mod tests {
         .expect("a trigger without jitter refreshes while earlier ones wait out theirs");
         if let Some(handle) = handle {
             handle.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_scheduler_stops_after_the_runner_drains_at_shutdown() {
+        for (manual, shutdown) in [(false, false), (true, false), (false, true), (true, true)] {
+            let status = status::RuntimeStatus::new();
+            let mut refresh = Refresh::new(RefreshMode::Full);
+            if !manual {
+                refresh = refresh.check_interval(Duration::from_secs(1));
+            }
+            let (mut refresher, completion, trigger, scheduler) =
+                started_refresher(Arc::clone(&status), refresh).await;
+            assert_eq!(
+                timeout(Duration::from_secs(5), completion.any().wait())
+                    .await
+                    .expect("initial load completes"),
+                crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered
+            );
+
+            if shutdown {
+                status.mark_shutdown();
+            }
+            let mut tasks = Arc::get_mut(&mut refresher)
+                .expect("unique refresher")
+                .take_background_tasks();
+            let runner = tasks.pop().expect("refresh runner");
+            runner.abort();
+            assert!(runner.await.expect_err("runner was aborted").is_cancelled());
+
+            if manual {
+                trigger.send(None).await.expect("trigger reaches scheduler");
+            }
+            let mut scheduler = scheduler.expect("scheduler");
+            let result = timeout(Duration::from_secs(2), &mut scheduler).await;
+            if shutdown {
+                result
+                    .expect("the scheduler stops when the runner has drained")
+                    .expect("the scheduler exits normally");
+            } else {
+                assert!(
+                    result.is_err(),
+                    "a live scheduler must keep accepting triggers"
+                );
+                scheduler.abort();
+            }
         }
     }
 

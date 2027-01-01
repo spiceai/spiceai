@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use crate::convert::CONVERSION_SESSION;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Schema;
@@ -40,14 +41,13 @@ use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_plan::expressions as df_expr;
 use itertools::Itertools;
-use vortex::VortexSessionDefault;
 use vortex::array::Canonical;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::ConstantArray;
 use vortex::array::builtins::ArrayBuiltins;
-use vortex::arrow::ArrowSession;
 use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::half::f16;
@@ -63,15 +63,15 @@ use vortex::expr::not;
 use vortex::expr::pack;
 use vortex::expr::root;
 use vortex::expr::zip_expr;
+use vortex::expr::{ScalarFnExprExt, and, binary, date_at_time, ext_storage, or};
 use vortex::expr::{is_not_null, is_null};
+use vortex::extension::datetime::{Time, TimeUnit};
+use vortex::functions::like::Like;
+use vortex::functions::like::LikeOptions;
 use vortex::scalar::DecimalValue;
+use vortex::scalar::NumericOperator;
 use vortex::scalar::Scalar;
-use vortex::scalar_fn::ScalarFnVTableExt;
-use vortex::scalar_fn::fns::binary::Binary;
-use vortex::scalar_fn::fns::like::Like;
-use vortex::scalar_fn::fns::like::LikeOptions;
-use vortex::scalar_fn::fns::operators::Operator;
-use vortex::session::VortexSession;
+use vortex::scalar_fn::builtin::operators::{BinaryOperator, BooleanOperator, CompareOperator};
 use vortex_utils::aliases::dash_map::DashMap;
 
 use crate::convert::FromDataFusion;
@@ -91,10 +91,11 @@ pub struct ProcessedProjection {
 pub(crate) fn make_vortex_predicate(
     expr_convertor: &dyn ExpressionConvertor,
     predicate: &[Arc<dyn PhysicalExpr>],
+    schema: &Schema,
 ) -> DFResult<Option<Expression>> {
     let exprs: Vec<_> = predicate
         .iter()
-        .map(|e| expr_convertor.convert_predicate(e.as_ref()))
+        .map(|e| expr_convertor.convert_predicate(e.as_ref(), schema))
         .collect::<DFResult<_>>()?;
 
     Ok(and_collect(exprs))
@@ -111,7 +112,7 @@ pub trait ExpressionConvertor: Send + Sync {
     /// # Errors
     ///
     /// Returns an error when the expression cannot be represented as a Vortex expression.
-    fn convert(&self, expr: &dyn PhysicalExpr) -> DFResult<Expression>;
+    fn convert(&self, expr: &dyn PhysicalExpr, schema: &Schema) -> DFResult<Expression>;
 
     /// Convert a filter predicate: an expression whose result only decides whether
     /// a row is kept, so a NULL result and a FALSE one mean the same thing. That
@@ -122,8 +123,8 @@ pub trait ExpressionConvertor: Send + Sync {
     /// # Errors
     ///
     /// Returns an error when the expression cannot be represented as a Vortex expression.
-    fn convert_predicate(&self, expr: &dyn PhysicalExpr) -> DFResult<Expression> {
-        self.convert(expr)
+    fn convert_predicate(&self, expr: &dyn PhysicalExpr, schema: &Schema) -> DFResult<Expression> {
+        self.convert(expr, schema)
     }
 
     /// Push a projection into the Vortex scan, whole or not at all.
@@ -186,14 +187,18 @@ impl DefaultExpressionConvertor {
     ///
     /// Supports the single-argument form `array_length(arr)` and the equivalent two-argument
     /// form with an explicit first dimension `array_length(arr, 1)`.
-    fn try_convert_array_length(&self, scalar_fn: &ScalarFunctionExpr) -> DFResult<Expression> {
+    fn try_convert_array_length(
+        &self,
+        scalar_fn: &ScalarFunctionExpr,
+        schema: &Schema,
+    ) -> DFResult<Expression> {
         let Some(input) = array_length_input(scalar_fn) else {
             return Err(exec_datafusion_err!(
                 "array_length pushdown supports only the one-argument form or an explicit first dimension"
             ));
         };
 
-        let input = self.convert(input.as_ref())?;
+        let input = self.convert(input.as_ref(), schema)?;
         let nullability = if scalar_fn.nullable() {
             Nullability::Nullable
         } else {
@@ -201,7 +206,8 @@ impl DefaultExpressionConvertor {
         };
         // Match the DataFusion return field (UInt64, nullability from the list argument)
         // so a pushed `array_length` has the same type the plan already expects.
-        let return_dtype = ArrowSession::default()
+        let return_dtype = CONVERSION_SESSION
+            .arrow()
             .from_arrow_datatype(scalar_fn.return_type(), nullability)
             .map_err(|e| {
                 exec_datafusion_err!(
@@ -212,11 +218,15 @@ impl DefaultExpressionConvertor {
     }
 
     /// Attempts to convert a `DataFusion` `ScalarFunctionExpr` to a Vortex expression.
-    fn try_convert_scalar_function(&self, scalar_fn: &ScalarFunctionExpr) -> DFResult<Expression> {
+    fn try_convert_scalar_function(
+        &self,
+        scalar_fn: &ScalarFunctionExpr,
+        schema: &Schema,
+    ) -> DFResult<Expression> {
         if let Some(array_length_fn) =
             ScalarFunctionExpr::try_downcast_func::<ArrayLength>(scalar_fn)
         {
-            return self.try_convert_array_length(array_length_fn);
+            return self.try_convert_array_length(array_length_fn, schema);
         }
 
         if let Some(get_field_fn) = ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(scalar_fn)
@@ -230,7 +240,7 @@ impl DefaultExpressionConvertor {
                 .split_first()
                 .ok_or_else(|| exec_datafusion_err!("get_field missing source expression"))?;
 
-            let mut result = self.convert(source_expr.as_ref())?;
+            let mut result = self.convert(source_expr.as_ref(), schema)?;
             for expr in field_names {
                 let field_name = expr
                     .downcast_ref::<df_expr::Literal>()
@@ -252,9 +262,13 @@ impl DefaultExpressionConvertor {
         ))
     }
 
-    fn try_convert_case_expr(&self, case_expr: &df_expr::CaseExpr) -> DFResult<Expression> {
+    fn try_convert_case_expr(
+        &self,
+        case_expr: &df_expr::CaseExpr,
+        schema: &Schema,
+    ) -> DFResult<Expression> {
         let mut else_expr = if let Some(else_expr) = case_expr.else_expr() {
-            self.convert(else_expr.as_ref())?
+            self.convert(else_expr.as_ref(), schema)?
         } else {
             return Err(exec_datafusion_err!(
                 "CASE expression without ELSE is not supported for pushdown"
@@ -265,20 +279,20 @@ impl DefaultExpressionConvertor {
             // `DataFusion` matches a simple `CASE` operand against each `WHEN`
             // value by bits, `-0.0` and `0.0` apart as in Vortex, unlike its
             // `=` (see `compare_with_float_zero`).
-            let base_expr = self.convert(base_expr.as_ref())?;
+            let base_expr = self.convert(base_expr.as_ref(), schema)?;
             for (when_expr, then_expr) in case_expr.when_then_expr().iter().rev() {
-                let when_expr = self.convert(when_expr.as_ref())?;
-                let then_expr = self.convert(then_expr.as_ref())?;
+                let when_expr = self.convert(when_expr.as_ref(), schema)?;
+                let then_expr = self.convert(then_expr.as_ref(), schema)?;
                 else_expr = zip_expr(
-                    Binary.new_expr(Operator::Eq, [base_expr.clone(), when_expr]),
+                    binary(CompareOperator::Eq, base_expr.clone(), when_expr),
                     then_expr,
                     else_expr,
                 );
             }
         } else {
             for (when_expr, then_expr) in case_expr.when_then_expr().iter().rev() {
-                let when_expr = self.convert(when_expr.as_ref())?;
-                let then_expr = self.convert(then_expr.as_ref())?;
+                let when_expr = self.convert(when_expr.as_ref(), schema)?;
+                let then_expr = self.convert(then_expr.as_ref(), schema)?;
                 else_expr = zip_expr(when_expr, then_expr, else_expr);
             }
         }
@@ -299,7 +313,8 @@ impl DefaultExpressionConvertor {
     /// [`can_binary_be_pushed_down`]).
     fn compare_with_float_zero(
         &self,
-        operator: Operator,
+        operator: CompareOperator,
+        schema: &Schema,
         left: &Arc<dyn PhysicalExpr>,
         right: &Arc<dyn PhysicalExpr>,
     ) -> DFResult<Option<Expression>> {
@@ -308,10 +323,10 @@ impl DefaultExpressionConvertor {
         } else if is_float_zero_literal(left) {
             // `0 < x` is `x > 0`.
             let swapped = match operator {
-                Operator::Lt => Operator::Gt,
-                Operator::Lte => Operator::Gte,
-                Operator::Gt => Operator::Lt,
-                Operator::Gte => Operator::Lte,
+                CompareOperator::Lt => CompareOperator::Gt,
+                CompareOperator::Lte => CompareOperator::Gte,
+                CompareOperator::Gt => CompareOperator::Lt,
+                CompareOperator::Gte => CompareOperator::Lte,
                 other => other,
             };
             (right, swapped)
@@ -326,31 +341,22 @@ impl DefaultExpressionConvertor {
         let Some((negative, positive)) = float_zeros(zero)? else {
             return Ok(None);
         };
-        let operand = self.convert(operand.as_ref())?;
-        let compare = |operator, zero: &Scalar| {
-            Binary.new_expr(operator, [operand.clone(), lit(zero.clone())])
-        };
+        let operand = self.convert(operand.as_ref(), schema)?;
+        let compare =
+            |operator, zero: &Scalar| binary(operator, operand.clone(), lit(zero.clone()));
         Ok(Some(match operator {
-            Operator::Eq => Binary.new_expr(
-                Operator::Or,
-                [
-                    compare(Operator::Eq, &negative),
-                    compare(Operator::Eq, &positive),
-                ],
+            CompareOperator::Eq => or(
+                compare(CompareOperator::Eq, &negative),
+                compare(CompareOperator::Eq, &positive),
             ),
-            Operator::NotEq => Binary.new_expr(
-                Operator::And,
-                [
-                    compare(Operator::NotEq, &negative),
-                    compare(Operator::NotEq, &positive),
-                ],
+            CompareOperator::NotEq => and(
+                compare(CompareOperator::NotEq, &negative),
+                compare(CompareOperator::NotEq, &positive),
             ),
-            Operator::Lt => compare(Operator::Lt, &negative),
-            Operator::Lte => compare(Operator::Lte, &positive),
-            Operator::Gt => compare(Operator::Gt, &positive),
-            Operator::Gte => compare(Operator::Gte, &negative),
-            // Arithmetic on a zero is not a comparison.
-            _ => return Ok(None),
+            CompareOperator::Lt => compare(CompareOperator::Lt, &negative),
+            CompareOperator::Lte => compare(CompareOperator::Lte, &positive),
+            CompareOperator::Gt => compare(CompareOperator::Gt, &positive),
+            CompareOperator::Gte => compare(CompareOperator::Gte, &negative),
         }))
     }
 
@@ -366,8 +372,9 @@ impl DefaultExpressionConvertor {
         &self,
         in_list: &df_expr::InListExpr,
         usage: InListUse,
+        schema: &Schema,
     ) -> DFResult<Expression> {
-        let value = self.convert(in_list.expr().as_ref())?;
+        let value = self.convert(in_list.expr().as_ref(), schema)?;
         let list_elements: Vec<_> = in_list
             .list()
             .iter()
@@ -441,9 +448,7 @@ impl DefaultExpressionConvertor {
             // SQL's `x NOT IN (…, NULL)` is FALSE or NULL for every row, so no
             // row passes; otherwise a NULL `x` is NULL and must not pass either.
             (InListUse::Predicate, true) if holds_a_null => Ok(lit(false)),
-            (InListUse::Predicate, true) => {
-                Ok(Binary.new_expr(Operator::And, [is_not_null(value), not(contains)]))
-            }
+            (InListUse::Predicate, true) => Ok(and(is_not_null(value), not(contains))),
             (InListUse::Value, negated) => {
                 let null = lit(Scalar::null(DType::Bool(Nullability::Nullable)));
                 let exact = if holds_a_null {
@@ -475,20 +480,25 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
         can_be_pushed_down_impl(expr, schema)
     }
 
-    fn convert(&self, df: &dyn PhysicalExpr) -> DFResult<Expression> {
+    fn convert(&self, df: &dyn PhysicalExpr, schema: &Schema) -> DFResult<Expression> {
         // TODO(joe): Don't return an error when we have an unsupported node, bubble up "TRUE" as in keep
         //  for that node, up to any `and` or `or` node.
         if let Some(binary_expr) = df.downcast_ref::<df_expr::BinaryExpr>() {
             let operator = try_operator_from_df(*binary_expr.op())?;
-            if let Some(compared) =
-                self.compare_with_float_zero(operator, binary_expr.left(), binary_expr.right())?
+            if let BinaryOperator::Compare(op) = operator
+                && let Some(compared) = self.compare_with_float_zero(
+                    op,
+                    schema,
+                    binary_expr.left(),
+                    binary_expr.right(),
+                )?
             {
                 return Ok(compared);
             }
-            let left = self.convert(binary_expr.left().as_ref())?;
-            let right = self.convert(binary_expr.right().as_ref())?;
+            let left = self.convert(binary_expr.left().as_ref(), schema)?;
+            let right = self.convert(binary_expr.right().as_ref(), schema)?;
 
-            return Ok(Binary.new_expr(operator, [left, right]));
+            return Ok(binary(operator, left, right));
         }
 
         if let Some(col_expr) = df.downcast_ref::<df_expr::Column>() {
@@ -496,8 +506,8 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
         }
 
         if let Some(like) = df.downcast_ref::<df_expr::LikeExpr>() {
-            let child = self.convert(like.expr().as_ref())?;
-            let pattern = self.convert(like.pattern().as_ref())?;
+            let child = self.convert(like.expr().as_ref(), schema)?;
+            let pattern = self.convert(like.pattern().as_ref(), schema)?;
             return Ok(Like.new_expr(
                 LikeOptions {
                     negated: like.negated(),
@@ -515,22 +525,34 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
         }
 
         if let Some(cast_expr) = df.downcast_ref::<df_expr::CastExpr>() {
-            let cast_dtype = ArrowSession::default()
+            let source = cast_expr.expr().data_type(schema)?;
+            let child = self.convert(cast_expr.expr().as_ref(), schema)?;
+            if source.is_temporal() {
+                return match temporal_cast(cast_expr, &source) {
+                    Some(TemporalCast::Identity) => Ok(child),
+                    Some(TemporalCast::Storage) => Ok(ext_storage(child)),
+                    Some(TemporalCast::Midnight(unit)) => Ok(date_at_midnight(child, unit)),
+                    None => Err(exec_datafusion_err!(
+                        "Couldn't convert DataFusion physical {df} expression to a vortex expression"
+                    )),
+                };
+            }
+            let cast_dtype = CONVERSION_SESSION
+                .arrow()
                 .from_arrow_datatype(cast_expr.cast_type(), Nullability::Nullable)
                 .map_err(|e| {
                     exec_datafusion_err!("Failed to convert cast type to a Vortex dtype: {e}")
                 })?;
-            let child = self.convert(cast_expr.expr().as_ref())?;
             return Ok(cast(child, cast_dtype));
         }
 
         if let Some(is_null_expr) = df.downcast_ref::<df_expr::IsNullExpr>() {
-            let arg = self.convert(is_null_expr.arg().as_ref())?;
+            let arg = self.convert(is_null_expr.arg().as_ref(), schema)?;
             return Ok(is_null(arg));
         }
 
         if let Some(is_not_null_expr) = df.downcast_ref::<df_expr::IsNotNullExpr>() {
-            let arg = self.convert(is_not_null_expr.arg().as_ref())?;
+            let arg = self.convert(is_not_null_expr.arg().as_ref(), schema)?;
             // Emit native is_not_null (not `not(is_null(...))`): the negation
             // has no zone-map falsifier, but is_not_null does — this lights up
             // the AllNull/AllNonNull pruning rules so IS NOT NULL can skip zones.
@@ -545,25 +567,25 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
             // `NotExpr` over a boolean operand, so this arm is what lets those
             // common boolean-flag filters push into the Vortex scan instead of
             // being row-evaluated above it.
-            let arg = self.convert(not_expr.arg().as_ref())?;
+            let arg = self.convert(not_expr.arg().as_ref(), schema)?;
             return Ok(not(arg));
         }
 
         if let Some(in_list) = df.downcast_ref::<df_expr::InListExpr>() {
-            return self.convert_in_list(in_list, InListUse::Value);
+            return self.convert_in_list(in_list, InListUse::Value, schema);
         }
 
         if let Some(dynamic_filter) = df.downcast_ref::<df_expr::DynamicFilterPhysicalExpr>() {
             let current = dynamic_filter.current()?;
-            return self.convert(current.as_ref());
+            return self.convert(current.as_ref(), schema);
         }
 
         if let Some(scalar_fn) = df.downcast_ref::<ScalarFunctionExpr>() {
-            return self.try_convert_scalar_function(scalar_fn);
+            return self.try_convert_scalar_function(scalar_fn, schema);
         }
 
         if let Some(case_expr) = df.downcast_ref::<df_expr::CaseExpr>() {
-            return self.try_convert_case_expr(case_expr);
+            return self.try_convert_case_expr(case_expr, schema);
         }
 
         Err(exec_datafusion_err!(
@@ -571,7 +593,7 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
         ))
     }
 
-    fn convert_predicate(&self, df: &dyn PhysicalExpr) -> DFResult<Expression> {
+    fn convert_predicate(&self, df: &dyn PhysicalExpr, schema: &Schema) -> DFResult<Expression> {
         // A predicate stays a predicate through `AND` and `OR`: with Kleene logic the
         // combined result is TRUE for exactly the rows it would be TRUE for if every
         // NULL operand were FALSE, so its operands may use the cheaper forms too.
@@ -580,22 +602,22 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
         if let Some(binary_expr) = df.downcast_ref::<df_expr::BinaryExpr>()
             && matches!(binary_expr.op(), DFOperator::And | DFOperator::Or)
         {
-            let left = self.convert_predicate(binary_expr.left().as_ref())?;
-            let right = self.convert_predicate(binary_expr.right().as_ref())?;
+            let left = self.convert_predicate(binary_expr.left().as_ref(), schema)?;
+            let right = self.convert_predicate(binary_expr.right().as_ref(), schema)?;
             let operator = try_operator_from_df(*binary_expr.op())?;
-            return Ok(Binary.new_expr(operator, [left, right]));
+            return Ok(binary(operator, left, right));
         }
 
         if let Some(in_list) = df.downcast_ref::<df_expr::InListExpr>() {
-            return self.convert_in_list(in_list, InListUse::Predicate);
+            return self.convert_in_list(in_list, InListUse::Predicate, schema);
         }
 
         if let Some(dynamic_filter) = df.downcast_ref::<df_expr::DynamicFilterPhysicalExpr>() {
             let current = dynamic_filter.current()?;
-            return self.convert_predicate(current.as_ref());
+            return self.convert_predicate(current.as_ref(), schema);
         }
 
-        self.convert(df)
+        self.convert(df, schema)
     }
 
     fn split_projection(
@@ -618,7 +640,7 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
         for projection_expr in source_projection.iter() {
             scan_projection.push((
                 projection_expr.alias.clone(),
-                self.convert(projection_expr.expr.as_ref())?,
+                self.convert(projection_expr.expr.as_ref(), input_schema)?,
             ));
             leftover_projection.push(ProjectionExpr {
                 expr: Arc::new(df_expr::Column::new_with_schema(
@@ -656,20 +678,20 @@ fn contains_decimal_arithmetic(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) ->
     .unwrap_or(true)
 }
 
-fn try_operator_from_df(value: DFOperator) -> DFResult<Operator> {
+fn try_operator_from_df(value: DFOperator) -> DFResult<BinaryOperator> {
     match value {
-        DFOperator::Eq => Ok(Operator::Eq),
-        DFOperator::NotEq => Ok(Operator::NotEq),
-        DFOperator::Lt => Ok(Operator::Lt),
-        DFOperator::LtEq => Ok(Operator::Lte),
-        DFOperator::Gt => Ok(Operator::Gt),
-        DFOperator::GtEq => Ok(Operator::Gte),
-        DFOperator::And => Ok(Operator::And),
-        DFOperator::Or => Ok(Operator::Or),
-        DFOperator::Plus => Ok(Operator::Add),
-        DFOperator::Minus => Ok(Operator::Sub),
-        DFOperator::Multiply => Ok(Operator::Mul),
-        DFOperator::Divide => Ok(Operator::Div),
+        DFOperator::Eq => Ok(BinaryOperator::Compare(CompareOperator::Eq)),
+        DFOperator::NotEq => Ok(BinaryOperator::Compare(CompareOperator::NotEq)),
+        DFOperator::Lt => Ok(BinaryOperator::Compare(CompareOperator::Lt)),
+        DFOperator::LtEq => Ok(BinaryOperator::Compare(CompareOperator::Lte)),
+        DFOperator::Gt => Ok(BinaryOperator::Compare(CompareOperator::Gt)),
+        DFOperator::GtEq => Ok(BinaryOperator::Compare(CompareOperator::Gte)),
+        DFOperator::And => Ok(BinaryOperator::Boolean(BooleanOperator::And)),
+        DFOperator::Or => Ok(BinaryOperator::Boolean(BooleanOperator::Or)),
+        DFOperator::Plus => Ok(BinaryOperator::Numeric(NumericOperator::Add)),
+        DFOperator::Minus => Ok(BinaryOperator::Numeric(NumericOperator::Sub)),
+        DFOperator::Multiply => Ok(BinaryOperator::Numeric(NumericOperator::Mul)),
+        DFOperator::Divide => Ok(BinaryOperator::Numeric(NumericOperator::Div)),
         DFOperator::IsDistinctFrom
         | DFOperator::IsNotDistinctFrom
         | DFOperator::RegexMatch
@@ -1064,6 +1086,40 @@ fn contains_an_expression_the_scan_evaluates_differently(
         .any(|child| contains_an_expression_the_scan_evaluates_differently(child, schema))
 }
 
+enum TemporalCast {
+    Identity,
+    Storage,
+    Midnight(TimeUnit),
+}
+
+fn temporal_cast(cast: &df_expr::CastExpr, source: &DataType) -> Option<TemporalCast> {
+    use arrow_schema::TimeUnit as ArrowUnit;
+    let unit = |unit: &ArrowUnit| match unit {
+        ArrowUnit::Second => TimeUnit::Seconds,
+        ArrowUnit::Millisecond => TimeUnit::Milliseconds,
+        ArrowUnit::Microsecond => TimeUnit::Microseconds,
+        ArrowUnit::Nanosecond => TimeUnit::Nanoseconds,
+    };
+    match (source, cast.cast_type()) {
+        (from, to) if from == to => Some(TemporalCast::Identity),
+        (DataType::Date32 | DataType::Time32(_), DataType::Int32)
+        | (DataType::Timestamp(..) | DataType::Date64 | DataType::Time64(_), DataType::Int64) =>
+            Some(TemporalCast::Storage),
+        (DataType::Date32, DataType::Timestamp(to, None)) => Some(TemporalCast::Midnight(unit(to))),
+        // Arrow preserves sub-day milliseconds. A column's extrema cannot prove every row is midnight.
+        (DataType::Date64, DataType::Timestamp(to, None))
+            if cast.expr().downcast_ref::<df_expr::Literal>().is_some_and(|literal|
+                matches!(literal.value(), ScalarValue::Date64(Some(ms)) if ms % 86_400_000 == 0)) =>
+            Some(TemporalCast::Midnight(unit(to))),
+        _ => None,
+    }
+}
+
+pub(crate) fn date_at_midnight(date: Expression, unit: TimeUnit) -> Expression {
+    let midnight = Scalar::extension::<Time>(TimeUnit::Seconds, Scalar::from(0i32));
+    date_at_time(date, lit(midnight), unit)
+}
+
 /// Whether `df_expr` holds a cast Vortex can't evaluate.
 ///
 /// A static filter rarely carries a cast, because `DataFusion` unwraps it into the
@@ -1071,10 +1127,13 @@ fn contains_an_expression_the_scan_evaluates_differently(
 /// pushed through a view's `CAST`.
 fn contains_cast_vortex_cannot_evaluate(df_expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     if let Some(cast) = df_expr.downcast_ref::<df_expr::CastExpr>() {
-        let evaluable = cast
-            .expr()
-            .data_type(schema)
-            .is_ok_and(|source| vortex_evaluates_cast(&source, cast.cast_type()));
+        let evaluable = cast.expr().data_type(schema).is_ok_and(|source| {
+            if source.is_temporal() {
+                temporal_cast(cast, &source).is_some()
+            } else {
+                vortex_evaluates_cast(&source, cast.cast_type())
+            }
+        });
         if !evaluable {
             return true;
         }
@@ -1103,25 +1162,6 @@ fn vortex_evaluates_cast(source: &DataType, target: &DataType) -> bool {
     static EVALUATES: LazyLock<DashMap<(DataType, DataType), bool>> =
         LazyLock::new(DashMap::default);
 
-    match (source, target) {
-        // A list cast casts each element, so it is evaluated as its element cast is, with the
-        // same exclusion of decimal-to-floating casts as a column's. Casting nullable elements
-        // to non-nullable ones fails on a null element.
-        (
-            DataType::List(from) | DataType::LargeList(from),
-            DataType::List(to) | DataType::LargeList(to),
-        ) => {
-            return (to.is_nullable() || !from.is_nullable())
-                && !(is_decimal(from.data_type()) && to.data_type().is_floating())
-                && vortex_evaluates_cast(from.data_type(), to.data_type());
-        }
-        // Vortex has no cast from a fixed-size list to a list.
-        (DataType::FixedSizeList(..), DataType::List(_) | DataType::LargeList(_)) => {
-            return false;
-        }
-        _ => {}
-    }
-
     if let Some(evaluates) = EVALUATES.get(&(source.clone(), target.clone())) {
         return *evaluates;
     }
@@ -1131,11 +1171,36 @@ fn vortex_evaluates_cast(source: &DataType, target: &DataType) -> bool {
     evaluates
 }
 
-/// The session the cast probes evaluate Vortex casts with.
-static PROBE_SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
-
 fn probe_vortex_cast(source: &DataType, target: &DataType) -> bool {
-    let arrow = ArrowSession::default();
+    use DataType::{FixedSizeBinary, FixedSizeList, LargeList, List, Map, Struct};
+    let field_cast = |from: &Field, to: &Field| {
+        (to.is_nullable() || !from.is_nullable())
+            && !(is_decimal(from.data_type()) && to.data_type().is_floating())
+            && vortex_evaluates_cast(from.data_type(), to.data_type())
+    };
+    // A nested cast uses the generic kernel for each child, never a named temporal function.
+    match (source, target) {
+        (from, to) if from == to => return true,
+        (FixedSizeBinary(_), _) | (_, FixedSizeBinary(_)) => return false,
+        (from, to) if from.is_temporal() || to.is_temporal() => return false,
+        (List(from) | LargeList(from), List(to) | LargeList(to)) => return field_cast(from, to),
+        (FixedSizeList(from, n), FixedSizeList(to, m)) => return n == m && field_cast(from, to),
+        (Map(from, sorted), Map(to, target_sorted)) => {
+            return sorted == target_sorted && field_cast(from, to);
+        }
+        (Struct(from), Struct(to)) => {
+            // The file adapter matches fields by name and fills missing nullable fields with NULL.
+            return to.iter().all(|target_field| {
+                from.find(target_field.name()).map_or_else(
+                    || target_field.is_nullable(),
+                    |(_, source_field)| field_cast(source_field, target_field),
+                )
+            });
+        }
+        (from, to) if from.is_nested() || to.is_nested() => return false,
+        _ => {}
+    }
+    let arrow = CONVERSION_SESSION.arrow();
     let (Ok(source), Ok(target)) = (
         arrow.from_arrow_datatype(source, Nullability::Nullable),
         arrow.from_arrow_datatype(target, Nullability::Nullable),
@@ -1153,16 +1218,14 @@ fn probe_vortex_cast(source: &DataType, target: &DataType) -> bool {
         | DType::Utf8(_)
         | DType::Binary(_)
         | DType::Extension(_) => Scalar::zero_value(&source),
-        // A nested value has no generic probe value. The opener's schema adapter casts a
-        // file's struct to the table's, so a nested cast is left to Vortex.
-        _ => return true,
+        _ => return false,
     };
 
     if value.cast(&target).is_err() {
         return false;
     }
 
-    let mut ctx = PROBE_SESSION.create_execution_ctx();
+    let mut ctx = CONVERSION_SESSION.create_execution_ctx();
     ConstantArray::new(value, 1)
         .into_array()
         .execute::<Canonical>(&mut ctx)
@@ -1192,11 +1255,17 @@ fn case_has_a_conditional_branch_that_can_fail(
         .any(|branch| can_fail(branch, schema))
 }
 
-/// Whether evaluating `expr` can fail on some row: integer or decimal arithmetic, which
-/// fails on division by zero and on overflow, anywhere in the expression. Casts that can fail
-/// never reach the scan (see [`vortex_casts_extremes_like_arrow`]).
+/// An unselected branch can still overflow on arithmetic, or on a date outside the timestamp range.
 fn can_fail(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     expr.exists(|node| {
+        if let Some(cast) = node.downcast_ref::<df_expr::CastExpr>() {
+            return Ok(matches!(
+                temporal_cast(cast, &cast.expr().data_type(schema)?),
+                Some(TemporalCast::Midnight(
+                    TimeUnit::Microseconds | TimeUnit::Nanoseconds
+                ))
+            ));
+        }
         Ok(node
             .downcast_ref::<df_expr::BinaryExpr>()
             .is_some_and(|binary| {
@@ -1246,20 +1315,18 @@ fn vortex_cast(
     target: &DataType,
     field: &Field,
 ) -> VortexResult<ArrowArrayRef> {
-    let array = PROBE_SESSION
+    let array = CONVERSION_SESSION
         .arrow()
         .from_arrow_array(Arc::clone(value), true)?;
-    let target_dtype = PROBE_SESSION
+    let target_dtype = CONVERSION_SESSION
         .arrow()
         .from_arrow_datatype(target, Nullability::Nullable)?;
-    let mut ctx = PROBE_SESSION.create_execution_ctx();
+    let mut ctx = CONVERSION_SESSION.create_execution_ctx();
     let cast = array
         .cast(target_dtype)?
         .execute::<Canonical>(&mut ctx)?
         .into_array();
-    PROBE_SESSION
-        .arrow()
-        .execute_arrow(cast, Some(field), &mut ctx)
+    cast.execute_arrow(Some(field), &mut ctx)
 }
 
 /// The smallest and largest values of `source`, and zero, for the types whose casts can
@@ -1530,7 +1597,7 @@ mod tests {
     #[test]
     fn test_make_vortex_predicate_empty() {
         let expr_convertor = DefaultExpressionConvertor::default();
-        let result = make_vortex_predicate(&expr_convertor, &[])
+        let result = make_vortex_predicate(&expr_convertor, &[], &test_schema())
             .expect("empty predicate conversion should succeed");
         assert!(result.is_none());
     }
@@ -1539,7 +1606,7 @@ mod tests {
     fn test_make_vortex_predicate_single() {
         let expr_convertor = DefaultExpressionConvertor::default();
         let col_expr = Arc::new(df_expr::Column::new("test", 0)) as Arc<dyn PhysicalExpr>;
-        let result = make_vortex_predicate(&expr_convertor, &[col_expr])
+        let result = make_vortex_predicate(&expr_convertor, &[col_expr], &test_schema())
             .expect("single predicate conversion should succeed")
             .expect("a non-empty conjunction converts to an expression");
         // A lone predicate is the converted column itself, not wrapped in a conjunction.
@@ -1551,7 +1618,7 @@ mod tests {
         let expr_convertor = DefaultExpressionConvertor::default();
         let col1 = Arc::new(df_expr::Column::new("col1", 0)) as Arc<dyn PhysicalExpr>;
         let col2 = Arc::new(df_expr::Column::new("col2", 1)) as Arc<dyn PhysicalExpr>;
-        let result = make_vortex_predicate(&expr_convertor, &[col1, col2])
+        let result = make_vortex_predicate(&expr_convertor, &[col1, col2], &test_schema())
             .expect("multiple predicate conversion should succeed")
             .expect("a non-empty conjunction converts to an expression");
         // Every predicate filters the scan, so the result is the AND of both columns.
@@ -1562,21 +1629,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::eq(DFOperator::Eq, Operator::Eq)]
-    #[case::not_eq(DFOperator::NotEq, Operator::NotEq)]
-    #[case::lt(DFOperator::Lt, Operator::Lt)]
-    #[case::lte(DFOperator::LtEq, Operator::Lte)]
-    #[case::gt(DFOperator::Gt, Operator::Gt)]
-    #[case::gte(DFOperator::GtEq, Operator::Gte)]
-    #[case::and(DFOperator::And, Operator::And)]
-    #[case::or(DFOperator::Or, Operator::Or)]
-    #[case::plus(DFOperator::Plus, Operator::Add)]
-    #[case::minus(DFOperator::Minus, Operator::Sub)]
-    #[case::multiply(DFOperator::Multiply, Operator::Mul)]
-    #[case::divide(DFOperator::Divide, Operator::Div)]
+    #[case::eq(DFOperator::Eq, BinaryOperator::Compare(CompareOperator::Eq))]
+    #[case::not_eq(DFOperator::NotEq, BinaryOperator::Compare(CompareOperator::NotEq))]
+    #[case::lt(DFOperator::Lt, BinaryOperator::Compare(CompareOperator::Lt))]
+    #[case::lte(DFOperator::LtEq, BinaryOperator::Compare(CompareOperator::Lte))]
+    #[case::gt(DFOperator::Gt, BinaryOperator::Compare(CompareOperator::Gt))]
+    #[case::gte(DFOperator::GtEq, BinaryOperator::Compare(CompareOperator::Gte))]
+    #[case::and(DFOperator::And, BinaryOperator::Boolean(BooleanOperator::And))]
+    #[case::or(DFOperator::Or, BinaryOperator::Boolean(BooleanOperator::Or))]
+    #[case::plus(DFOperator::Plus, BinaryOperator::Numeric(NumericOperator::Add))]
+    #[case::minus(DFOperator::Minus, BinaryOperator::Numeric(NumericOperator::Sub))]
+    #[case::multiply(DFOperator::Multiply, BinaryOperator::Numeric(NumericOperator::Mul))]
+    #[case::divide(DFOperator::Divide, BinaryOperator::Numeric(NumericOperator::Div))]
     fn test_operator_conversion_supported(
         #[case] df_op: DFOperator,
-        #[case] expected_vortex_op: Operator,
+        #[case] expected_vortex_op: BinaryOperator,
     ) {
         let result = try_operator_from_df(df_op).expect("supported operator converts");
         assert_eq!(result, expected_vortex_op);
@@ -1602,7 +1669,7 @@ mod tests {
     fn test_expr_from_df_column() {
         let col_expr = df_expr::Column::new("test_column", 0);
         let result = DefaultExpressionConvertor::default()
-            .convert(&col_expr)
+            .convert(&col_expr, &test_schema())
             .expect("column expression should convert");
 
         assert_snapshot!("expr_from_df_column", result.display_tree().to_string());
@@ -1612,7 +1679,7 @@ mod tests {
     fn test_expr_from_df_literal() {
         let literal_expr = df_expr::Literal::new(ScalarValue::Int32(Some(42)));
         let result = DefaultExpressionConvertor::default()
-            .convert(&literal_expr)
+            .convert(&literal_expr, &test_schema())
             .expect("literal expression should convert");
 
         assert_snapshot!("expr_from_df_literal", result.display_tree().to_string());
@@ -1626,7 +1693,7 @@ mod tests {
         let binary_expr = df_expr::BinaryExpr::new(left, DFOperator::Eq, right);
 
         let result = DefaultExpressionConvertor::default()
-            .convert(&binary_expr)
+            .convert(&binary_expr, &test_schema())
             .expect("binary expression should convert");
 
         assert_snapshot!("expr_from_df_binary", result.display_tree().to_string());
@@ -1653,7 +1720,7 @@ mod tests {
             .expect("dynamic filter update should succeed");
 
         let result = DefaultExpressionConvertor::default()
-            .convert(&dynamic_filter)
+            .convert(&dynamic_filter, &test_schema())
             .expect("dynamic IN-list should convert through its current expression");
 
         let display = result.display_tree().to_string();
@@ -1677,7 +1744,7 @@ mod tests {
         // Filters convert as predicates, which keeps an IN list a bare
         // `list_contains`; that is what min/max pruning recognizes.
         let result = DefaultExpressionConvertor::default()
-            .convert_predicate(&in_list)
+            .convert_predicate(&in_list, &test_schema())
             .expect("IN-list should convert to a Vortex expression");
         // The converted IN-list must be falsifiable from min/max statistics on `id`,
         // producing a pruning expression over the column's stats.
@@ -1729,10 +1796,10 @@ mod tests {
         // As a value, `x IN (…)` must be NULL for a NULL `x`, which a bare
         // `list_contains` (FALSE) is not.
         let result = DefaultExpressionConvertor::default()
-            .convert(&nullable_in_list(
-                vec![Some(1), Some(2), Some(3), Some(4)],
-                false,
-            ))
+            .convert(
+                &nullable_in_list(vec![Some(1), Some(2), Some(3), Some(4)], false),
+                &test_schema(),
+            )
             .expect("IN-list should convert to a Vortex expression");
         let display = result.display_tree().to_string();
         assert!(display.contains("vortex.list.contains"), "{display}");
@@ -1744,10 +1811,10 @@ mod tests {
     fn test_not_in_predicate_conversion_excludes_null_values() {
         // As a predicate, a NULL `x` must not pass `x NOT IN (…)`.
         let result = DefaultExpressionConvertor::default()
-            .convert_predicate(&nullable_in_list(
-                vec![Some(1), Some(2), Some(3), Some(4)],
-                true,
-            ))
+            .convert_predicate(
+                &nullable_in_list(vec![Some(1), Some(2), Some(3), Some(4)], true),
+                &test_schema(),
+            )
             .expect("NOT IN list should convert to a Vortex expression");
         let display = result.display_tree().to_string();
         assert!(display.contains("vortex.is_not_null"), "{display}");
@@ -1759,7 +1826,7 @@ mod tests {
     fn test_not_in_predicate_with_a_null_in_the_list_keeps_no_row() {
         // `x NOT IN (1, NULL)` is FALSE or NULL for every row.
         let result = DefaultExpressionConvertor::default()
-            .convert_predicate(&nullable_in_list(vec![Some(1), None], true))
+            .convert_predicate(&nullable_in_list(vec![Some(1), None], true), &test_schema())
             .expect("NOT IN list should convert to a Vortex expression");
         assert_eq!(result.to_string(), lit(false).to_string());
     }
@@ -1777,7 +1844,7 @@ mod tests {
             .expect("empty IN-list expression should be valid");
 
         let result = DefaultExpressionConvertor::default()
-            .convert(&in_list)
+            .convert(&in_list, &test_schema())
             .expect("empty IN-list should convert to a boolean literal");
 
         let display = result.display_tree().to_string();
@@ -1798,7 +1865,7 @@ mod tests {
         let like_expr = df_expr::LikeExpr::new(negated, case_insensitive, expr, pattern);
 
         let result = DefaultExpressionConvertor::default()
-            .convert(&like_expr)
+            .convert(&like_expr, &test_schema())
             .expect("like expression should convert");
         let like_opts = result.as_::<Like>();
         assert_eq!(
@@ -1820,7 +1887,7 @@ mod tests {
         let not_expr = df_expr::NotExpr::new(binary);
 
         let result = DefaultExpressionConvertor::default()
-            .convert(&not_expr)
+            .convert(&not_expr, &test_schema())
             .expect("NOT expression should convert");
 
         let display = result.display_tree().to_string();
@@ -1868,7 +1935,7 @@ mod tests {
         .expect("CASE expression with ELSE should build");
 
         let result = DefaultExpressionConvertor::default()
-            .convert(&case_expr)
+            .convert(&case_expr, &test_schema())
             .expect("CASE expression with ELSE should convert");
 
         assert_snapshot!(
@@ -2001,6 +2068,11 @@ mod tests {
         DataType::Timestamp(ArrowTimeUnit::Nanosecond, Some(Arc::from("UTC"))),
         false
     )]
+    #[case::timestamp_to_coarser_unit(
+        DataType::Timestamp(ArrowTimeUnit::Millisecond, Some(Arc::from("UTC"))),
+        DataType::Timestamp(ArrowTimeUnit::Second, Some(Arc::from("UTC"))),
+        false
+    )]
     #[case::timestamp_timezone_change(
         DataType::Timestamp(ArrowTimeUnit::Millisecond, Some(Arc::from("UTC"))),
         DataType::Timestamp(ArrowTimeUnit::Millisecond, None),
@@ -2114,6 +2186,28 @@ mod tests {
         list_of(DataType::Float64, true),
         false
     )]
+    #[case::date_to_zoned_timestamp(DataType::Date32, DataType::Timestamp(ArrowTimeUnit::Second, Some("UTC".into())), false)]
+    #[case::date64_unknown_time_of_day(
+        DataType::Date64,
+        DataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+        false
+    )]
+    #[case::list_date_to_timestamp(
+        list_of(DataType::Date32, true),
+        list_of(DataType::Timestamp(ArrowTimeUnit::Second, None), true),
+        false
+    )]
+    #[case::fixed_binary_to_binary(DataType::FixedSizeBinary(4), DataType::Binary, false)]
+    #[case::nested_fixed_binary(
+        nested_map(DataType::FixedSizeBinary(4)),
+        nested_map(DataType::Binary),
+        false
+    )]
+    #[case::nested_timestamp(
+        nested_map(DataType::Timestamp(ArrowTimeUnit::Millisecond, None)),
+        nested_map(DataType::Int64),
+        false
+    )]
     fn test_cast_pushdown(
         #[case] source: DataType,
         #[case] target: DataType,
@@ -2140,6 +2234,30 @@ mod tests {
             can_be_pushed_down_impl(&(dynamic_filter as Arc<dyn PhysicalExpr>), &schema),
             pushed
         );
+    }
+
+    #[test]
+    fn date64_literals_must_be_whole_days() {
+        for (ms, allowed) in [
+            (-86_400_000, true),
+            (-1, false),
+            (0, true),
+            (86_400_001, false),
+        ] {
+            let cast = df_expr::CastExpr::new(
+                Arc::new(df_expr::Literal::new(ScalarValue::Date64(Some(ms)))),
+                DataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                None,
+            );
+            assert_eq!(
+                matches!(
+                    temporal_cast(&cast, &DataType::Date64),
+                    Some(TemporalCast::Midnight(TimeUnit::Milliseconds))
+                ),
+                allowed,
+                "{ms} milliseconds",
+            );
+        }
     }
 
     #[rstest]
@@ -2248,6 +2366,18 @@ mod tests {
     }
 
     /// A `List` of `element`, with the element field `DataFusion` names `item`.
+    fn nested_map(value: DataType) -> DataType {
+        let entries = Field::new_struct(
+            "entries",
+            vec![
+                Field::new("Key", DataType::Int32, false),
+                Field::new("Values", list_of(value, true), true),
+            ],
+            false,
+        );
+        DataType::Map(Arc::new(entries), false)
+    }
+
     fn list_of(element: DataType, nullable: bool) -> DataType {
         DataType::List(Arc::new(Field::new_list_field(element, nullable)))
     }
@@ -2355,7 +2485,7 @@ mod tests {
         let array_length = array_length_expr(vec![expr], &test_schema);
 
         let result = DefaultExpressionConvertor::default()
-            .convert(array_length.as_ref())
+            .convert(array_length.as_ref(), &test_schema)
             .expect("array_length should convert to vortex.list.length");
 
         assert_snapshot!(
@@ -2373,7 +2503,7 @@ mod tests {
         let array_length = array_length_expr(vec![list, dimension], &test_schema);
 
         let result = DefaultExpressionConvertor::default()
-            .convert(array_length.as_ref())
+            .convert(array_length.as_ref(), &test_schema)
             .expect("array_length(arr, 1) should convert to vortex.list.length");
 
         let display = result.display_tree().to_string();
@@ -2396,7 +2526,7 @@ mod tests {
         let array_length = array_length_expr(vec![list, dimension], &test_schema);
 
         let err = DefaultExpressionConvertor::default()
-            .convert(array_length.as_ref())
+            .convert(array_length.as_ref(), &test_schema)
             .expect_err("array_length(arr, 2) must not convert");
         assert!(
             err.to_string()
@@ -2489,7 +2619,7 @@ mod tests {
         ) as Arc<dyn PhysicalExpr>;
 
         DefaultExpressionConvertor::default()
-            .convert(case_expr.as_ref())
+            .convert(case_expr.as_ref(), &test_schema)
             .expect_err("list literals must not convert to a Vortex scalar");
 
         let array_length = array_length_expr(vec![case_expr], &test_schema);
@@ -2523,7 +2653,7 @@ mod tests {
         ) as Arc<dyn PhysicalExpr>;
 
         DefaultExpressionConvertor::default()
-            .convert(case_expr.as_ref())
+            .convert(case_expr.as_ref(), &test_schema)
             .expect_err("RegexMatch WHEN must not convert to a Vortex expression");
 
         let array_length = array_length_expr(vec![case_expr], &test_schema);
@@ -2549,7 +2679,7 @@ mod tests {
         ) as Arc<dyn PhysicalExpr>;
 
         DefaultExpressionConvertor::default()
-            .convert(declined_case.as_ref())
+            .convert(declined_case.as_ref(), &test_schema)
             .expect_err("LIKE over lower(name) must not convert to a Vortex expression");
 
         assert!(
@@ -2616,7 +2746,7 @@ mod tests {
         ) as Arc<dyn PhysicalExpr>;
 
         DefaultExpressionConvertor::default()
-            .convert(declined.as_ref())
+            .convert(declined.as_ref(), &test_schema())
             .expect_err("non-literal IN list values must not convert");
 
         assert!(

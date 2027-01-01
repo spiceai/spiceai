@@ -10,6 +10,6 @@ tests:
     - spicepod_path: search/hippodrome/otel_logs_1b-full_text_search-cayenne[file]-object-native.yaml
       query_set: scenario
       scenario_query_file: search/hippodrome.yaml
-      runner_type: spiceai-dev-xlarge-runners
+      runner_type: spiceai-dev-large-runners
       ready_wait: 7200
       validate_results: false

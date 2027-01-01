@@ -13,14 +13,15 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use bytes::Bytes;
+use data_components::resilient_http::read_bounded_error_body;
 use document_parse::DocumentParser;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 
 use graph_rs_sdk::{
-    GraphClient, GraphFailure, ODataQuery, default_drive::DefaultDriveApiClient,
+    GraphClient, GraphFailure, GraphResult, ODataQuery, default_drive::DefaultDriveApiClient,
     drives::DrivesIdApiClient, error::ErrorMessage,
 };
 
@@ -28,8 +29,25 @@ use http::Response;
 
 use super::{drive_items::DriveItem, error::Error};
 
-/// A page of drive items, left as JSON for [`super::drive_items::parse_drive_item_page`].
-type DriveItemPageResult = Result<Response<Result<serde_json::Value, ErrorMessage>>, GraphFailure>;
+/// How much of a refusal's body to read for its message.
+const MAX_ERROR_BODY_BYTES: usize = 1024;
+
+/// A page of a Microsoft Graph list, left as JSON.
+type PageResult = Result<Response<Result<serde_json::Value, ErrorMessage>>, GraphFailure>;
+
+/// Sends a request that the SDK has built.
+///
+/// Use this instead of the SDK's own `send`: when the connection fails, that one converts the
+/// error with a `From` implementation that calls itself without end.
+pub(crate) async fn send(
+    request: impl Future<Output = GraphResult<reqwest::RequestBuilder>>,
+) -> Result<reqwest::Response, Box<GraphFailure>> {
+    request
+        .await?
+        .send()
+        .await
+        .map_err(|e| Box::new(GraphFailure::ReqwestError(e.without_url())))
+}
 
 /// Represents all the ways a Sharepoint [Drive](https://learn.microsoft.com/en-us/graph/api/resources/drive?view=graph-rest-1.0) can be identified.
 #[derive(Default, Debug, Clone, PartialEq)]
@@ -159,52 +177,35 @@ async fn resolve_drive_ptr(
         PublicDrivePtr::SiteId(id) => Ok(DrivePtr::SiteId(id.clone())),
         PublicDrivePtr::Me => Ok(DrivePtr::Me),
         PublicDrivePtr::DriveName(name) => {
-            let drives = get_drive_items(Arc::clone(&client))
-                .await
-                .map_err(|source| Error::MicrosoftGraphFailure { source })?;
-            let Some(drive_id) = drives.get(name) else {
-                tracing::warn!(
-                    "Drive with name '{}' is not found. Available drives: {}.",
-                    name,
-                    drives
-                        .keys()
-                        .map(|name| format!("'{name}'"))
-                        .collect::<Vec<String>>()
-                        .join(", ")
-                );
-                return Err(Error::DriveNotFound {
+            let pages = client
+                .drives()
+                .list_drive()
+                .select(&["id", "name"])
+                .paging()
+                .stream();
+            let drive_id = find_by_name("drive", name, pages, "name")
+                .await?
+                .ok_or_else(|| Error::DriveNotFound {
                     drive: name.clone(),
-                });
-            };
-            Ok(DrivePtr::DriveId(drive_id.clone()))
+                })?;
+            Ok(DrivePtr::DriveId(drive_id))
         }
         PublicDrivePtr::GroupName(name) => {
-            let groups = get_group_items(Arc::clone(&client))
-                .await
-                .map_err(|source| Error::MicrosoftGraphFailure { source })?;
-            let Some(group_id) = groups.get(name) else {
-                tracing::warn!(
-                    "Group with name '{}' is not found. Available groups: {}.",
-                    name,
-                    groups
-                        .keys()
-                        .map(|name| format!("'{name}'"))
-                        .collect::<Vec<String>>()
-                        .join(", ")
-                );
-                return Err(Error::GroupNotFound {
+            let pages = client
+                .groups()
+                .list_group()
+                .select(&["id", "displayName"])
+                .paging()
+                .stream();
+            let group_id = find_by_name("group", name, pages, "displayName")
+                .await?
+                .ok_or_else(|| Error::GroupNotFound {
                     group: name.clone(),
-                });
-            };
+                })?;
 
-            // Check if the group has a drive. This can't be done in the above `get_group_items` call (with an $expand).
-            match Arc::clone(&client)
-                .group(group_id)
-                .drive()
-                .get_drive()
-                .send()
-                .await
-            {
+            // Check if the group has a drive. The list above can't do this (with an $expand).
+            let request = client.group(&group_id).drive().get_drive();
+            match send(request.build()).await {
                 Err(_) => {
                     return Err(Error::GroupHasNoDrive {
                         group: name.clone(),
@@ -220,32 +221,21 @@ async fn resolve_drive_ptr(
                 }
             }
 
-            Ok(DrivePtr::GroupId(group_id.clone()))
+            Ok(DrivePtr::GroupId(group_id))
         }
         PublicDrivePtr::SiteName(name) => {
-            let sites = get_site_items(Arc::clone(&client))
-                .await
-                .map_err(|source| Error::MicrosoftGraphFailure { source })?;
-            let Some(site_id) = sites.get(name) else {
-                tracing::warn!(
-                    "Site '{}' is not found. Available sites: {}.",
-                    name,
-                    sites
-                        .keys()
-                        .map(|name| format!("'{name}'"))
-                        .collect::<Vec<String>>()
-                        .join(", ")
-                );
-                return Err(Error::SiteNotFound { site: name.clone() });
-            };
-            // Check if the site has a drive. This can't be done in the above `get_site_items` call (with an $expand).
-            match Arc::clone(&client)
-                .site(site_id)
-                .drive()
-                .get_drive()
-                .send()
-                .await
-            {
+            let pages = client
+                .sites()
+                .list_site()
+                .select(&["id", "name"])
+                .paging()
+                .stream();
+            let site_id = find_by_name("site", name, pages, "name")
+                .await?
+                .ok_or_else(|| Error::SiteNotFound { site: name.clone() })?;
+            // Check if the site has a drive. The list above can't do this (with an $expand).
+            let request = client.site(&site_id).drive().get_drive();
+            match send(request.build()).await {
                 Err(_) => {
                     return Err(Error::SiteHasNoDrive { site: name.clone() });
                 }
@@ -256,7 +246,7 @@ async fn resolve_drive_ptr(
                     tracing::debug!("Found a drive for sharepoint site '{name}'");
                 }
             }
-            Ok(DrivePtr::SiteId(site_id.clone()))
+            Ok(DrivePtr::SiteId(site_id))
         }
     }
 }
@@ -304,7 +294,7 @@ impl SharepointClient {
     pub(crate) fn stream_drive_items(
         self: Arc<Self>,
         limit: Option<usize>,
-    ) -> Result<impl Stream<Item = DriveItemPageResult>, Box<GraphFailure>> {
+    ) -> Result<impl Stream<Item = PageResult>, Box<GraphFailure>> {
         // Request docs: `<https://learn.microsoft.com/en-us/graph/api/driveitem-get?view=graph-rest-1.0&tabs=http#http-request>`
         let mut req = match self.drive_client() {
             DriveApi::Id(client) => match &self.drive_item {
@@ -341,24 +331,38 @@ impl SharepointClient {
     }
 
     /// Returns the underlying content of a drive item.
-    pub(crate) async fn get_drive_item_content(
-        &self,
-        item_id: &str,
-    ) -> Result<Bytes, Box<GraphFailure>> {
-        let resp = match self.drive_client() {
-            DriveApi::Id(client) => client.item(item_id).get_items_content(),
-            DriveApi::Default(client) => client.item(item_id).get_items_content(),
+    pub(crate) async fn get_drive_item_content(&self, item: &DriveItem) -> Result<Bytes, Error> {
+        let request = match self.drive_client() {
+            DriveApi::Id(client) => client.item(&item.id).get_items_content(),
+            DriveApi::Default(client) => client.item(&item.id).get_items_content(),
+        };
+        let resp = send(request.build())
+            .await
+            .map_err(|source| Error::MicrosoftGraphFailure { source })?;
+        // The SDK returns a refusal as a response, so its body would otherwise read as the file.
+        let status = resp.status();
+        if !status.is_success() {
+            let body = read_bounded_error_body(resp, MAX_ERROR_BODY_BYTES).await;
+            let message = serde_json::from_str::<ErrorMessage>(&body)
+                .ok()
+                .and_then(|e| e.message())
+                .unwrap_or(body);
+            return Err(Error::DownloadRefused {
+                name: item.name.clone(),
+                id: item.id.clone(),
+                status: status.as_u16(),
+                message: message.trim_end_matches('.').to_string(),
+            });
         }
-        .send()
-        .await
-        .map_err(Box::new)?;
         resp.bytes()
             .await
-            .map_err(|error| Box::new(GraphFailure::ReqwestError(error)))
+            .map_err(|e| Error::MicrosoftGraphFailure {
+                source: Box::new(GraphFailure::ReqwestError(e.without_url())),
+            })
     }
 
     /// Downloads the file content for each drive item. Assumes that each field in `items` is in the `drive`.
-    /// A folder has no content, so its entry is `None`.
+    /// The entry of an item with nothing to download, such as a folder, is `None`.
     pub(crate) async fn get_file_content(
         &self,
         items: &[DriveItem],
@@ -366,14 +370,11 @@ impl SharepointClient {
     ) -> Result<Vec<Option<String>>, Error> {
         let mut content: Vec<Option<String>> = Vec::with_capacity(items.len());
         for item in items {
-            if item.is_folder() {
+            if !item.has_content() {
                 content.push(None);
                 continue;
             }
-            let raw = self
-                .get_drive_item_content(&item.id)
-                .await
-                .map_err(|source| Error::MicrosoftGraphFailure { source })?;
+            let raw = self.get_drive_item_content(item).await?;
 
             if let Some(formatter) = &formatter {
                 let doc = formatter
@@ -402,116 +403,81 @@ impl std::fmt::Debug for SharepointClient {
     }
 }
 
-/// Returns a mapping of drive ids to drive names.
-async fn get_drive_items(
-    graph: Arc<GraphClient>,
-) -> Result<HashMap<String, String>, Box<GraphFailure>> {
-    async {
-        let resp = graph
-            .drives()
-            .list_drive()
-            .select(&["id", "name"])
-            .send()
-            .await?
-            .json::<serde_json::Value>()
-            .await?;
+/// How many names the "not found" warning lists.
+const MAX_LISTED_NAMES: usize = 100;
 
-        process_list_objs(&resp, "name")
-    }
-    .await
-    .map_err(Box::new)
-}
-
-/// Returns a mapping of group ids to group names.
-async fn get_group_items(
-    graph: Arc<GraphClient>,
-) -> Result<HashMap<String, String>, Box<GraphFailure>> {
-    async {
-        let resp = graph
-            .groups()
-            .list_group()
-            .select(&["id", "displayName"])
-            .send()
-            .await?
-            .json::<serde_json::Value>()
-            .await?;
-
-        process_list_objs(&resp, "displayName")
-    }
-    .await
-    .map_err(Box::new)
-}
-
-/// Returns a mapping of drive ids to drive names.
-async fn get_site_items(
-    graph: Arc<GraphClient>,
-) -> Result<HashMap<String, String>, Box<GraphFailure>> {
-    async {
-        let resp = graph
-            .sites()
-            .list_site()
-            .select(&["id", "name"])
-            .send()
-            .await?
-            .json::<serde_json::Value>()
-            .await?;
-        process_list_objs(&resp, "name")
-    }
-    .await
-    .map_err(Box::new)
-}
-
-/// Processes a list of objects returned by Microsoft Graph into a mapping of names to ids.
-/// Expected `resp` format (additional fields are ignored):
-/// ```json
-/// {
-///    "value": [
-///       { "name": "name1", "id": "id1" },
-///       { "name": "name2", "id": "id2" },
-///    ]
-/// }
-/// ```
+/// Returns the ID of the one object called `name` in `pages`, a Microsoft Graph list of drives,
+/// groups or sites. `name_key` is the property that holds an object's name.
 ///
-/// Returns (success)
-/// ```rust
-/// Ok(HashMap<String, String> {
-///    "name1": "id1",
-///    "name2": "id2",
-/// })
-/// ```
-#[expect(clippy::result_large_err)]
-fn process_list_objs(
-    resp: &serde_json::Value,
+/// # Errors
+///
+/// Returns [`Error::AmbiguousName`] when several objects have that name: Graph does not keep names
+/// unique, and choosing one could read another drive's data.
+async fn find_by_name(
+    kind: &'static str,
+    name: &str,
+    pages: Result<impl Stream<Item = PageResult>, GraphFailure>,
     name_key: &str,
-) -> Result<HashMap<String, String>, GraphFailure> {
-    if let Some(serde_json::Value::Array(objs)) = resp.get("value") {
-        let output = objs
-            .iter()
-            .filter_map(|v| {
-                let name = v.get(name_key).and_then(|n| n.as_str());
-                let id = v.get("id").and_then(|n| n.as_str());
-                if let (Some(name), Some(id)) = (name, id) {
-                    Some((name.to_string(), id.to_string()))
-                } else {
-                    tracing::debug!(
-                        "Unknown entry in list operation in Microsoft Graph. Response: {:#?}",
-                        v
-                    );
-                    None
+) -> Result<Option<String>, Error> {
+    let graph_failure = |source: GraphFailure| Error::MicrosoftGraphFailure {
+        source: Box::new(source),
+    };
+    let mut pages = Box::pin(pages.map_err(graph_failure)?);
+    let mut ids: Vec<String> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    while let Some(page) = pages.next().await {
+        let page = page.map_err(graph_failure)?;
+        let status = page.status();
+        let body = page
+            .into_body()
+            .map_err(|e| graph_failure(GraphFailure::ErrorMessage(e)))?;
+        if !status.is_success() {
+            return Err(graph_failure(GraphFailure::ErrorMessage(
+                serde_json::from_value(body).unwrap_or_default(),
+            )));
+        }
+        let Some(objects) = body.get("value").and_then(serde_json::Value::as_array) else {
+            return Err(graph_failure(GraphFailure::error_kind(
+                std::io::ErrorKind::InvalidData,
+                "Unexpected response from list operation in Microsoft Graph",
+            )));
+        };
+        for object in objects {
+            let property = |key: &str| object.get(key).and_then(serde_json::Value::as_str);
+            match (property(name_key), property("id")) {
+                (Some(found), Some(id)) if found == name => {
+                    if !ids.iter().any(|known| known == id) {
+                        ids.push(id.to_string());
+                    }
                 }
-            })
-            .collect::<HashMap<String, String>>();
-        Ok(output)
-    } else {
-        tracing::debug!(
-            "Unknown entry in list operation in Microsoft Graph. Response: {:#?}",
-            resp
-        );
-        Err(GraphFailure::error_kind(
-            std::io::ErrorKind::InvalidData,
-            "Unexpected response from list operation in Microsoft Graph",
-        ))
+                (Some(found), Some(_)) if others.len() < MAX_LISTED_NAMES => {
+                    others.push(format!("'{found}'"));
+                }
+                (Some(_), Some(_)) => {}
+                _ => tracing::debug!("Microsoft Graph listed a {kind} without a name or an id"),
+            }
+        }
     }
+
+    if ids.len() > 1 {
+        return Err(Error::AmbiguousName {
+            kind,
+            name: name.to_string(),
+            ids,
+        });
+    }
+    if ids.is_empty() {
+        let subject = match kind {
+            "drive" => "Drive with name",
+            "group" => "Group with name",
+            _ => "Site",
+        };
+        tracing::warn!(
+            "{subject} '{name}' is not found. Available {kind}s: {}.",
+            others.join(", ")
+        );
+    }
+    Ok(ids.pop())
 }
 
 #[cfg(test)]
@@ -534,7 +500,7 @@ mod tests {
         .expect("client for 'me/root' should build without a request");
         let folders: Vec<DriveItem> = recorded_drive_items()
             .into_iter()
-            .filter(DriveItem::is_folder)
+            .filter(|item| !item.has_content())
             .collect();
 
         let content = client

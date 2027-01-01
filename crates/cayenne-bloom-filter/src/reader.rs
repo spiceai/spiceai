@@ -34,7 +34,7 @@ use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::segments::{SegmentId, SegmentSource};
 use vortex::layout::{ArrayFuture, LayoutReader, LayoutReaderRef, RowSplits, SplitRange};
 use vortex::mask::Mask;
-use vortex::scalar_fn::fns::get_item::GetItem;
+use vortex::scalar_fn::builtin::get_item::GetItem;
 
 use crate::lookup::Lookup;
 use crate::{FILTER_BYTES, METADATA_KEY, SEGMENT_ZONES, ZONE_ROWS};
@@ -258,6 +258,30 @@ struct FilteredReader {
     filters: Arc<Filters>,
 }
 
+impl FilteredReader {
+    /// `pruned`, what `rows` leaves of `mask` for `expr`, without the zones the filters
+    /// exclude.
+    fn exclude(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: Mask,
+        pruned: MaskFuture,
+    ) -> VortexResult<MaskFuture> {
+        let Some(lookup) = self.filters.lookup(expr)? else {
+            return Ok(pruned);
+        };
+        let (filters, row_range) = (Arc::clone(&self.filters), row_range.clone());
+        Ok(MaskFuture::new(mask.len(), async move {
+            let mask = mask.bitand(&pruned.await?);
+            if mask.all_false() {
+                return Ok(mask);
+            }
+            filters.exclude(&lookup, row_range, mask).await
+        }))
+    }
+}
+
 impl fmt::Debug for FilteredReader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FilteredReader")
@@ -299,20 +323,30 @@ impl LayoutReader for FilteredReader {
         expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
-        let rows = self
+        let pruned = self
             .rows
             .pruning_evaluation(row_range, expr, mask.clone())?;
-        let Some(lookup) = self.filters.lookup(expr)? else {
-            return Ok(rows);
-        };
-        let (filters, row_range) = (Arc::clone(&self.filters), row_range.clone());
-        Ok(MaskFuture::new(mask.len(), async move {
-            let mask = mask.bitand(&rows.await?);
-            if mask.all_false() {
-                return Ok(mask);
-            }
-            filters.exclude(&lookup, row_range, mask).await
-        }))
+        self.exclude(row_range, expr, mask, pruned)
+    }
+
+    fn can_prune_file(&self, expr: &BoundExpression) -> VortexResult<bool> {
+        self.rows.can_prune_file(expr)
+    }
+
+    fn split_pruning_evaluation(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: Mask,
+    ) -> VortexResult<MaskFuture> {
+        let pruned = self
+            .rows
+            .split_pruning_evaluation(row_range, expr, mask.clone())?;
+        self.exclude(row_range, expr, mask, pruned)
+    }
+
+    fn split_pruning_is_statistics(&self, expr: &BoundExpression) -> VortexResult<bool> {
+        self.rows.split_pruning_is_statistics(expr)
     }
 
     fn filter_evaluation(

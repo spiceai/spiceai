@@ -29,14 +29,15 @@ use vortex::buffer::ByteBuffer;
 use vortex::dtype::{DType, FieldName, FieldPath};
 use vortex::error::{VortexError, VortexResult, vortex_ensure};
 use vortex::file::{VortexWriteOptions, WriteStrategyBuilder};
+use vortex::io::BackpressureReservation;
 use vortex::io::session::RuntimeSessionExt as _;
 use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
 use vortex::layout::segments::SegmentSinkRef;
 use vortex::layout::sequence::{
-    SendableSequentialStream, SequenceId, SequencePointer, SequentialStreamAdapter,
-    SequentialStreamExt as _,
+    SendableSequentialStream, SequenceId, SequencePointer, SequentialChunk,
+    SequentialStreamAdapter, SequentialStreamExt as _,
 };
-use vortex::layout::{BufferedBytesReservation, LayoutRef, LayoutStrategy, LayoutWriterContext};
+use vortex::layout::{LayoutRef, LayoutStrategy, LayoutWriterContext};
 use vortex::session::VortexSession;
 
 use crate::filter::{Filter, is_integer, is_supported};
@@ -123,7 +124,7 @@ impl FilteredTable {
 }
 
 /// A segment of filters, counted as buffered until it is written.
-type Segment = (ByteBuffer, BufferedBytesReservation);
+type Segment = (ByteBuffer, BackpressureReservation);
 
 /// The filters of a file's columns, by the columns' numbers.
 type FileFilters = Arc<Mutex<HashMap<usize, Vec<Segment>>>>;
@@ -265,7 +266,7 @@ impl LayoutStrategy for FilterWhenWorthIt {
             && judged.len() < JUDGED_ZONES
             && let Some(next) = stream.next().await
         {
-            let (id, zone) = next?;
+            let (id, zone, defined) = next?.into_parts();
             shows = if zone.len() == ZONE_ROWS {
                 let (zone, session) = (zone.clone(), session.clone());
                 session
@@ -275,7 +276,8 @@ impl LayoutStrategy for FilterWhenWorthIt {
             } else {
                 Shows::NoUse
             };
-            judged.push((ctx.reserve_buffered_bytes(zone.nbytes()), zone));
+            let pending = ctx.backpressure().reserve_pending(zone.nbytes());
+            judged.push((pending, zone, defined));
             place = Some(id);
         }
         let by_zone = judged.len().saturating_sub(1);
@@ -283,7 +285,9 @@ impl LayoutStrategy for FilterWhenWorthIt {
             let mut places = place.descend();
             std::mem::take(&mut judged)
                 .into_iter()
-                .map(move |(_, zone)| Ok((places.advance(), zone)))
+                .map(move |(_, zone, defined)| {
+                    SequentialChunk::try_new(places.advance(), zone, defined)
+                })
         });
         let stream =
             SequentialStreamAdapter::new(dtype, stream::iter(judged).chain(stream)).sendable();
@@ -331,27 +335,27 @@ async fn write_filtered(
         .map(move |item| {
             let (session, filters) = (compute.clone(), Arc::clone(&wanted));
             compute.handle().spawn_cpu(move || {
-                let (id, zone) = item?;
+                let zone: SequentialChunk = item?;
                 let filter = if filters.lock().dropped {
                     None
                 } else {
-                    filter_of(&zone, &mut session.create_execution_ctx())?
+                    filter_of(zone.array(), &mut session.create_execution_ctx())?
                 };
-                Ok::<_, VortexError>((id, zone, filter))
+                Ok::<_, VortexError>((zone, filter))
             })
         })
         .buffered(CONCURRENT_ZONES)
         .map(move |item| {
-            let (id, zone, filter) = item?;
+            let (zone, filter) = item?;
+            let rows = zone.array().len();
             // A reader finds a row's zone by its number, so only the last may be short.
             vortex_ensure!(
-                !ended && zone.len() <= ZONE_ROWS,
-                "a zone of {} rows follows a short one or is too long",
-                zone.len()
+                !ended && rows <= ZONE_ROWS,
+                "a zone of {rows} rows follows a short one or is too long"
             );
-            ended = zone.len() < ZONE_ROWS;
+            ended = rows < ZONE_ROWS;
             computed.lock().push(filter);
-            Ok((id, zone))
+            Ok(zone)
         });
     let stream = SequentialStreamAdapter::new(dtype, zones).sendable();
     let rows = column
@@ -411,7 +415,10 @@ impl Segments {
                 None => segment.resize(segment.len() + FILTER_BYTES, 0),
             }
         }
-        let buffered = self.ctx.reserve_buffered_bytes(segment.len() as u64);
+        let buffered = self
+            .ctx
+            .backpressure()
+            .reserve_buffered(segment.len() as u64);
         self.full.push((ByteBuffer::from(segment), buffered));
     }
 

@@ -137,6 +137,9 @@ jobs:
       # a retry; this puts the pinned archive where it looks first.
       - uses: $/.github/actions/setup-pdfium
       - uses: $/.github/actions/setup-nextest
+      # The DuckDB test oracles load the installed DuckDB through ADBC.
+      - name: Install libduckdb
+        uses: $/.github/actions/setup-libduckdb
 
       - name: Start RustFS
         if: matrix.store == 'rustfs'

@@ -1,0 +1,192 @@
+name: object-native-otlp-keyed
+duration: 37s
+tags: []
+description: >
+  Three instances share one state location in a RustFS bucket, an OTLP logs
+  dataset and an OTLP metrics dataset, each with a primary key
+  (`runtime.params.cayenne_vnext: enabled`). A writes both. A primary key keeps rows from being staged, so B and C send the rows of each export
+  they take to A over the cluster channel, and answer the export once A has
+  stored them. All three take exports of both signals at once, and each reads
+  exactly the records acknowledged. `end: stop` stops A (SIGTERM, which hands
+  its datasets over) while B and C take exports: every export waits for the
+  instance that takes the dataset over, and none is refused. `end: kill` kills
+  A (SIGKILL): an export A may have stored when it died is refused as
+  retryable, and every other one waits out A's writer lease. Either way each
+  acknowledged record is stored once.
+
+matrix:
+  end: [stop, kill]
+
+sources:
+  lake: { kind: rustfs }
+
+variants: { a: {}, b: {}, c: {} }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-keyed
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        primary_key: (timestamp, body)
+    - from: otlp:metrics
+      name: otel_metrics
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        primary_key: (time_unix_nano, series_hash)
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  # A starts first and its first exports open both datasets, so A writes them.
+  - start: {}
+    only: a
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+    only: a
+  - stop-background: first
+    only: a
+  - background: { id: first, otlp-metrics: { exports: 1, points: 5 } }
+    only: a
+  - stop-background: first
+    only: a
+  - start: {}
+    only: [b, c]
+  - query: SELECT (SELECT count(*) FROM otel_logs) AS logs, (SELECT count(*) FROM otel_metrics) AS points
+    expect: { rows: [['10', '5']] }
+    eventually: 60s
+    only: [b, c]
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+  - assert-status: { dataset: otel_metrics, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+
+  - background: { id: logs, otlp-logs: { exports: 20, records: 10 }, concurrency: 2 }
+  - background: { id: points, otlp-metrics: { exports: 20, points: 10 }, concurrency: 2 }
+  - stop-background: logs
+  - stop-background: points
+  - query: >
+      SELECT split_part(body, '/', 1) AS instance, split_part(body, '/', 2) AS load, count(*) AS n,
+        count(DISTINCT body) AS distinct_bodies
+      FROM otel_logs GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'first', '10', '10']
+        - ['a', 'logs', '200', '200']
+        - ['b', 'logs', '200', '200']
+        - ['c', 'logs', '200', '200']
+    eventually: 30s
+  - query: >
+      SELECT split_part(metric_name, '/', 1) AS instance, split_part(metric_name, '/', 2) AS load, count(*) AS n
+      FROM otel_metrics GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'first', '5']
+        - ['a', 'points', '200']
+        - ['b', 'points', '200']
+        - ['c', 'points', '200']
+    eventually: 30s
+  # B and C forwarded each of those records once; A forwarded none.
+  - wait-metric: { name: otlp_forwarded_records, labels: { dataset: otel_logs, signal: logs }, above: 199, timeout: 10s }
+    only: [b, c]
+  - wait-metric: { name: otlp_forwarded_records, labels: { dataset: otel_logs, signal: logs }, below: 201, timeout: 1s }
+    only: [b, c]
+  - wait-metric: { name: otlp_forwarded_records, labels: { dataset: otel_metrics, signal: metrics }, above: 199, timeout: 1s }
+    only: [b, c]
+  - wait-metric: { name: otlp_forwarded_records, labels: { dataset: otel_metrics, signal: metrics }, below: 201, timeout: 1s }
+    only: [b, c]
+  - wait-metric: { name: otlp_forward_duration_ms_count, labels: { dataset: otel_logs, signal: logs, outcome: stored }, above: 19, timeout: 1s }
+    only: [b, c]
+
+  # A ends while B and C send both signals. 200 exports outlast the change of
+  # writer.
+  - background: { id: ended_logs, otlp-logs: { exports: 200, records: 10 }, concurrency: 2 }
+    only: [b, c]
+  - background: { id: ended_points, otlp-metrics: { exports: 200, points: 10 }, concurrency: 2 }
+    only: [b, c]
+  - sleep: 1s
+    only: a
+  - stop: {}
+    when: { end: stop }
+    only: a
+  - kill-spiced: {}
+    when: { end: kill }
+    only: a
+  # Handed over: every export is acknowledged.
+  - stop-background: ended_logs
+    when: { end: stop }
+    only: [b, c]
+  - stop-background: ended_points
+    when: { end: stop }
+    only: [b, c]
+  # Killed: at most the exports A was storing (2 for each instance and signal)
+  # have an unknown outcome.
+  - stop-background: { id: ended_logs, allow: ['refused: 503 Service Unavailable'] }
+    when: { end: kill }
+    only: [b, c]
+  - stop-background: { id: ended_points, allow: ['refused: 503 Service Unavailable'] }
+    when: { end: kill }
+    only: [b, c]
+  - query: >
+      SELECT count(*) = ${captured.ended_logs_acked_records} AND count(DISTINCT body) = count(*) AND count(DISTINCT split_part(body, '/', 3)) >= 198 AS stored
+      FROM otel_logs
+      WHERE split_part(body, '/', 1) = '${variant.name}' AND split_part(body, '/', 2) = 'ended_logs'
+        AND CAST(split_part(body, '/', 3) AS BIGINT) IN (${captured.ended_logs_acked_exports})
+    expect: { rows: [['true']] }
+    eventually: 30s
+    only: [b, c]
+  - query: >
+      SELECT count(*) = ${captured.ended_points_acked_points} AND count(DISTINCT metric_name) >= 198 AS stored
+      FROM otel_metrics
+      WHERE split_part(metric_name, '/', 1) = '${variant.name}' AND split_part(metric_name, '/', 2) = 'ended_points'
+        AND CAST(split_part(metric_name, '/', 3) AS BIGINT) IN (${captured.ended_points_acked_exports})
+    expect: { rows: [['true']] }
+    eventually: 30s
+    only: [b, c]
+  # The loads were still running when A ended: B and C each found it gone, and
+  # their exports waited.
+  - wait-metric: { name: otlp_forward_duration_ms_count, labels: { dataset: otel_logs, signal: logs, outcome: not_stored }, above: 0, timeout: 1s }
+    only: [b, c]
+  - wait-metric: { name: otlp_forward_duration_ms_count, labels: { dataset: otel_metrics, signal: metrics, outcome: not_stored }, above: 0, timeout: 1s }
+    only: [b, c]
+  # The new writer takes exports from both instances at once.
+  - background: { id: after_logs, otlp-logs: { exports: 5, records: 10 } }
+    only: [b, c]
+  - background: { id: after_points, otlp-metrics: { exports: 5, points: 10 } }
+    only: [b, c]
+  - stop-background: after_logs
+    only: [b, c]
+  - stop-background: after_points
+    only: [b, c]
+  - query: >
+      SELECT (SELECT count(*) FROM otel_logs WHERE split_part(body, '/', 2) = 'after_logs') AS logs,
+        (SELECT count(*) FROM otel_metrics WHERE split_part(metric_name, '/', 2) = 'after_points') AS points
+    expect: { rows: [['100', '100']] }
+    eventually: 30s
+    only: [b, c]
