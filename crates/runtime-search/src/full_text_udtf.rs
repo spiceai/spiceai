@@ -682,7 +682,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
 
         // A local index can return zero hits without ever scanning the table.
         // Honor the scan's readiness check while a replica builds its index.
-        if let Some(error) = self.explorer.not_ready_error(&table_provider) {
+        if let Some(error) = self.explorer.search_not_ready_error(&table_provider) {
             return Err(error);
         }
 
@@ -777,6 +777,13 @@ mod tests {
         }
 
         fn not_ready_error(
+            &self,
+            _tbl: &Arc<dyn datafusion::datasource::TableProvider>,
+        ) -> Option<datafusion::error::DataFusionError> {
+            None
+        }
+
+        fn search_not_ready_error(
             &self,
             _tbl: &Arc<dyn datafusion::datasource::TableProvider>,
         ) -> Option<datafusion::error::DataFusionError> {

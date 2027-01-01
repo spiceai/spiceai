@@ -2509,9 +2509,12 @@ impl DataFusion {
                             false,
                         )
                         .await?;
+                    // A file acceleration is only swapped for a prepared table that reopens the
+                    // same committed state, as after a change of writer.
                     if let Some(recovery) = &recovery {
-                        ready_after_replay =
-                            self.replay_ingest_log(&dataset_table_ref, recovery).await?;
+                        ready_after_replay = self
+                            .replay_ingest_log(&dataset_table_ref, recovery, true)
+                            .await?;
                     }
                     notifier
                 } else if let Some(sink) = source.as_any().downcast_ref::<SinkConnector>()
@@ -2572,8 +2575,9 @@ impl DataFusion {
                         )
                         .await?;
                     if let Some(recovery) = &recovery {
-                        ready_after_replay =
-                            self.replay_ingest_log(&dataset_table_ref, recovery).await?;
+                        ready_after_replay = self
+                            .replay_ingest_log(&dataset_table_ref, recovery, false)
+                            .await?;
                     }
                     notifier
                 }
@@ -2804,6 +2808,7 @@ impl DataFusion {
         &self,
         table: &TableReference,
         recovery: &status::DatasetRecovery<'_>,
+        writer_changed: bool,
     ) -> Result<bool> {
         // A planner may have copied the old provider before publication
         // and still be preparing its cache entry. Advance the generation
@@ -2820,7 +2825,7 @@ impl DataFusion {
                     "Cannot replay the ingest log of dataset '{table}' without its runtime"
                 )),
             })?;
-        let replay = crate::otlp_staging::replay_ingest_log(&df, table)
+        let replay = crate::otlp_staging::replay_ingest_log(&df, table, writer_changed)
             .await
             .map_err(|cause| Error::UnableToRegisterTableToDataFusion {
                 source: DataFusionError::Execution(cause),

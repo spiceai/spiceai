@@ -70,6 +70,11 @@ impl TableProviderExplorer for RuntimeTableProviderExplorer {
         spice_table::find_layer::<AcceleratedTable>(tbl.as_ref(), spice_table::LayerWalk::Read)?
             .not_ready_error()
     }
+
+    fn search_not_ready_error(&self, tbl: &Arc<dyn TableProvider>) -> Option<DataFusionError> {
+        spice_table::find_layer::<AcceleratedTable>(tbl.as_ref(), spice_table::LayerWalk::Read)?
+            .search_not_ready_error()
+    }
 }
 
 #[cfg(test)]
@@ -162,6 +167,59 @@ mod tests {
                 .is_none(),
             "a layered non-accelerated provider must be scannable"
         );
+    }
+
+    /// Until this instance's index holds the rows another one committed, scans are
+    /// served and searches are not.
+    #[tokio::test]
+    async fn a_table_whose_index_lacks_committed_rows_is_not_searched() {
+        use runtime_table::accelerated::{Builder, SharedAcceleration, refresh::Refresh};
+        struct NotLoaded;
+        #[async_trait::async_trait]
+        impl runtime_checkpoint_api::BlobCheckpointStore for NotLoaded {
+            async fn get(
+                &self,
+            ) -> Result<
+                Option<runtime_checkpoint_api::BlobCheckpoint>,
+                runtime_checkpoint_api::CheckpointError,
+            > {
+                Ok(None)
+            }
+            async fn upsert(
+                &self,
+                _data: &str,
+            ) -> Result<(), runtime_checkpoint_api::CheckpointError> {
+                Ok(())
+            }
+            async fn delete(&self) -> Result<(), runtime_checkpoint_api::CheckpointError> {
+                Ok(())
+            }
+        }
+
+        for (accelerator, searched) in [(base_table(), true), (indexed(&base_table()), false)] {
+            let mut builder = Builder::new(
+                runtime_status::RuntimeStatus::new(),
+                TableReference::bare("joined"),
+                Arc::new(runtime_table::federated::FederatedTable::new_unchecked(
+                    base_table(),
+                )),
+                "arrow".into(),
+                accelerator,
+                Refresh::new(runtime_component::dataset::acceleration::RefreshMode::Disabled),
+                tokio::runtime::Handle::current(),
+            );
+            builder.initial_load_complete(true);
+            builder.shared(SharedAcceleration::Replica {
+                initial_load: Arc::new(NotLoaded),
+                writer: tokio::sync::watch::channel(None).1,
+            });
+            let table = Arc::new(builder.build().await.expect("table"));
+            let table: Arc<dyn TableProvider> = table.into_table();
+            let scan = RuntimeTableProviderExplorer.not_ready_error(&table);
+            assert!(scan.is_none(), "scans are served: {scan:?}");
+            let error = RuntimeTableProviderExplorer.search_not_ready_error(&table);
+            assert_eq!(error.is_none(), searched, "{error:?}");
+        }
     }
 
     #[test]
