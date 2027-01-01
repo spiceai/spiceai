@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryFutureExt, TryStreamExt};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
@@ -311,16 +311,24 @@ pub(super) async fn plan_reads(
     // `async_trait`.
     let reads = runs
         .iter()
-        .map(|run| cache.read(store, run, config))
+        .enumerate()
+        .map(|(id, run)| {
+            cache
+                .read(store, run, config)
+                .map_ok(move |index| (id, index))
+        })
         .collect::<Vec<_>>();
-    let indexes: Vec<Arc<RunIndex>> = futures::stream::iter(reads)
-        .buffered(read_concurrency)
+    // A slow object must not hold the read slots of later, completed requests.
+    // Restore snapshot order before assigning files to their first covering run.
+    let mut indexes: Vec<_> = futures::stream::iter(reads)
+        .buffer_unordered(read_concurrency)
         .try_collect()
         .await?;
+    indexes.sort_unstable_by_key(|(id, _)| *id);
     // The first run that covers a file owns the whole file for this search.
     let mut owned = HashSet::new();
     let mut headers = Vec::new();
-    for (run_id, header) in indexes.iter().enumerate() {
+    for (run_id, header) in &indexes {
         if owned.len() == snapshot.files.len() {
             break;
         }
@@ -341,7 +349,7 @@ pub(super) async fn plan_reads(
             file_ids.push(id as u64);
         }
         if !file_ids.is_empty() {
-            headers.push((run_id, header, file_ids));
+            headers.push((*run_id, header, file_ids));
         }
     }
     ensure!(
@@ -370,11 +378,13 @@ pub(super) async fn plan_reads(
     };
     let reads = headers
         .iter()
-        .map(|(run_id, header, _)| {
-            cache.read_blocks(store, &runs[*run_id], header, &terms, &ranges, regex)
+        .map(|entry @ (run_id, header, _)| {
+            cache
+                .read_blocks(store, &runs[*run_id], header, &terms, &ranges, regex)
+                .map_ok(move |blocks| (entry, blocks))
         })
         .collect::<Vec<_>>();
-    let mut loaded = futures::stream::iter(reads).buffered(read_concurrency);
+    let mut loaded = futures::stream::iter(reads).buffer_unordered(read_concurrency);
     // A standalone regex has no global term limit, score or phrase offsets to resolve.
     // Drop each run's dictionary as soon as its matched listings are assigned.
     if scoring == Scoring::Unscored
@@ -382,10 +392,7 @@ pub(super) async fn plan_reads(
         && plan.expr.equivalent_to(Leaf::Expansion(0))
     {
         let mut requests = Vec::new();
-        for (run_id, header, file_ids) in &headers {
-            let blocks = loaded.try_next().await?.context(InvalidSnapshotSnafu {
-                reason: "missing dictionary blocks for a live run",
-            })?;
+        while let Some(((run_id, header, file_ids), blocks)) = loaded.try_next().await? {
             regex_reads(&mut requests, *run_id, header, file_ids, snapshot, &blocks).await?;
         }
         // Every listed term belongs only to expansion zero. Route them all through
@@ -403,10 +410,11 @@ pub(super) async fn plan_reads(
         ));
     }
 
-    let mut blocks: Vec<LoadedBlocks> = loaded.try_collect().await?;
+    let mut blocks: Vec<_> = loaded.try_collect().await?;
+    blocks.sort_unstable_by_key(|((id, ..), _)| *id);
     if !plan.expansions.is_empty() {
         let mut selected = vec![BTreeSet::new(); plan.expansions.len()];
-        for ((_, _, file_ids), blocks) in headers.iter().zip(&blocks) {
+        for ((_, _, file_ids), blocks) in &blocks {
             // Count only terms that occur in a file this run owns.
             let owned_term = |entry: &RunTerm| {
                 entry
@@ -442,7 +450,7 @@ pub(super) async fn plan_reads(
         plan.expand(selected);
         // A term selected in one run lies in the blocks of its pattern in every run, so this
         // usually reads nothing.
-        for ((run_id, header, _), blocks) in headers.iter().zip(&mut blocks) {
+        for ((run_id, header, _), blocks) in &mut blocks {
             let names = plan.terms.iter().map(String::as_str).collect::<Vec<_>>();
             let needed = blocks.uncovered(header, &names);
             if !needed.is_empty() {
@@ -469,7 +477,7 @@ pub(super) async fn plan_reads(
     // The listings of every owned file: (run, file, visibility, [(term, listing, eager)],
     // the index in that list of the required listing that drives the others).
     let mut requests = Vec::new();
-    for ((run_id, header, file_ids), blocks) in headers.iter().zip(&blocks) {
+    for ((run_id, header, file_ids), blocks) in &blocks {
         // One merge per block for every plan term, expansion terms included.
         let names = plan.terms.iter().map(String::as_str).collect::<Vec<_>>();
         let terms = blocks.get_many(header, &names)?;
