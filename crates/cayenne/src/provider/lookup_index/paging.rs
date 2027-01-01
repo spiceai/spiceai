@@ -168,12 +168,6 @@ impl Drop for Merging {
     }
 }
 
-impl Drop for LookupIndexState {
-    fn drop(&mut self) {
-        self.forget_pages(&self.published(), None);
-    }
-}
-
 /// A paged run written and opened again, not registered yet.
 struct Written {
     run: PagedRun,
@@ -184,30 +178,6 @@ struct Written {
 }
 
 impl LookupIndexState {
-    /// Lets go of the cached pages of the paged runs in `old` that `new` does
-    /// not have, and of the memory held for them.
-    pub(super) fn forget_pages(&self, old: &LookupIndexView, new: Option<&LookupIndexView>) {
-        let ids = |view: &LookupIndexView| -> HashSet<u64> {
-            (view.views.iter())
-                .flat_map(|view| view.paged_runs().map(|run| run.id()))
-                .collect()
-        };
-        let mut gone = ids(old);
-        if gone.is_empty() {
-            return;
-        }
-        if let Some(new) = new {
-            let kept = ids(new);
-            gone.retain(|id| !kept.contains(id));
-        }
-        for run in &gone {
-            self.account.index_pages().forget_run(*run);
-        }
-        if !gone.is_empty() {
-            self.account.release_index_pages();
-        }
-    }
-
     fn pager(&self) -> Option<(Arc<PersistedRuns>, IndexPaging)> {
         let persisted = self.persisted_runs.get()?;
         if self.paging_replaced.load(Ordering::Acquire) {
@@ -524,21 +494,23 @@ impl LookupIndexState {
         let path = persisted.path(&paged_dir(&shape.persisted_dir()), &name);
         let (parts, received) = tokio::sync::mpsc::channel(1);
         let writing = tokio::task::spawn_blocking(move || {
-            // Held for as long as this writes, even when the caller is gone.
-            let _working = working;
+            // Held for as long as this writes, even when the caller is gone,
+            // and until the last parts are stored.
+            let working = working;
             let (run, out) = write(PartWriter {
                 parts,
                 part,
                 filling: Vec::with_capacity(part),
             })?;
             out.finish().map_err(|error| error.to_string())?;
-            Ok::<_, String>(run)
+            Ok::<_, String>((run, working))
         });
         let stored = store_parts(persisted.store.as_ref(), &path, received).await;
         let written = writing.await.map_err(|error| error.to_string());
         let opened = async {
             let size = stored.map_err(|error| format!("write {path}: {error}"))?;
-            let written = written??;
+            let (written, working) = written??;
+            drop(working);
             let (mut run, held) = persisted
                 .open_paged(&path, size, shape.persisted_key(), &self.account, true)
                 .await
@@ -965,7 +937,7 @@ impl PersistedRuns {
         if !reserve(&mut held, run.heap_bytes() + run.files().len() * 2, 0) {
             return Err(PersistedReadError::BudgetRefused);
         }
-        let file = PagedRunFile::open(&self.store, path);
+        let file = PagedRunFile::open(&self.store, path, run.id(), account);
         Ok((run.with_attached(file), held))
     }
 

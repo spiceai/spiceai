@@ -293,14 +293,17 @@ impl Fixture {
 
     /// The rows a lookup of `service` selects, and whether they are all of them.
     async fn lookup(&self, service: &str) -> (Vec<u64>, bool) {
-        let index = self.state.published();
+        self.lookup_in(&self.state.published(), service).await
+    }
+
+    async fn lookup_in(&self, index: &Arc<LookupIndexView>, service: &str) -> (Vec<u64>, bool) {
         let key = vec![datafusion_common::ScalarValue::from(service)];
         let keys = index.shapes[0].encode_keys(&[key]).expect("encodes");
-        let pages = self.state.probe_pages(&index, 0, &keys).await;
+        let pages = self.state.probe_pages(index, 0, &keys).await;
         let pages = pages.as_ref().map(ProbePages::pages);
         let hit = (index.probe_keys(0, &keys, None, None, pages)).expect("unbounded");
         let answer = Answer {
-            index: Arc::clone(&index),
+            index: Arc::clone(index),
             shape: 0,
             paged: hit.paged,
         };
@@ -380,7 +383,8 @@ async fn a_key_that_changes_lets_go_of_its_cached_pages() {
     assert!(fixture.state.account.index_pages().bytes() > 0);
     let shapes = fixture.state.shapes_for(&schema(DataType::LargeUtf8));
     fixture.state.adopt_shapes(shapes.expect("indexable"));
-    assert_eq!(fixture.state.account.index_pages().bytes(), 0);
+    let pages = fixture.state.account.index_pages();
+    assert!(fixture.until(|_| pages.bytes() == 0).await);
 }
 
 /// A dropped table's pages, and the memory held for them, go with it, and those
@@ -421,13 +425,18 @@ async fn runs_that_leave_take_their_cached_pages() {
         let other = Arc::new(CayenneMemoryAccount::new("other", &pool));
         assert_eq!(table.lookup("b7").await, (vec![7], true));
         assert!(other.index_pages().bytes() > 0);
+        let earlier = table.state.published();
         if changed {
             let shapes = table.state.shapes_for(&schema(DataType::LargeUtf8));
             table.state.adopt_shapes(shapes.expect("indexable"));
         } else {
             table.reconcile(3, &["e.vortex"]);
         }
-        assert_eq!(other.index_pages().bytes(), 0, "changed: {changed}");
+        // A lookup that began before they left caches their pages once more.
+        assert_eq!(table.lookup_in(&earlier, "c7").await.0, vec![7]);
+        drop(earlier);
+        let gone = table.until(|_| other.index_pages().bytes() == 0).await;
+        assert!(gone, "changed: {changed}");
         drop(table);
         let mut left = pool.reserved();
         for _ in 0..100 {
@@ -801,10 +810,24 @@ async fn a_run_refused_at_open_goes_with_its_files() {
     let (files, catalog) = (&fixture.files, &fixture.catalog);
     let state = Fixture::open(name, files, &pool, catalog, &fixture.table_id).await;
     assert!(state.refused_runs());
-    state.reconcile("snapshot", FileSetVersion::default(), std::iter::once(FILE));
+    let refused: HashSet<String> = (state.persisted_runs.get().expect("persisted"))
+        .refused
+        .lock()
+        .values()
+        .flat_map(|files| files.iter().cloned())
+        .collect();
+    let live = || {
+        FILES
+            .iter()
+            .copied()
+            .filter(|file| !refused.contains(super::file_name(file)))
+    };
+    assert!(!refused.is_empty() && live().count() > 0);
+    let loaded = live().count();
+    state.reconcile("snapshot", FileSetVersion::default(), live());
     let mut registered = fixture.runs().await.0;
     for _ in 0..100 {
-        if registered.len() == 1 {
+        if registered.len() == loaded {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

@@ -1831,14 +1831,12 @@ impl LookupIndexState {
             .snapshot(u64::try_from(index_bytes).unwrap_or(u64::MAX))
     }
 
-    /// Pins every key's current view as the published one, and lets go of the
-    /// cached pages of the paged runs it no longer has. The caller holds
+    /// Pins every key's current view as the published one. The caller holds
     /// `publish_lock`.
     fn repin(&self) {
         let view = LookupIndexView::of(self.shapes.load_full());
         let view = Arc::new(view);
-        let replaced = self.index.swap(Arc::clone(&view));
-        self.forget_pages(&replaced, Some(&view));
+        self.index.store(Arc::clone(&view));
         if let Some(persisted_runs) = self.persisted_runs.get() {
             persisted_runs.schedule(view.persisted_views());
         }
