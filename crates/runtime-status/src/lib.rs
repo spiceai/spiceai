@@ -154,16 +154,37 @@ struct RecoveryHold {
     owner: Arc<()>,
     pending_ready: bool,
     failed_replay: Option<String>,
+    error_during_recovery: bool,
+}
+
+const LATEST_TIMESTAMP_ERROR_PREFIX: &str =
+    "Failed to find latest timestamp in accelerated table: External error: ";
+const LATEST_TIMESTAMP_ERROR_SUFFIX: &str = ". Is the 'time_column' parameter correct?";
+const UNREADABLE_LOG_SOURCE_SUFFIX: &str = "' is unreadable, so a complete result cannot be returned. Restore the file from backup; new exports remain unavailable until recovery. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+
+fn is_recovery_gate_error(message: &str, gate_error: &str) -> bool {
+    message == gate_error
+        || message
+            .strip_prefix(LATEST_TIMESTAMP_ERROR_PREFIX)
+            .and_then(|source| source.strip_suffix(LATEST_TIMESTAMP_ERROR_SUFFIX))
+            == Some(gate_error)
 }
 
 fn is_unreadable_ingest_log_error(table: &TableReference, message: &str) -> bool {
     let record =
         format!("Failed to query dataset '{table}' (cayenne): acknowledged ingest log record ");
     let source = message
-        .strip_prefix("Failed to find latest timestamp in accelerated table: External error: ")
+        .strip_prefix(LATEST_TIMESTAMP_ERROR_PREFIX)
+        .and_then(|wrapped| wrapped.strip_suffix(LATEST_TIMESTAMP_ERROR_SUFFIX))
         .unwrap_or(message);
-    source.starts_with(&record)
-        && source.contains(" is unreadable, so a complete result cannot be returned.")
+    let Some((seq, path)) = source
+        .strip_prefix(&record)
+        .and_then(|record| record.strip_suffix(UNREADABLE_LOG_SOURCE_SUFFIX))
+        .and_then(|record| record.split_once(" of '"))
+    else {
+        return false;
+    };
+    seq.parse::<u64>().is_ok() && !path.is_empty()
 }
 
 /// Defers the first `Ready` while an installed dataset replays its writes.
@@ -231,14 +252,9 @@ impl Drop for DatasetRecovery<'_> {
             match self.status.get_dataset_status(self.table) {
                 Some(ComponentStatus::Initializing | ComponentStatus::Refreshing) => true,
                 Some(ComponentStatus::Error(Some(message))) => {
-                    (message == *gate_error
-                        || message
-                            .strip_prefix(
-                                "Failed to find latest timestamp in accelerated table: External error: ",
-                            )
-                            .is_some_and(|source| source.starts_with(gate_error)))
-                        || is_unreadable_ingest_log_error(self.table, &message)
-                        || self.prior_recovery_error.as_deref() == Some(message.as_str())
+                    is_recovery_gate_error(&message, gate_error)
+                        || (!current.error_during_recovery
+                            && self.prior_recovery_error.as_deref() == Some(message.as_str()))
                 }
                 _ => false,
             }
@@ -755,7 +771,8 @@ impl RuntimeStatus {
             RecoveryHold {
                 owner: Arc::clone(&owner),
                 pending_ready: ready,
-                failed_replay: prior_replay_failure.clone(),
+                failed_replay: prior_replay_failure,
+                error_during_recovery: false,
             },
         );
         DatasetRecovery {
@@ -800,6 +817,9 @@ impl RuntimeStatus {
             hold.recovering.remove(dataset);
         } else if let Some(recovery) = hold.recovering.get_mut(dataset) {
             recovery.pending_ready = status == ComponentStatus::Ready;
+            if matches!(&status, ComponentStatus::Error(_)) {
+                recovery.error_during_recovery = true;
+            }
             if recovery.pending_ready {
                 return;
             }
@@ -2640,7 +2660,7 @@ mod tests {
         status.update_dataset(
             &logs,
             ComponentStatus::error_with_message(
-                "Failed to find latest timestamp in accelerated table: External error: Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Is the 'time_column' parameter correct?",
+                "Failed to find latest timestamp in accelerated table: External error: Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Restore the file from backup; new exports remain unavailable until recovery. See: https://spiceai.org/docs/components/data-accelerators/cayenne. Is the 'time_column' parameter correct?",
             ),
         );
 
@@ -2654,22 +2674,38 @@ mod tests {
     }
 
     #[test]
-    fn successful_replay_clears_a_wal_read_error_written_during_retry() {
+    fn successful_replay_preserves_a_wal_read_error_written_during_retry() {
         let status = RuntimeStatus::new();
         let logs = TableReference::bare("logs");
         let retry = status.begin_dataset_recovery(&logs);
-        status.update_dataset(
-            &logs,
-            ComponentStatus::error_with_message(
-                "Failed to find latest timestamp in accelerated table: External error: Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Is the 'time_column' parameter correct?",
-            ),
-        );
+        let error = "Failed to find latest timestamp in accelerated table: External error: Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Restore the file from backup; new exports remain unavailable until recovery. See: https://spiceai.org/docs/components/data-accelerators/cayenne. Is the 'time_column' parameter correct?";
+        status.update_dataset(&logs, ComponentStatus::error_with_message(error));
 
         retry.finish_ready("acknowledged ingest log has not been recovered".to_string());
 
         assert_eq!(
             status.get_dataset_status(&logs),
-            Some(ComponentStatus::Ready)
+            Some(ComponentStatus::error_with_message(error))
+        );
+    }
+
+    #[test]
+    fn successful_replay_preserves_a_reissued_prior_wal_read_error() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let failed = status.begin_dataset_recovery(&logs);
+        failed.record_failed_replay("Unable to register table: record 2 unreadable");
+        drop(failed);
+        let error = "Failed to find latest timestamp in accelerated table: External error: Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Restore the file from backup; new exports remain unavailable until recovery. See: https://spiceai.org/docs/components/data-accelerators/cayenne. Is the 'time_column' parameter correct?";
+        status.update_dataset(&logs, ComponentStatus::error_with_message(error));
+
+        let retry = status.begin_dataset_recovery(&logs);
+        status.update_dataset(&logs, ComponentStatus::error_with_message(error));
+        retry.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::error_with_message(error))
         );
     }
 
@@ -2717,13 +2753,32 @@ mod tests {
     }
 
     #[test]
+    fn replay_retry_preserves_a_nonrecord_error_with_an_unreadable_quote() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let failed = status.begin_dataset_recovery(&logs);
+        failed.record_failed_replay("Unable to register table: record 2 unreadable");
+        drop(failed);
+        let unrelated = "Failed to query dataset 'logs' (cayenne): acknowledged ingest log record quota exceeded; earlier probe said the file is unreadable, so a complete result cannot be returned.";
+        status.update_dataset(&logs, ComponentStatus::error_with_message(unrelated));
+
+        let retry = status.begin_dataset_recovery(&logs);
+        retry.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::error_with_message(unrelated))
+        );
+    }
+
+    #[test]
     fn replay_retry_preserves_an_unrelated_error_quoting_a_complete_ingest_log_error() {
         let status = RuntimeStatus::new();
         let logs = TableReference::bare("logs");
         let failed = status.begin_dataset_recovery(&logs);
         failed.record_failed_replay("Unable to register table: record 2 unreadable");
         drop(failed);
-        let prior_error = "Failed to find latest timestamp in accelerated table: External error: Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Is the 'time_column' parameter correct?";
+        let prior_error = "Failed to find latest timestamp in accelerated table: External error: Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Restore the file from backup; new exports remain unavailable until recovery. See: https://spiceai.org/docs/components/data-accelerators/cayenne. Is the 'time_column' parameter correct?";
         status.update_dataset(&logs, ComponentStatus::error_with_message(prior_error));
 
         let retry = status.begin_dataset_recovery(&logs);
@@ -2757,6 +2812,25 @@ mod tests {
         assert_eq!(
             status.get_dataset_status(&logs),
             Some(ComponentStatus::error_with_message(unrelated))
+        );
+    }
+
+    #[test]
+    fn replay_completion_preserves_an_error_with_a_gate_prefix() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let gate =
+            "Failed to query dataset 'logs': its acknowledged ingest log has not been recovered";
+        let replay = status.begin_dataset_recovery(&logs);
+        let error = format!(
+            "Failed to find latest timestamp in accelerated table: External error: {gate}; accelerator file unreadable"
+        );
+        status.update_dataset(&logs, ComponentStatus::error_with_message(error.clone()));
+        replay.finish_ready(gate.to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::error_with_message(error))
         );
     }
 
