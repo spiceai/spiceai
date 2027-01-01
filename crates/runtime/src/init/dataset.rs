@@ -976,18 +976,13 @@ impl Runtime {
 
     /// [`Self::initialize_datasets_accelerators`] for an edited `ds` whose previous table
     /// serves. Deletes nothing that table reads unless `ds` can be loaded.
-    /// `built` is its connector, if [`Self::connector_before_recreate`] returned one.
     async fn initialize_edited_accelerator(
         &self,
         ds: &Arc<Dataset>,
-        built: Option<Arc<dyn DataConnector>>,
     ) -> HashMap<TableReference, Result<AcceleratorBootstrap>> {
-        let connector = match built {
-            Some(connector) => Some(connector),
-            None => match self.connector_before_recreate(ds).await {
-                Ok(connector) => connector,
-                Err(err) => return HashMap::from([(ds.name.clone(), Err(err))]),
-            },
+        let connector = match self.connector_before_recreate(ds).await {
+            Ok(connector) => connector,
+            Err(err) => return HashMap::from([(ds.name.clone(), Err(err))]),
         };
         let results = self
             .initialize_datasets_accelerators(std::slice::from_ref(ds))
@@ -4346,7 +4341,7 @@ impl Runtime {
             !still_loading.contains(&ds.name) && self.recreates_registered_acceleration(ds)
         });
         let mut init_results = self.initialize_datasets_accelerators(&edits).await;
-        let mut recreating = HashMap::with_capacity(recreates.len());
+        let mut recreating = HashSet::with_capacity(recreates.len());
         for ds in &recreates {
             let previous = match self.dataset_loads.standing(&ds.name) {
                 Some(app) => self.standing_dataset(&app, &ds.name),
@@ -4354,17 +4349,18 @@ impl Runtime {
             };
             let checked =
                 match preflight_dataset(ds, self.role(), &self.status, &self.spaced_tracer) {
-                    Err(err) => Err(err),
-                    // A reader that is refused still follows its parent, which the walk
-                    // below has to know.
+                    // A reader that is refused still follows its parent, so the walk below
+                    // has to know whether it is.
                     Ok(()) if previous.is_some_and(|ds| localpod_parent(&ds).is_some()) => {
-                        self.connector_before_recreate(ds).await
+                        init_results.extend(self.initialize_edited_accelerator(ds).await);
+                        continue;
                     }
-                    Ok(()) => self.validate_recreate(ds).await.map(|_| None),
+                    Ok(()) => self.validate_recreate(ds).await,
+                    Err(err) => Err(err),
                 };
             match checked {
-                Ok(connector) => {
-                    recreating.insert(ds.name.clone(), connector);
+                Ok(_) => {
+                    recreating.insert(ds.name.clone());
                 }
                 Err(err) => {
                     init_results.insert(ds.name.clone(), Err(err));
@@ -4405,7 +4401,7 @@ impl Runtime {
                     .dataset_will_not_open(&name)
                     .await;
             }
-            let edited = init.is_some() || recreating.contains_key(&name);
+            let edited = init.is_some() || recreating.contains(&name);
             let (ds, edited) = if let Some(ds) = requested.get(&name)
                 && !refused
                 && (edited || standing.is_none())
@@ -4479,8 +4475,8 @@ impl Runtime {
                 previous_tables
                     .insert(name.clone(), self.df.capture_table_instance(&ds.name).await);
             }
-            if let Some(connector) = recreating.remove(&ds.name) {
-                init_results.extend(self.initialize_edited_accelerator(ds, connector).await);
+            if recreating.contains(&ds.name) {
+                init_results.extend(self.initialize_edited_accelerator(ds).await);
                 // The previous table stays, and so does what reads it.
                 if let Some(Err(err)) = init_results.get(&ds.name)
                     && !retries_initialization(err)
@@ -9616,7 +9612,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
             runtime
-                .initialize_edited_accelerator(&ds, None)
+                .initialize_edited_accelerator(&ds)
                 .await
                 .remove(&ds.name)
                 .expect("a result for the edit")
@@ -9626,7 +9622,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         assert_eq!(builds.available_permits(), 1, "and no connector was built");
 
         let bootstrap = runtime
-            .initialize_edited_accelerator(&ds, None)
+            .initialize_edited_accelerator(&ds)
             .await
             .remove(&ds.name)
             .expect("a result for the edit")
