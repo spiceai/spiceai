@@ -2566,7 +2566,8 @@ impl Runtime {
             match loaded {
                 LoadedAgain::Done => {
                     let runtime = Arc::clone(&this);
-                    tokio::spawn(async move { runtime.move_passthroughs_of(&dataset.name).await });
+                    let installed = dataset.name.clone();
+                    tokio::spawn(async move { runtime.move_passthroughs_of(&installed).await });
                 }
                 LoadedAgain::Loading => {}
                 LoadedAgain::PutOff | LoadedAgain::Unloaded { .. } => {
@@ -2586,6 +2587,26 @@ impl Runtime {
                     let again = Kept::after(delay, served, Some(unloaded));
                     let role = role.clone();
                     kept.insert(name.clone(), Kept { role, ..again });
+                }
+            }
+            // Installing a takeover table precedes replay. A busy log can
+            // therefore leave a new table in place while the usual retry
+            // still names the old one. Follow the installed identity only
+            // while the same definition is wanted. A concurrent edit, removal
+            // or independent load owns its own retry.
+            if !matches!(loaded, LoadedAgain::Loading)
+                && this.status.dataset_recovery_pending(&name)
+                && this.df.table_exists(&name)
+                && this.dataset_loads.replacements(&name) == replacements
+            {
+                let current = this.df.capture_table_instance(&name).await;
+                if this.still_wanted(&dataset, Some(&current)).await
+                    && this.status.dataset_recovery_pending(&name)
+                {
+                    kept.insert(
+                        name.clone(),
+                        Kept::after(crate::otlp_staging::LOG_RECHECK, Some(current), None),
+                    );
                 }
             }
             // Requests for this dataset that arrived during its reload were

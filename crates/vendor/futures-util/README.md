@@ -17,10 +17,10 @@ It fixes a lost wake-up in `future::Shared`. Upstream, a clone can wait forever:
    returns `Pending`.
 3. A's poll returns `Pending`, and A is dropped, or not polled again.
 
-The wake-up is spent and nothing wakes B. In Spice, the partitions of a scan share the reads of a
-Vortex file through `Shared`, and a satisfied `LIMIT` or a tightened `TopK` filter drops one
-partition's reads while another waits for them, so the query could wait forever. The queries of a
-Cayenne table share the build of its scan view the same way.
+The wake-up is spent and nothing wakes B. In Spice, the partitions of a scan share the
+decoding of a Vortex file's columns through `Shared`, and a satisfied `LIMIT` or a tightened `TopK`
+filter drops one partition while another waits, so the query could wait forever. The partitions of
+a join share its build side, and the queries of a Cayenne table its scan view, the same way.
 
 ## What changed vs. upstream 0.3.32
 
@@ -49,7 +49,6 @@ At every `futures-util` upgrade, including one another crate's requirement force
    that the patch was not used.
 2. Run these tests, which fail if the change is lost. All have to pass without this directory before
    it is dropped:
-   - `a_dropped_partition_does_not_strand_a_read_it_shares` in `vortex-datafusion`
    - `a_dropped_join_partition_does_not_strand_the_build_it_shares` in `runtime-datafusion`
    - `a_cancelled_query_does_not_strand_the_scan_view_build_it_shares` in `cayenne`
 

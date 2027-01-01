@@ -210,6 +210,16 @@ impl ReplicationClient {
         self.progress.update_applied(lsn);
     }
 
+    /// Whether the consumer waits for the stream to pass a WAL position. While it
+    /// does, every status update sent on a silent connection (one per
+    /// `idle_wakeup_interval`) asks the server for a keepalive, instead of one per
+    /// `status_interval`. The server sends none by itself once it has sent
+    /// everything up to the applied LSN.
+    #[inline]
+    pub fn await_position(&self, awaiting: bool) {
+        self.progress.await_position(awaiting);
+    }
+
     /// Request the worker to stop gracefully.
     ///
     /// After calling this, [`recv()`](Self::recv) will return remaining buffered
