@@ -70,6 +70,111 @@ fn runtime_env(pool_bytes: usize) -> Arc<RuntimeEnv> {
         .expect("a runtime with a finite memory pool")
 }
 
+/// Hold one full-text run upload at the object-store boundary.
+#[derive(Debug)]
+struct HeldFullTextPut {
+    inner: Arc<dyn ObjectStore>,
+    armed: std::sync::atomic::AtomicBool,
+    arrived: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+impl HeldFullTextPut {
+    fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            arrived: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        }
+    }
+
+    fn hold_next(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    async fn wait_if_held(&self, location: &ObjectStorePath) {
+        if location.extension() == Some("fts") && self.armed.swap(false, Ordering::AcqRel) {
+            self.arrived.add_permits(1);
+            self.release
+                .acquire()
+                .await
+                .expect("the upload release semaphore stays open")
+                .forget();
+        }
+    }
+
+    fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+impl std::fmt::Display for HeldFullTextPut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeldFullTextPut")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for HeldFullTextPut {
+    async fn put_opts(
+        &self,
+        location: &ObjectStorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.wait_if_held(location).await;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectStorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.wait_if_held(location).await;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectStorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectStorePath,
+        to: &ObjectStorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
 /// 8 KiB of hex in no pattern.
 fn padding(id: i64) -> String {
     use std::fmt::Write as _;
@@ -147,7 +252,21 @@ impl Table {
         pool_bytes: usize,
         search_config: NativeTextSearchConfig,
     ) -> Self {
-        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        Self::create_with_store(
+            bake_memory,
+            pool_bytes,
+            search_config,
+            Arc::new(InMemory::new()),
+        )
+        .await
+    }
+
+    async fn create_with_store(
+        bake_memory: BakeMemory,
+        pool_bytes: usize,
+        search_config: NativeTextSearchConfig,
+        bucket: Arc<dyn ObjectStore>,
+    ) -> Self {
         let catalog = Self::catalog(&bucket).await;
         catalog.init().await.expect("init the catalog");
         let data_url = format!(
@@ -485,6 +604,7 @@ async fn full_text_publication_waits_for_prior_run_upload() {
     use crate::full_text_index::{object_path, observed_rows_for_test};
     use crate::provider::uncommitted_files::WrittenFileRecord;
     use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+    use futures::TryStreamExt as _;
     use std::num::NonZeroUsize;
 
     let search = NativeTextSearchConfig {
@@ -505,7 +625,9 @@ async fn full_text_publication_waits_for_prior_run_upload() {
     drop(sized);
     assert_eq!(sizing_pool.reserved(), 0);
     let pool_bytes = run_bytes * 4 + run_bytes / 2;
-    let table = Table::create_with_search(BakeMemory::TextIndex, pool_bytes, search).await;
+    let held_store = Arc::new(HeldFullTextPut::new(Arc::new(InMemory::new())));
+    let bucket = Arc::clone(&held_store);
+    let table = Table::create_with_store(BakeMemory::TextIndex, pool_bytes, search, bucket).await;
     let pool = Arc::clone(&table.provider.context.runtime_env().memory_pool);
     assert_eq!(pool.reserved(), 0, "the provider starts with pool headroom");
 
@@ -529,25 +651,63 @@ async fn full_text_publication_waits_for_prior_run_upload() {
     }
     assert_eq!(pool.reserved(), run_bytes * 3);
 
-    let staged = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        table
-            .provider
+    held_store.hold_next();
+    let provider = Arc::clone(&table.provider);
+    let config = Arc::clone(
+        provider
+            .full_text_write
+            .as_ref()
+            .expect("the provider indexes pad"),
+    );
+    let staged_files = files.clone();
+    let staged_task = tokio::spawn(async move {
+        provider
             .stage_observed_full_text_runs_with_parallelism(
-                table
-                    .provider
-                    .full_text_write
-                    .as_ref()
-                    .expect("the provider indexes pad"),
+                &config,
                 write_key,
                 snapshot_id,
-                &files,
+                &staged_files,
                 2,
-            ),
+            )
+            .await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        held_store.arrived.acquire(),
     )
     .await
-    .expect("the full-text publication finishes")
-    .expect("the provider uploads every run");
+    .expect("one run reaches the object store")
+    .expect("the arrival semaphore stays open")
+    .forget();
+    assert_eq!(
+        pool.reserved(),
+        run_bytes * 4,
+        "the observed files and the uploading run remain reserved"
+    );
+    assert!(
+        !staged_task.is_finished(),
+        "the publication waits for upload"
+    );
+    let uploaded: Vec<_> = table
+        .bucket
+        .list(None)
+        .try_collect()
+        .await
+        .expect("list uploaded objects");
+    assert_eq!(
+        uploaded
+            .iter()
+            .filter(|object| object.location.as_ref().contains("_fts_index/"))
+            .count(),
+        0,
+        "no later run can pass the held upload"
+    );
+    held_store.release();
+    let staged = tokio::time::timeout(std::time::Duration::from_secs(30), staged_task)
+        .await
+        .expect("the full-text publication finishes")
+        .expect("the publication task finishes")
+        .expect("the provider uploads every run");
     assert_eq!(staged.len(), 3);
     let url = ListingTableUrl::parse(CayenneTableProvider::snapshot_dir_url(
         table.provider.data_root(),
