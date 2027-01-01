@@ -1,0 +1,108 @@
+name: otlp-ingest-wal-replay-memory
+duration: 7s
+description: >
+  Read the same uncommitted exports on the writer, a replica and the
+  reopened writer. The query memory limit leaves room for the rows and a
+  distinct aggregate, but not a copy of each IPC body per column buffer.
+sources:
+  state: { kind: files, shared: true }
+variants:
+  writer:
+    env:
+      SPICE_TEST_STAGED_INGEST_HOOK: enabled
+      SPICE_TEST_STAGED_BATCH_PAUSE: 'before_publish:1:90'
+      SPICED_LOG: 'info,runtime::otlp_staging=debug'
+  replica: {}
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-ingest-wal-replay-memory
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+    query: { memory_limit: 512MiB }
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - start: {}
+    only: writer
+  - start: {}
+    only: replica
+  - query: SELECT count(*) FROM otel_logs
+    expect: { rows: [[0]] }
+    only: replica
+  - background: { id: held, otlp-logs: { exports: 32, records: 5000 } }
+    only: writer
+  - stop-background: held
+    only: writer
+  - assert-log: { contains: "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish" }
+    eventually: 10s
+    only: writer
+  # The generator names bodies writer/held/<1..32>/<0..4999>. Count and
+  # uniqueness over exactly this domain check for omissions and duplicates.
+  - query: &read |
+      SELECT count(*), count(DISTINCT body),
+             count(*) FILTER (WHERE regexp_like(body, '^writer/held/([1-9]|[12][0-9]|3[0-2])/(0|[1-9][0-9]{0,2}|[1-4][0-9]{3})$'))
+      FROM otel_logs
+    expect: &all { rows: [[160000, 160000, 160000]] }
+    only: writer
+  - query: *read
+    expect: *all
+    only: replica
+  - query: &sorted |
+      SELECT body
+      FROM (
+        SELECT body, row_number() OVER (ORDER BY body) AS rn
+        FROM otel_logs
+      )
+      WHERE rn IN (1, 160000)
+      ORDER BY rn
+    expect: &ends { rows: [['writer/held/1/0'], ['writer/held/9/999']] }
+    only: replica
+  - query: &top SELECT body FROM otel_logs ORDER BY body DESC LIMIT 1
+    expect: &last { rows: [['writer/held/9/999']] }
+    only: replica
+  - kill-spiced: {}
+    only: replica
+  - start: {}
+    only: replica
+  - query: *read
+    expect: *all
+    only: replica
+  - query: *sorted
+    expect: *ends
+    only: replica
+  - query: *top
+    expect: *last
+    only: replica
+  - kill-spiced: {}
+    only: replica
+  - kill-spiced: {}
+    only: writer
+  - start: {}
+    only: writer
+  - assert-log: { contains: "Replaying 32 acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log, after record 0" }
+    only: writer
+  - assert-log: { count: { "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish": '>=2' } }
+    eventually: 10s
+    only: writer
+  - query: *read
+    expect: *all
+    only: writer
+  - query: *sorted
+    expect: *ends
+    only: writer
+  - query: *top
+    expect: *last
+    only: writer
+  - kill-spiced: {}
+    only: writer
