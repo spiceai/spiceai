@@ -356,6 +356,16 @@ impl Instance {
             .map(|_| ())
     }
 
+    /// Add 1 to `v` of ids 1 to 5.
+    async fn increment_five(&self) -> datafusion::error::Result<()> {
+        self.ctx
+            .sql(&format!("UPDATE {TABLE} SET v = v + 1 WHERE id <= 5"))
+            .await?
+            .collect()
+            .await
+            .map(|_| ())
+    }
+
     async fn overwrite(&self, first: i64, last: i64) -> datafusion::error::Result<()> {
         self.ctx
             .sql(&format!(
@@ -6801,10 +6811,22 @@ fn quick_retries() -> NativeCatalogConfig {
 }
 
 /// `instance` writes ids 11 to 20 to its table of ids 1 to 10, and the answer
-/// to its commit is lost while the commit is still on its way, with the head
-/// unreadable while `head_down`. Returns the write and the held commit, once
-/// the dataset reads its state back.
+/// to its commit is lost ([`lose_the_commit_of`]).
 async fn lose_a_commit_in_flight(
+    instance: &Arc<Instance>,
+    head: &Path,
+    head_down: &Arc<std::sync::atomic::AtomicBool>,
+) -> (tokio::task::JoinHandle<datafusion::error::Result<()>>, u64) {
+    let writer = Arc::clone(instance);
+    let write = async move { writer.insert(11, 20).await };
+    lose_the_commit_of(write, instance, head, head_down).await
+}
+
+/// Run `write` on `instance`, and lose the answer to its commit while the
+/// commit is still on its way, with the head unreadable while `head_down`.
+/// Returns the write and the held commit, once the dataset reads its state back.
+async fn lose_the_commit_of(
+    write: impl Future<Output = datafusion::error::Result<()>> + Send + 'static,
     instance: &Arc<Instance>,
     head: &Path,
     head_down: &Arc<std::sync::atomic::AtomicBool>,
@@ -6813,8 +6835,7 @@ async fn lose_a_commit_in_flight(
     instance
         .requests
         .arm(Op::Cas, move |path: &Path| path == &of_head, Fault::Stall);
-    let writer = Arc::clone(instance);
-    let write = tokio::spawn(async move { writer.insert(11, 20).await });
+    let write = tokio::spawn(write);
     let late = instance.requests.wait_held(None).await;
     head_down.store(true, std::sync::atomic::Ordering::SeqCst);
     let (of_head, down) = (head.clone(), Arc::clone(head_down));
@@ -6968,4 +6989,83 @@ async fn a_log_handed_over_while_unreachable_settles_its_unknown_commit() {
         .expect_err("the commit can no longer land");
     assert!(!a.native.is_reading_back(TABLE), "A serves the log again");
     assert_eq!(a.head_generation(&objects).await, before + 1);
+}
+
+/// An UPDATE of a table without a primary key, which commits its removal and
+/// its new rows in one record, loses the answer to that commit. Until the
+/// writer lease takes the log over, the dataset serves nothing, since the
+/// commit can still land: an UPDATE run again on the rows from before it would
+/// be applied twice. Afterwards the table holds the UPDATE exactly when its
+/// commit landed, and a copy that arrives later is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_of_unknown_outcome_serves_nothing_until_it_can_no_longer_land() {
+    for lands in [false, true] {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        // Renewed at 40 s at the earliest, but for the renewal the unknown
+        // outcome asks for.
+        let lease = Duration::from_mins(2);
+        let a = Arc::new(
+            Instance::start_with_config(&objects, "a", lease, None, quick_retries()).await,
+        );
+        let data_url = a.create().await;
+        a.insert(1, 10).await.expect("A writes");
+        let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+        let before = a.head_generation(&objects).await;
+        let (count, sum) = expected(1..=10);
+
+        a.requests
+            .gate_reads(|path: &Path| path.as_ref().contains("/leases/"));
+        let head_down: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let update = {
+            let a = Arc::clone(&a);
+            async move { a.increment_five().await }
+        };
+        let (update, late) = lose_the_commit_of(update, &a, &head, &head_down).await;
+        head_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        // Long enough for the log to read the head and ask for its takeover.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            a.native.is_reading_back(TABLE),
+            "lands={lands}: the dataset serves a state the UPDATE can still change"
+        );
+        assert_eq!(a.head_generation(&objects).await, before, "lands={lands}");
+
+        if lands {
+            a.requests.deliver(late).await.expect("the commit lands");
+        }
+        a.requests.open_reads();
+        let error = tokio::time::timeout(Duration::from_secs(30), update)
+            .await
+            .expect("the UPDATE returns")
+            .expect("the UPDATE's task")
+            .expect_err("nobody confirmed the commit")
+            .to_string();
+        assert!(error.contains("is unknown"), "lands={lands}: {error}");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.native.is_reading_back(TABLE) || a.head_generation(&objects).await == before {
+            assert!(Instant::now() < deadline, "lands={lands}: no takeover");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if !lands {
+            a.requests
+                .deliver(late)
+                .await
+                .expect_err("the commit can no longer land");
+        }
+        a.open_table(&data_url).await;
+        let applied = if lands { 5 } else { 0 };
+        assert_eq!(
+            a.count_and_sum().await,
+            (count, sum + applied),
+            "lands={lands}"
+        );
+        a.insert_once_writer(&data_url, 11, 20).await;
+        a.increment_five().await.expect("A updates again");
+        let (count, sum) = expected(1..=20);
+        assert_eq!(
+            a.count_and_sum().await,
+            (count, sum + applied + 5),
+            "lands={lands}"
+        );
+    }
 }

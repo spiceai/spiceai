@@ -1591,7 +1591,8 @@ write, the object-native placement did not show the file. The same test counted
     the log, with every hold released, changed nothing anywhere: its uploads
     are orphans and the table is not reloaded. Any other unfinished UPDATE (its
     record handed over, or a hold not released) marks its outcome unknown: the
-    table refuses queries until it reloads from the head.
+    table refuses queries until it reloads from the head, once the record can no
+    longer land.
   - **A volatile WHERE clause is refused.** The rows an UPDATE changes are
     chosen once to compute their new versions and again to remove them. A
     WHERE clause that calls a volatile function, such as `random()`, could
@@ -1718,13 +1719,13 @@ generation, the applied vectors retired. Refused as lost, it drops the outputs:
 the guard ran on the writer's state before anything was sent, so no copy of
 the record can land. Any other failure is an unknown outcome, even a refusal
 that follows a lost answer.
-An unknown outcome is read back once the log has recovered: the recovery takes
-the log over at a new generation, so no copy of the record still in flight can
-land after the read. The record landed if the head names the outputs; it did
-not if the head still names every input, and the pass then deletes its
-outputs, which the head does not name. Anything else (outputs and inputs both
-gone, as when a later replace by another writer retired the outputs) leaves
-the table reloading from its catalog, with the outputs kept.
+An unknown outcome is read back once the log has recovered: the recovery, or
+the writer lease's takeover, moves the head to a new generation, so no copy of
+the record still in flight can land after the read. The record landed if the
+head names the outputs; it did not if the head still names every input, and the
+pass then deletes its outputs, which the head does not name. Anything else
+(outputs and inputs both gone, as when a later replace by another writer retired
+the outputs) leaves the table reloading from its catalog, with the outputs kept.
 
 **With a primary key.** The deletes of such a table name keys, not files. A scan
 hides a row of the current snapshot when any key tombstone names its key, so a
