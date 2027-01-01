@@ -1,0 +1,56 @@
+name: ducklake-wide-rows
+duration: 14s
+description: >
+  A DuckLake table of 1,000 columns loads with all of them, and every value comes
+  back under its own column, federated and accelerated, as DuckDB reads it. The
+  rows are in two data files. One column was dropped and added again between them,
+  and the newer file's rows were inserted without another, so a value matched to a
+  column by its position in the file would be wrong.
+sources:
+  lake: { kind: ducklake }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: ducklake-wide-rows
+  datasets:
+    - from: ducklake:main.wide
+      name: wide
+      params: ${sources.lake.params}
+    - from: ducklake:main.wide
+      name: wide_acc
+      params: ${sources.lake.params}
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+
+steps:
+  # Column n (c000 to c998) of row id is id * 1000 + n. DuckLake keeps an insert of
+  # 10 rows or fewer in its catalog, so each of these has 20.
+  - source-exec:
+      lake:
+        - >-
+          CREATE TABLE wide AS PIVOT (
+            SELECT r AS id, 'c' || lpad(n::VARCHAR, 3, '0') AS c, r * 1000 + n AS v FROM range(1, 21) a(r), range(999) b(n)
+          ) ON c USING first(v) GROUP BY id
+        - ALTER TABLE wide DROP COLUMN c000
+        - ALTER TABLE wide ADD COLUMN c000 BIGINT
+        - >-
+          INSERT INTO wide BY NAME SELECT * FROM (PIVOT (
+            SELECT r AS id, 'c' || lpad(n::VARCHAR, 3, '0') AS c, r * 1000 + n AS v FROM range(21, 41) a(r), range(999) b(n) WHERE n <> 500
+          ) ON c USING first(v) GROUP BY id)
+        - >-
+          SELECT CASE WHEN count(*) < 2 THEN error('the old and the new rows are not in data files of their own') END
+          FROM ducklake_list_files(current_database(), 'wide')
+  - start: {}
+  - query: SELECT table_name, count(*) FROM information_schema.columns WHERE table_name IN ('wide', 'wide_acc') GROUP BY table_name
+    expect: { rows: [[wide, 1000], [wide_acc, 1000]] }
+  - query: SELECT * FROM wide
+    expect: { oracle: lake }
+  - query: SELECT * FROM wide_acc
+    oracle-sql: SELECT * FROM wide
+    expect: { oracle: lake }
+  - query: SELECT id, c000, c001, c500, c998 FROM wide WHERE id IN (1, 20, 21, 40)
+    expect: &by-name { rows: [[1, null, 1001, 1500, 1998], [20, null, 20001, 20500, 20998], [21, 21000, 21001, null, 21998], [40, 40000, 40001, null, 40998]] }
+  - query: SELECT id, c000, c001, c500, c998 FROM wide_acc WHERE id IN (1, 20, 21, 40)
+    expect: *by-name
+  - query: SELECT c998, c000 FROM wide WHERE c001 = 40001
+    expect: { rows: [[40998, 40000]] }

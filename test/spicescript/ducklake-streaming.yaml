@@ -1,0 +1,42 @@
+name: ducklake-streaming
+duration: 12s
+description: >
+  A `ducklake:` dataset streams: the first rows of a result reach the query while
+  DuckDB is still producing the rest. The result has 4,000,000 rows, and DuckDB
+  fails on one in the middle. A query that the first rows answer returns them, and
+  a query that needs every row fails with DuckDB's error.
+sources:
+  lake: { kind: ducklake }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: ducklake-streaming
+  datasets:
+    - from: ducklake:main.t
+      name: t
+      params: ${sources.lake.params}
+
+steps:
+  - source-exec:
+      lake: CREATE TABLE t AS SELECT i AS id, 1 AS k, 'n' || i AS s FROM range(1, 2001) r(i)
+  - start: {}
+  # Every row joins every row. Row 1000 is far from both ends of the result, whichever
+  # way DuckDB orders the join. Spice evaluates regexp_match itself, so the limit stays
+  # out of the SQL that DuckDB runs, while the join and the failing cast are in it.
+  - explain: &first-rows |-
+      SELECT v FROM (
+        SELECT a.s || b.s AS s, CAST(CASE WHEN a.id = 1000 AND b.id = 1000 THEN 'broken' ELSE '1' END AS BIGINT) AS v
+        FROM t a JOIN t b ON a.k = b.k
+      ) j WHERE regexp_match(s, '^n') IS NOT NULL LIMIT 2
+    contains: [FilterExec, "THEN 'broken'", INNER JOIN]
+    omits: [HashJoinExec, LIMIT 2]
+  - query: *first-rows
+    expect: { rows: [[1], [1]] }
+  # The same rows, all of them.
+  - query: |-
+      SELECT sum(v) FROM (
+        SELECT a.s || b.s AS s, CAST(CASE WHEN a.id = 1000 AND b.id = 1000 THEN 'broken' ELSE '1' END AS BIGINT) AS v
+        FROM t a JOIN t b ON a.k = b.k
+      ) j WHERE regexp_match(s, '^n') IS NOT NULL
+    expect-error: "Could not convert string 'broken' to INT64"
