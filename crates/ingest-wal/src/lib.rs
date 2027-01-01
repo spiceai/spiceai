@@ -199,6 +199,7 @@ const CURSOR: &str = "SNAPSHOT";
 /// reader's ownership check does not block the appender. The epoch changes at
 /// every open.
 struct Cursor {
+    initialized: bool,
     file: std::fs::File,
     path: PathBuf,
     epoch: format::LogId,
@@ -302,6 +303,7 @@ impl Cursor {
             })?;
         }
         Ok(Self {
+            initialized: false,
             file,
             path,
             epoch: *uuid::Uuid::new_v4().as_bytes(),
@@ -325,9 +327,18 @@ impl Cursor {
         self.file
             .write_all(&bytes)
             .context(io("publish a synced position in"))?;
-        self.file
-            .sync_all()
-            .context(io("sync the acknowledged position in"))
+        // Sync file metadata on the first publication of every writer epoch.
+        // Subsequent writes replace the same 48 bytes. On Linux, fdatasync
+        // persists them and the metadata needed to read them without forcing
+        // an inode timestamp update through the journal for every group.
+        if cfg!(target_os = "linux") && self.initialized {
+            self.file.sync_data()
+        } else {
+            self.file.sync_all()
+        }
+        .context(io("sync the acknowledged position in"))?;
+        self.initialized = true;
+        Ok(())
     }
 
     fn read(dir: &Path) -> Result<Position> {
@@ -938,13 +949,16 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
     let mut full = false;
     let mut gather = Duration::ZERO;
     let mut last_group = 0;
+    let mut deferred = None;
     // Keep the remaining encoded size across segment boundaries. Even a
     // zero-length payload occupies a frame header.
     let mut waiting_bytes = 0usize;
     loop {
         // Poll for a pending stop even if a prior append left a full
         // group waiting, for example at a segment boundary.
-        let mut next = if waiting.is_empty() || full {
+        let mut next = if deferred.is_some() {
+            deferred.take()
+        } else if waiting.is_empty() || full {
             let command = commands.recv_timeout(WITNESS_AFTER).or_else(|idle| {
                 gather = Duration::ZERO;
                 if failed.is_none()
@@ -1017,10 +1031,17 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                 }
                 (Command::Release(seq), _) => {
                     engine.release_through(seq);
-                    // When space was already available, yield to pending
-                    // writes so a stream of releases cannot starve them.
-                    // Otherwise inspect the next queued command.
+                    // A release can land between two queued exports. Keep
+                    // them in one group without waiting for another export
+                    // or letting a stream of releases starve pending writes.
                     if !full && !waiting.is_empty() {
+                        if waiting_bytes < engine.max_group_bytes() {
+                            next = commands.try_recv().ok();
+                            if matches!(next, Some(Command::Append(..))) {
+                                continue;
+                            }
+                            deferred = next;
+                        }
                         break;
                     }
                     full = false;

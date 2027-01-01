@@ -157,8 +157,8 @@ steps:
     protocols: [flight, http]
     expect: { rows: [['true', 'true']] }
 
-  # Killed while it takes exports, 8 at a time.
-  - background: { id: load, otlp-logs: { exports: 4000, records: 20 }, concurrency: 8 }
+  # Killed while it takes exports, 8 at a time: far more than it can take before the kill.
+  - background: { id: load, otlp-logs: { exports: 200000, records: 20 }, concurrency: 8 }
   - sleep: 2s
   - kill-spiced: {}
   - stop-background: { id: load, allow: ['got no answer', 'connection lost', 'error sending request'] }
@@ -179,13 +179,13 @@ steps:
     query: >
       SELECT count(*) = count(DISTINCT body) AS each_once,
         count(*) FILTER (WHERE split_part(body, '/', 2) = 'first') AS first,
-        count(*) FILTER (WHERE split_part(body, '/', 2) = 'load') <= 80000 AS within_limit,
+        count(*) FILTER (WHERE split_part(body, '/', 2) = 'load') <= 4000000 AS within_limit,
         count(*) = count(*) FILTER (
           WHERE regexp_like(body, '^${variant.name}/[a-z]+/[1-9][0-9]*/1?[0-9]$')
             AND CAST(split_part(body, '/', 3) AS BIGINT) <= CASE split_part(body, '/', 2)
               WHEN 'first' THEN 200 WHEN 'fresh' THEN 10 WHEN 'redefined' THEN 4000
               WHEN 'after' THEN 10
-              WHEN 'load' THEN 4000 WHEN 'last' THEN 40 ELSE 0 END
+              WHEN 'load' THEN 200000 WHEN 'last' THEN 40 ELSE 0 END
         ) AS none_invented,
         min(records) AS fewest, max(records) AS most
       FROM (

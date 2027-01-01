@@ -450,6 +450,10 @@ mod tests {
         fn not_ready_error(&self, _tbl: &Arc<dyn TableProvider>) -> Option<DataFusionError> {
             None
         }
+
+        fn search_not_ready_error(&self, _tbl: &Arc<dyn TableProvider>) -> Option<DataFusionError> {
+            None
+        }
     }
 
     fn logs_batch() -> RecordBatch {
