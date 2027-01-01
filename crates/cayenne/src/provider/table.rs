@@ -49426,11 +49426,15 @@ impl CayenneTableProvider {
         )
     }
 
-    /// `write_lock` for a retention pass, taken as a `DELETE` takes it: on a table
-    /// whose deletes hide whole keys, once the appends staged before the pass have
-    /// published ([`Self::key_tombstones_wait_for_staged_appends`]). The pass sees
+    /// `write_lock` for a retention pass or a client's whole-file delete, taken as a
+    /// `DELETE` takes it: on a table whose deletes hide whole keys, once the
+    /// appends staged before it have published
+    /// ([`Self::key_tombstones_wait_for_staged_appends`]). A retention pass sees
     /// only the published version of a key, so its tombstone would hide a staged
-    /// newer version that no longer matches `retention_sql`.
+    /// newer version that no longer matches `retention_sql`. A whole-file delete
+    /// first moves the inline rows to a file, where the tombstone a staged write
+    /// holds for one of them no longer reaches it. `write` names the waiting
+    /// write in the timeout error.
     ///
     /// `None` when an update ended unpublished and left a tombstone pending
     /// ([`StagedInlineTombstones::abandoned`]). The wait keeps new appends out, so it
@@ -49440,7 +49444,10 @@ impl CayenneTableProvider {
     ///
     /// Returns an error when those appends have not committed within the drain
     /// timeout.
-    async fn lock_write_for_retention(&self) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+    pub(crate) async fn lock_write_for_retention(
+        &self,
+        write: &str,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
         if !self.key_tombstones_wait_for_staged_appends() {
             return Ok(Some(self.write_lock_arc().lock_owned().await));
         }
@@ -49458,7 +49465,7 @@ impl CayenneTableProvider {
         tokio::select! {
             biased;
             () = abandoned => Ok(None),
-            guard = self.lock_write_after_staged_appends("the retention pass") => guard.map(Some),
+            guard = self.lock_write_after_staged_appends(write) => guard.map(Some),
         }
     }
 
@@ -49518,7 +49525,7 @@ impl CayenneTableProvider {
         // and never queues for the exclusive lock the sink is about to take.
         if self.cached_inlined_row_count() > 0 {
             let guard = self
-                .lock_write_for_retention()
+                .lock_write_for_retention("the retention pass")
                 .await
                 .map_err(|err| retention_failed(Box::new(err)))?;
             let checkpoint_guard = self.mem_checkpoint_lock_for_writer().lock_owned().await;
@@ -49646,7 +49653,7 @@ impl CayenneTableProvider {
         // immediately — there the tier is the permanent store, with no durable tier to
         // checkpoint into — and the mem-tier arm below reaches it under this same hold.
         let Some(write_guard) = self
-            .lock_write_for_retention()
+            .lock_write_for_retention("the retention pass")
             .await
             .map_err(|err| retention_failed(Box::new(err)))?
         else {
@@ -54931,7 +54938,7 @@ impl CayenneTableProvider {
     }
 
     /// How many staged inline tombstones wait for their publish.
-    fn pending_inline_tombstones(&self) -> u64 {
+    pub(crate) fn pending_inline_tombstones(&self) -> u64 {
         self.staged_inline_tombstones
             .load()
             .pending
@@ -64934,14 +64941,8 @@ impl CayenneTableProvider {
         // resurfacing the old version once the replacement publishes. Deferring is
         // safe and self-healing: the memtable pressure stays high, the in-flight
         // finalize publishes and decrements the counter within ms, and the next
-        // inline insert reschedules this checkpoint. (The user-DELETE checkpoint
-        // path — `checkpoint_inlined_data_if_present_for_delete` — needs no such
-        // defer not because of locking, but by MUTUAL EXCLUSIVITY: the only
-        // deletes that reach it are file-based retention (which requires a
-        // `time_retention_filter_builder`, i.e. `has_retention_delete_filters()`,
-        // which BLOCKS inline upserts at `mutation_writer.rs`) and position-based
-        // deletes (whose tables don't support upserts) — so a staged inline-
-        // conflict tombstone can never coexist with that path.)
+        // inline insert reschedules this checkpoint. (A delete cannot defer, so
+        // `checkpoint_inlined_data_if_present_for_delete` refuses instead.)
         if self.inline_changes_unpublished() {
             tracing::debug!(
                 table = %self.table_metadata.table_name,
@@ -65078,21 +65079,11 @@ impl CayenneTableProvider {
     ///
     /// Callers must hold `write_lock` while calling this helper.
     ///
-    /// Unlike `checkpoint_inlined_data_if_memtable_pressure_exceeded`, this does
-    /// NOT defer on `pending_inline_tombstones`, and is safe to do so by MUTUAL
-    /// EXCLUSIVITY rather than locking (the staged-tombstone finalize runs
-    /// WITHOUT `write_lock`, so the lock is not what protects it): the two DELETE
-    /// callers — the file-based retention delete (gated by
-    /// `file_based_deletes_preferred`, which requires a `time_retention_filter_builder`,
-    /// i.e. `has_retention_delete_filters()`, which BLOCKS inline upserts in
-    /// `mutation_writer::write_all_append`) and the `MERGE` key-probe delete of a table
-    /// with no primary key (whose tables don't support upserts) — cannot coexist with a
-    /// staged inline-conflict tombstone on the same table.
-    ///
-    /// That argument does NOT extend to the third caller, the background retention pass
-    /// (`apply_retention_filters`): the pipelined CDC path inlines without consulting
-    /// `InlineMutationPolicy`, so its table can hold one. That caller checks
-    /// `pending_inline_tombstones` itself, under `write_lock`, and defers instead.
+    /// A flush moves the old version of a row that a staged write replaces to a
+    /// file and drops the tombstone that hides it, so the row would stay beside
+    /// its replacement. A caller on a table that upserts therefore takes
+    /// `write_lock` once the staged writes have published
+    /// ([`Self::lock_write_for_retention`]), or leaves the rows inline.
     ///
     /// A no-op under `mode: memory`, where `inlined_row_count` nets in the RAM tier
     /// rather than tracking a catalog inline corpus this mode never writes (the
@@ -65100,6 +65091,11 @@ impl CayenneTableProvider {
     /// `checkpoint_inlined_data`'s no-batches arm re-syncs that counter from the empty
     /// corpus and stores `0` over a populated tier — the clobber
     /// `delete_mem_tier_rows_matching` separately documents having to defend against.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and flushes nothing, while a staged inline tombstone is
+    /// unpublished, or when the flush fails.
     pub(crate) async fn checkpoint_inlined_data_if_present_for_delete(
         &self,
     ) -> datafusion_common::Result<()> {
@@ -65109,6 +65105,12 @@ impl CayenneTableProvider {
         let inlined_count = self.cached_inlined_row_count();
 
         if inlined_count > 0 {
+            if self.pending_inline_tombstones() > 0 {
+                return Err(datafusion_common::DataFusionError::Execution(format!(
+                    "Failed to delete from dataset '{}' (cayenne): an earlier change to the dataset is not complete, so the delete was not applied; retry it",
+                    self.table_metadata.table_name
+                )));
+            }
             self.checkpoint_inlined_data().await.map_err(|e| {
                 datafusion_common::DataFusionError::Execution(format!(
                     "Failed to checkpoint inlined data before delete: {e}"
@@ -71494,6 +71496,15 @@ impl TableProvider for CayenneTableProvider {
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         self.ensure_writes_allowed()?;
         self.commit_held_rows_first().await?;
+        let source = if state
+            .config()
+            .get_extension::<util::session_state::TimeRetentionDelete>()
+            .is_some()
+        {
+            DeletionRequestSource::TimeRetention
+        } else {
+            DeletionRequestSource::User
+        };
         if self.file_based_deletes_preferred(&filters) {
             // Inline checkpoint and protected-snapshot listings are resolved
             // inside `FileBasedDeletionSink::delete_from`'s `write_lock` hold —
@@ -71503,7 +71514,7 @@ impl TableProvider for CayenneTableProvider {
                 "Table '{}': using file-based retention delete path",
                 self.table_metadata.table_name,
             );
-            return self.delete_using_files(&filters);
+            return self.delete_using_files(&filters, source);
         }
 
         // Deletion-vector path, for key and position deletes alike. Inline rows
@@ -71529,15 +71540,6 @@ impl TableProvider for CayenneTableProvider {
         // `InlineAwareDeletionSink::delete_from` rather than done here — a plan is
         // built and executed as two steps, and an apply landing between them was
         // invisible to sources frozen at build (#13828). See [`DeletionSinkSource`].
-        let source = if state
-            .config()
-            .get_extension::<util::session_state::TimeRetentionDelete>()
-            .is_some()
-        {
-            DeletionRequestSource::TimeRetention
-        } else {
-            DeletionRequestSource::User
-        };
         Ok(Arc::new(DeletionExec::new(self.user_delete_sink(
             Arc::new(InlineAwareDeletionSink {
                 table: self.clone_for_write(),
@@ -72557,6 +72559,7 @@ impl CayenneTableProvider {
     fn delete_using_files(
         &self,
         filters: &[Expr],
+        source: DeletionRequestSource,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         if filters.len() != 1 {
             return Err(datafusion_common::DataFusionError::Internal(format!(
@@ -72576,8 +72579,8 @@ impl CayenneTableProvider {
             self.clone_for_write(),
             self.table_metadata.path.clone(),
             Arc::clone(self.context.runtime_env()),
-            Arc::clone(&self.write_lock),
             Arc::clone(&self.listing_fence),
+            source,
         ));
         Ok(Arc::new(DeletionExec::new(self.user_delete_sink(
             Arc::new(PkKeysetInvalidatingDeletionSink {
@@ -123875,6 +123878,7 @@ mod tests {
     mod datalake_merge_during_manifest_read;
     mod deleted_key_conflicts;
     mod failed_bake;
+    mod file_delete_staged_writes;
     mod final_key_append_compaction;
     mod full_rewrite_statistics;
     mod grouped_inline_checkpoint;

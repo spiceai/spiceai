@@ -371,7 +371,10 @@ async fn a_failed_commit_is_resolved_by_its_durable_outcome() {
                             .await
                             .expect("statement delete plan"),
                         provider
-                            .delete_using_files(&[id().lt(datafusion_expr::lit(100_i64))])
+                            .delete_using_files(
+                                &[id().lt(datafusion_expr::lit(100_i64))],
+                                DeletionRequestSource::User,
+                            )
                             .expect("file delete plan"),
                     ];
                     for delete in deletes {

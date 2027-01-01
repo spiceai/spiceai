@@ -35,7 +35,7 @@ limitations under the License.
 use crate::catalog::MetadataCatalog;
 use crate::provider::Error;
 use crate::provider::retention::extract_retention_column_and_threshold;
-use crate::provider::table::CayenneTableProvider;
+use crate::provider::table::{CayenneTableProvider, DeletionRequestSource};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use data_components::delete::DeletionSink;
@@ -50,7 +50,6 @@ use datafusion_expr::Expr;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::Mutex as TokioMutex;
 
 /// Result from file-based deletion, including metadata for post-delete cleanup.
 #[derive(Debug)]
@@ -133,8 +132,6 @@ pub struct FileBasedDeletionSink {
     table_path: String,
     /// Shared runtime environment for cache invalidation after file deletion.
     runtime_env: Arc<RuntimeEnv>,
-    /// Shared write lock to prevent concurrent writes/refreshes from racing with deletions.
-    write_lock: Arc<TokioMutex<()>>,
     /// Shared listing fence. Acquired in write mode during physical file
     /// deletion so concurrent scans cannot begin plan-build against a
     /// listing that includes a file we are about to unlink. Without this,
@@ -142,6 +139,8 @@ pub struct FileBasedDeletionSink {
     /// fence, and then fail with `NotFound` when its plan executes against
     /// a file retention just removed.
     listing_fence: Arc<tokio::sync::RwLock<()>>,
+    /// Who asked for the delete.
+    source: DeletionRequestSource,
 }
 
 impl FileBasedDeletionSink {
@@ -159,8 +158,9 @@ impl FileBasedDeletionSink {
     ///   used for orphaned-DV cleanup (current-snapshot lookup + deletion-index prune).
     /// * `table_path` - Table base path for snapshot directory construction.
     /// * `runtime_env` - Shared runtime environment for cache invalidation.
+    /// * `source` - Who asked for the delete.
     #[expect(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         listing_table: Arc<ArcSwap<ListingTable>>,
         filter: Expr,
         table_name: String,
@@ -170,8 +170,8 @@ impl FileBasedDeletionSink {
         provider: CayenneTableProvider,
         table_path: String,
         runtime_env: Arc<RuntimeEnv>,
-        write_lock: Arc<TokioMutex<()>>,
         listing_fence: Arc<tokio::sync::RwLock<()>>,
+        source: DeletionRequestSource,
     ) -> Self {
         Self {
             listing_table,
@@ -183,8 +183,8 @@ impl FileBasedDeletionSink {
             provider,
             table_path,
             runtime_env,
-            write_lock,
             listing_fence,
+            source,
         }
     }
 
@@ -521,20 +521,22 @@ impl DeletionSink for FileBasedDeletionSink {
         &self,
         _context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        // Acquire write lock to prevent racing with concurrent inserts or catalog refreshes.
+        // Prevents racing with concurrent inserts or catalog refreshes.
         let _write_guard = if crate::provider::write_lock_held::is_held() {
             None
         } else {
-            Some(self.write_lock.lock().await)
+            Some(self.lock_write().await?)
         };
         self.provider.ensure_publication_outcome_known()?;
         // The delete runs until this drops (`crate::provider::hand_over`).
         let _permit = self.provider.admit_write()?;
         // Materialize pending inline rows in THIS hold so retention sees the
         // same files the later listing scan will delete (#14217).
-        self.provider
-            .checkpoint_inlined_data_if_present_for_delete()
-            .await?;
+        if !self.leaves_inline_rows() {
+            self.provider
+                .checkpoint_inlined_data_if_present_for_delete()
+                .await?;
+        }
         // Acquire the listing fence in write mode so new scan plan-builds
         // cannot resolve a file listing while we are physically unlinking
         // files. In-flight scans that already released their read fence
@@ -575,6 +577,33 @@ impl DeletionSink for FileBasedDeletionSink {
 }
 
 impl FileBasedDeletionSink {
+    /// Whether this delete leaves the inline rows to a later pass: scheduled
+    /// retention does while a staged write replaces one of them. Reads hide the
+    /// expired rows meanwhile, and the files it removes hold no inline row.
+    fn leaves_inline_rows(&self) -> bool {
+        matches!(self.source, DeletionRequestSource::TimeRetention)
+            && self.provider.pending_inline_tombstones() > 0
+    }
+
+    /// `write_lock`. A client's delete takes it once no staged write replaces an
+    /// inline row, because it must reach the inline rows.
+    async fn lock_write(&self) -> crate::provider::Result<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = self.provider.write_lock_arc().lock_owned().await;
+        if self.provider.pending_inline_tombstones() == 0 || self.leaves_inline_rows() {
+            return Ok(guard);
+        }
+        drop(guard);
+        self.provider
+            .lock_write_for_retention("the delete")
+            .await?
+            .ok_or_else(|| Error::DataFusion {
+                source: datafusion_common::DataFusionError::Execution(format!(
+                    "Failed to delete from dataset '{}' (cayenne): an earlier change to the dataset did not finish, so the delete was not applied. Restart Spice to complete that change, then retry the delete",
+                    self.table_name
+                )),
+            })
+    }
+
     /// Clean up protected snapshots that were fully emptied by file-based retention.
     ///
     /// For each emptied snapshot:
