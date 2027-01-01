@@ -10,9 +10,9 @@
 //! the operator, which still compares every sort key.
 
 use std::fmt::{Debug, Display, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use arrow_schema::{Field, Schema};
+use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_physical_expr::{PhysicalExprRef, split_conjunction};
 use datafusion_physical_plan::expressions as df_expr;
@@ -25,21 +25,47 @@ use vortex::functions::dynamic_expression::DynamicExpressionSource;
 use super::opener::{implied_single_column_bound, only_column_of};
 use crate::convert::exprs::ExpressionConvertor;
 
-/// `Vortex` names the input of a single-child dynamic expression `0`.
-pub(super) fn first_key_bound(
-    convertor: &Arc<dyn ExpressionConvertor>,
-    filter: &PhysicalExprRef,
-    schema: &Schema,
-) -> Option<Expression> {
-    let live = Live::new(convertor, filter, schema)?;
-    let input = convertor.convert(&live.column, schema).ok()?;
-    Some(dynamic_expression(Arc::new(live), [input]))
+/// `Vortex` compares dynamic expressions by source pointer. Share that source
+/// across opens of one scan without keeping evicted bindings alive.
+#[derive(Default)]
+pub(super) struct Sources(Mutex<Vec<Weak<Live>>>);
+
+impl Sources {
+    pub(super) fn first_key_bound(
+        &self,
+        convertor: &Arc<dyn ExpressionConvertor>,
+        filter: &PhysicalExprRef,
+        schema: &SchemaRef,
+    ) -> Option<Expression> {
+        let live = Live::new(convertor, filter, schema)?;
+        let input = convertor.convert(&live.column, schema).ok()?;
+        Some(dynamic_expression(self.share(live), [input]))
+    }
+
+    fn share(&self, live: Live) -> Arc<Live> {
+        // An open must use the same physical schema as the original conversion.
+        // A `DataFusion` dynamic filter compares its shared update source and
+        // mapped children. Equal current values alone can diverge at any time.
+        let mut sources = self.0.lock();
+        if let Some(source) = sources.iter().filter_map(Weak::upgrade).find(|other| {
+            Arc::ptr_eq(&other.convertor, &live.convertor)
+                && other.file_schema == live.file_schema
+                && other.filter.eq(&live.filter)
+        }) {
+            return source;
+        }
+        sources.retain(|source| source.strong_count() != 0);
+        let source = Arc::new(live);
+        sources.push(Arc::downgrade(&source));
+        source
+    }
 }
 
 struct Live {
     filter: PhysicalExprRef,
     convertor: Arc<dyn ExpressionConvertor>,
     column: df_expr::Column,
+    file_schema: SchemaRef,
     scope: Schema,
     cached: Mutex<Bound>,
 }
@@ -69,7 +95,7 @@ impl Live {
     fn new(
         convertor: &Arc<dyn ExpressionConvertor>,
         filter: &PhysicalExprRef,
-        schema: &Schema,
+        schema: &SchemaRef,
     ) -> Option<Self> {
         let column = filter
             .children()
@@ -84,6 +110,7 @@ impl Live {
             filter: Arc::clone(filter),
             convertor: Arc::clone(convertor),
             column: column.clone(),
+            file_schema: Arc::clone(schema),
             scope: Schema::new(vec![Field::new(
                 "0",
                 field.data_type().clone(),
@@ -139,7 +166,7 @@ impl Live {
     }
 
     fn bound(&self) -> MutexGuard<'_, Bound> {
-        // Serialize refreshes per file. Read the generation before the value so
+        // Serialize refreshes per source. Read the generation before the value so
         // an update racing the conversion is seen again on the next call.
         let mut cached = self.cached.lock();
         let generation = self.filter.snapshot_generation();
@@ -176,11 +203,11 @@ mod tests {
     use super::*;
     use crate::convert::exprs::DefaultExpressionConvertor;
 
-    fn schema() -> Schema {
-        Schema::new(vec![
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
             Field::new("d", DataType::Int64, true),
             Field::new("t", DataType::Utf8, true),
-        ])
+        ]))
     }
 
     /// A dynamic filter over `d` and `t` that keeps every row, as a top-K's before its heap is
@@ -269,17 +296,83 @@ mod tests {
     }
 
     #[test]
+    fn live_bounds_distinguish_sources_and_column_types() {
+        let sources = Sources::default();
+        let filter: PhysicalExprRef = unset();
+        let other: PhysicalExprRef = unset();
+        let convertor: Arc<dyn ExpressionConvertor> =
+            Arc::new(DefaultExpressionConvertor::default());
+        let bound = |filter: &PhysicalExprRef, schema: &SchemaRef| {
+            sources
+                .first_key_bound(&convertor, filter, schema)
+                .expect("leading key")
+        };
+        let start = std::sync::Barrier::new(2);
+        let (original, same) = std::thread::scope(|workers| {
+            let open = || {
+                start.wait();
+                bound(&filter, &schema())
+            };
+            let other_open = workers.spawn(open);
+            (open(), other_open.join().expect("concurrent file open"))
+        });
+        assert_eq!(original, same);
+        // Both filters currently accept all rows but can update independently.
+        assert_ne!(original, bound(&other, &schema()));
+        let narrow = Arc::new(Schema::new(vec![Field::new("d", DataType::Int32, true)]));
+        assert_ne!(original, bound(&filter, &narrow));
+        // Same leading key and mapping, different physical schema.
+        let wider = Arc::new(Schema::new(vec![
+            Field::new("d", DataType::Int64, true),
+            Field::new("t", DataType::Utf8, true),
+            Field::new("extra", DataType::Boolean, true),
+        ]));
+        assert_ne!(original, bound(&filter, &wider));
+        let remapped = Arc::clone(&filter)
+            .with_new_children(vec![
+                Arc::new(df_expr::Column::new("d", 0)),
+                Arc::new(df_expr::Literal::new(ScalarValue::Utf8(Some("a".into())))),
+            ])
+            .expect("map the tie breaker to a partition value");
+        assert_ne!(original, bound(&remapped, &schema()));
+        let other_convertor: Arc<dyn ExpressionConvertor> =
+            Arc::new(DefaultExpressionConvertor::default());
+        assert_ne!(
+            original,
+            sources
+                .first_key_bound(&other_convertor, &filter, &schema())
+                .expect("separate convertor")
+        );
+        let separate = Sources::default()
+            .first_key_bound(&convertor, &filter, &schema())
+            .expect("separate scan");
+        assert_ne!(original, separate);
+
+        let weak = Arc::downgrade(&filter);
+        drop((filter, original, same, separate, remapped));
+        assert!(
+            weak.upgrade().is_none(),
+            "the registry must not pin a filter"
+        );
+    }
+
+    #[test]
     fn the_live_bound_reads_only_the_leading_column() {
         let filter: PhysicalExprRef = unset();
         let convertor: Arc<dyn ExpressionConvertor> =
             Arc::new(DefaultExpressionConvertor::default());
-        let multi = first_key_bound(&convertor, &filter, &schema()).expect("two keys");
+        let sources = Sources::default();
+        let multi = sources
+            .first_key_bound(&convertor, &filter, &schema())
+            .expect("two keys");
 
         let one: PhysicalExprRef = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
             vec![Arc::new(df_expr::Column::new("d", 0)) as PhysicalExprRef],
             Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(true)))),
         ));
-        let single = first_key_bound(&convertor, &one, &schema()).expect("one key");
+        let single = sources
+            .first_key_bound(&convertor, &one, &schema())
+            .expect("one key");
         for bound in [multi, single] {
             assert_eq!(bound.children(), &[vortex::expr::col("d")]);
         }
