@@ -186,6 +186,8 @@ struct TableCoverage {
     /// loaded on a ready executor, and those reported loaded since. Empty when
     /// the table had none at that query.
     last_complete: Option<HashSet<PartitionKey>>,
+    /// How often `loaded` changed.
+    changes: u64,
 }
 
 /// Cheap-to-clone handles returned to the control-stream inbound dispatcher
@@ -1460,7 +1462,30 @@ impl ExecutorRegistry {
         {
             complete.extend(loaded.values().flat_map(|l| l.partitions.iter().cloned()));
         }
-        coverage.loaded = loaded;
+        if coverage.loaded != loaded {
+            coverage.loaded = loaded;
+            coverage.changes += 1;
+        }
+    }
+
+    /// Records `complete`, the partitions of `table` a query found loaded, as
+    /// its last complete set. Returns `false`, recording nothing, when what is
+    /// loaded changed after the query read it, at `changes`: the set may lack a
+    /// partition reported meanwhile, whose rows later queries would leave out.
+    /// An empty set lets them leave out nothing, so it is always recorded.
+    fn record_complete(
+        &self,
+        table: &TableReference,
+        changes: u64,
+        complete: HashSet<PartitionKey>,
+    ) -> bool {
+        let mut coverage = self.coverage.write();
+        let coverage = coverage.entry(normalized_table_name(table)).or_default();
+        if coverage.changes != changes && !complete.is_empty() {
+            return false;
+        }
+        coverage.last_complete = Some(complete);
+        true
     }
 
     /// The process registered last under `executor_id`; empty when it sent none.
@@ -1572,6 +1597,27 @@ impl ExecutorRegistry {
         discovered: bool,
         shared: bool,
     ) -> DataFusionResult<PartitionProviders> {
+        loop {
+            let (routed, changes) = self.route_partitions(table, schema, discovered, shared)?;
+            let recorded = routed
+                .complete
+                .is_none_or(|complete| self.record_complete(table, changes, complete));
+            if recorded {
+                return Ok(routed.providers);
+            }
+        }
+    }
+
+    /// Resolves as [`Self::resolve_accelerated_partitions`] without recording
+    /// the complete set it found. Returns also how often what is loaded had
+    /// changed when it read it.
+    fn route_partitions(
+        &self,
+        table: &TableReference,
+        schema: &SchemaRef,
+        discovered: bool,
+        shared: bool,
+    ) -> DataFusionResult<(Routed, u64)> {
         let (Ok(connections), Ok(flight_sql_clients)) = (
             self.connections.try_read(),
             self.flight_sql_clients.try_read(),
@@ -1593,29 +1639,24 @@ impl ExecutorRegistry {
                 })
                 .collect()
         };
-        let key = normalized_table_name(table);
-        let routed = {
-            let coverage = self.coverage.read();
-            let gate = LoadGate {
-                coverage: coverage.get(&key),
-                current: &current,
-                discovered,
-                shared,
-            };
-            get_partitions_from_store(
-                &self.accelerations_partition_store,
-                &executors,
-                table,
-                schema,
-                &executor_statistics,
-                self.node_id.as_deref(),
-                Some(&gate),
-            )?
+        let coverage = self.coverage.read();
+        let coverage = coverage.get(&normalized_table_name(table));
+        let gate = LoadGate {
+            coverage,
+            current: &current,
+            discovered,
+            shared,
         };
-        if let Some(complete) = routed.complete {
-            self.coverage.write().entry(key).or_default().last_complete = Some(complete);
-        }
-        Ok(routed.providers)
+        let routed = get_partitions_from_store(
+            &self.accelerations_partition_store,
+            &executors,
+            table,
+            schema,
+            &executor_statistics,
+            self.node_id.as_deref(),
+            Some(&gate),
+        )?;
+        Ok((routed, coverage.map_or(0, |coverage| coverage.changes)))
     }
 }
 
@@ -4112,6 +4153,8 @@ mod tests {
 
     /// A complete set read before discovery listed no partition is not one a
     /// later partition may be skipped against: the rows it held may be there.
+    /// That holds also when a partition loads before the query that found none
+    /// records so.
     #[tokio::test]
     async fn a_complete_set_from_before_an_empty_discovery_is_not_skipped_against() {
         let registry = make_registry().await;
@@ -4131,8 +4174,12 @@ mod tests {
             .apply_discovery(&table, &expressions, &[], &[bucket(0)])
             .await
             .expect("discover no partition");
-        registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([("executor-1".to_string(), loaded("", &[]))]),
+        );
+        let (routed, changes) = registry
+            .route_partitions(&table, &id_schema(), true, false)
             .expect("the empty listing resolves");
 
         store
@@ -4145,6 +4192,11 @@ mod tests {
                 .await
                 .expect("assign partition");
         }
+        let first = HashMap::from([("executor-1".to_string(), loaded("", &[0]))]);
+        registry.set_loaded_partitions(&table, first.clone());
+        let complete = routed.complete.expect("no partition is missing");
+        assert!(registry.record_complete(&table, changes, complete));
+        registry.set_loaded_partitions(&table, first);
         let error = registry
             .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("the new partition has not loaded");
@@ -4247,6 +4299,55 @@ mod tests {
             &table,
             HashMap::from([first.clone(), ("executor-2".to_string(), loaded("", &[1]))]),
         );
+        registry.set_loaded_partitions(&table, HashMap::from([first]));
+        let error = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect_err("the new partition was loaded and is lost");
+        assert!(
+            error
+                .to_string()
+                .contains("no ready executor serves 1 of its 2 partitions"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A query that read what is loaded before a report cannot record its set
+    /// after it: the reported partition stays one that later queries must read.
+    /// A report that changes nothing does not stop it.
+    #[tokio::test]
+    async fn a_partition_reported_while_a_query_routes_is_not_skipped() {
+        let registry = make_registry().await;
+        ready_executor(&registry, "executor-1", "").await;
+        ready_executor(&registry, "executor-2", "").await;
+        let table = seed_assigned(&registry, &["executor-1"]).await;
+        let first = ("executor-1".to_string(), loaded("", &[0]));
+        registry.set_loaded_partitions(&table, HashMap::from([first.clone()]));
+        registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect("the whole table is loaded");
+
+        let (routed, changes) = registry
+            .route_partitions(&table, &id_schema(), true, false)
+            .expect("the whole table is loaded");
+        let complete = routed.complete.expect("every partition is loaded");
+        registry.set_loaded_partitions(&table, HashMap::from([first.clone()]));
+        assert!(registry.record_complete(&table, changes, complete.clone()));
+
+        let store = registry.accelerations_partition_store();
+        store
+            .apply_discovery(&table, &["bucket(2, id)".to_string()], &[bucket(1)], &[])
+            .await
+            .expect("discover a partition");
+        store
+            .assign_partition(&table, &bucket(1), "executor-2")
+            .await
+            .expect("assign partition");
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([first.clone(), ("executor-2".to_string(), loaded("", &[1]))]),
+        );
+        assert!(!registry.record_complete(&table, changes, complete));
+
         registry.set_loaded_partitions(&table, HashMap::from([first]));
         let error = registry
             .resolve_accelerated_partitions(&table, &id_schema(), true, false)
