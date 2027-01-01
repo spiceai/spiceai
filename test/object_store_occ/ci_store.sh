@@ -323,9 +323,9 @@ create_bucket() {
 }
 
 start_spiceio() {
-  # Conditional writes need spiceio's strict prefixes (spiceai/spiceio#50),
-  # which no spiceio release carries yet, so this builds the commit that added them.
-  interruptible cargo install --locked --git https://github.com/spiceai/spiceio --rev 35977eac95098f348bb93bde6fc7beb498725a04 \
+  # Conditional writes need spiceio's strict prefixes (spiceai/spiceio#50), which
+  # v0.12.0 is the first release to carry. This builds that release's commit.
+  interruptible cargo install --locked --git https://github.com/spiceai/spiceio --rev bd2b0aa0844b125c74d195925a1ccbfe41c6288e \
     --root "$dir/install" spiceio
   # spiceio refuses a conditional write outside a strict prefix. Write-back and
   # the machine-wide spill suit a cache; a WAL acknowledgement must mean the NAS

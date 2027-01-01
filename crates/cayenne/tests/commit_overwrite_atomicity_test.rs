@@ -802,6 +802,7 @@ fn manifest_rows(table_id: &str, snapshot_id: &str, files: &[&str]) -> Vec<Snaps
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         })
         .collect()
 }

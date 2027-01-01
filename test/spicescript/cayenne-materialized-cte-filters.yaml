@@ -1,0 +1,131 @@
+name: cayenne-materialized-cte-filters
+duration: 3s
+description: >
+  With `cte_materialization: auto`, a CTE whose references are all filtered runs
+  once, with those filters joined by OR. A filter may only move there if no
+  operator in between needs the rows it drops, such as an outer join, an
+  aggregate, a limit or a window, and only as a filter on the same columns.
+  Each query returns DuckDB's rows, and `EXPLAIN ANALYZE` runs.
+
+sources:
+  ref: { kind: duckdb }
+
+variants:
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-materialized-cte-filters
+  runtime:
+    query: { cte_materialization: auto }
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - { from: 'file:${instance.dir}/emp.parquet', name: emp }
+    - { from: 'file:${instance.dir}/link.parquet', name: link }
+    - { from: 'file:${instance.dir}/label.parquet', name: label }
+    - { from: 'file:${instance.dir}/num.parquet', name: num }
+
+defaults:
+  expect: { oracle: ref }
+
+steps:
+  - source-exec:
+      ref: |
+        CREATE TABLE emp AS SELECT * FROM (VALUES (1, NULL, false), (2, 1, true), (3, NULL, true), (4, 3, true), (5, 3, false), (6, 9, NULL)) t(id, manager_id, active);
+        CREATE TABLE link AS SELECT i AS src, i + 3 AS dst FROM range(1, 5) t(i);
+        CREATE TABLE label AS SELECT * FROM (VALUES (1, 'N/A'), (2, '42')) t(id, raw);
+        CREATE TABLE num AS SELECT i AS n FROM range(100000) t(i);
+        COPY emp TO '${instance.dir}/emp.parquet';
+        COPY link TO '${instance.dir}/link.parquet';
+        COPY label TO '${instance.dir}/label.parquet';
+        COPY num TO '${instance.dir}/num.parquet';
+  - start: {}
+  - query: &left-where |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT e.id FROM staff e LEFT JOIN staff m ON e.manager_id = m.id WHERE e.active AND m.id IS NULL
+  - explain: *left-where
+    contains: ['MaterializedCteExec: name=staff']
+  - explain: *left-where
+    analyze: true
+    contains: ['MaterializedCteExec: name=staff']
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT e.id, m.id AS mid FROM staff e LEFT JOIN staff m ON e.manager_id = m.id WHERE e.id > 1 AND (m.active OR m.id IS NULL)
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT e.id, m.id AS mid FROM staff e LEFT JOIN staff m ON e.manager_id = m.id AND e.active AND m.active
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT e.id FROM staff m RIGHT JOIN staff e ON e.manager_id = m.id WHERE e.active AND m.id IS NULL
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT e.id, m.id AS mid FROM staff e FULL JOIN staff m ON e.manager_id = m.id
+      WHERE (e.active OR e.id IS NULL) AND (m.active OR m.id IS NULL)
+  # No operator needs the dropped rows here, so the filters do move.
+  - query: &inner |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT e.id, m.id AS mid FROM staff e JOIN staff m ON e.manager_id = m.id WHERE e.id > 3 AND m.active
+  - explain: *inner
+    contains: ['MaterializedCteExec: name=staff', ' OR active@']
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT l.id, r.id AS rid FROM (SELECT count(*) AS id FROM staff) l CROSS JOIN (SELECT max(id) AS id FROM staff) r
+      WHERE l.id > 4 AND r.id > 4
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT l.id FROM (SELECT * FROM staff ORDER BY id LIMIT 3) l JOIN (SELECT * FROM staff ORDER BY id LIMIT 3) r ON l.id = r.id
+      WHERE l.id > 2 AND r.id > 2
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT l.id, l.n FROM (SELECT id, row_number() OVER (ORDER BY id) AS n FROM staff) l
+      JOIN (SELECT id, row_number() OVER (ORDER BY id) AS n FROM staff) r ON l.id = r.id
+      WHERE l.id > 2 AND r.id > 2
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT l.id FROM (SELECT manager_id AS id FROM staff) l JOIN (SELECT manager_id AS id FROM staff) r ON l.id = r.id
+      WHERE l.id = 1 AND r.id = 1
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp),
+           boss AS (SELECT id FROM staff)
+      SELECT e.id FROM staff e LEFT JOIN boss ON e.manager_id = boss.id WHERE e.active AND boss.id IS NULL
+  # A name that is used again below an alias is another relation.
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp),
+           boss AS (SELECT id FROM staff)
+      SELECT staff.id, boss.id AS boss_id FROM staff JOIN boss ON staff.manager_id = boss.id WHERE staff.active
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT * FROM (SELECT d.id, m.manager_id FROM staff d JOIN staff m ON d.manager_id = m.id WHERE m.active) d
+      WHERE d.manager_id IS NULL
+  - query: |
+      WITH staff AS (SELECT id, manager_id, active FROM emp)
+      SELECT e.id FROM staff e JOIN staff m ON e.manager_id = m.id
+      WHERE e.id > ANY (SELECT src + 1 FROM link WHERE link.src = e.manager_id) AND m.active
+  - query: |
+      WITH pair AS (SELECT src, dst FROM link)
+      SELECT id FROM emp WHERE EXISTS (SELECT 1 FROM pair WHERE pair.src = emp.id) AND NOT EXISTS (SELECT 1 FROM pair WHERE pair.dst = emp.id)
+  # The recursion reads the CTE too, and starts from a row that both filters drop.
+  - query: |
+      WITH RECURSIVE staff AS (SELECT id, manager_id, active FROM emp),
+           org(id) AS (SELECT id FROM staff WHERE manager_id IS NULL
+                       UNION ALL SELECT e.id FROM staff e JOIN org ON e.manager_id = org.id)
+      SELECT a.id FROM staff a JOIN staff b ON a.manager_id = b.manager_id JOIN org ON a.id = org.id
+      WHERE a.id = 5 AND b.id = 4
+  - query: |
+      WITH item AS (SELECT id, raw FROM label)
+      SELECT id FROM (SELECT id, raw FROM item WHERE id = 2) a WHERE CAST(a.raw AS BIGINT) > 0
+      UNION ALL SELECT id FROM item WHERE id = 1
+  - query: |
+      WITH item AS (SELECT id, raw FROM label)
+      SELECT id FROM (SELECT id, raw AS amount, 'text' AS kind FROM item) a WHERE a.kind = 'number' AND CAST(a.amount AS BIGINT) > 0
+      UNION ALL SELECT id FROM item WHERE id = 2
+  # Half of the rows pass. A second draw in the CTE leaves three in eight, as in
+  # DuckDB 1.4.
+  - query: &volatile |
+      WITH half AS (SELECT n, 0.5 AS p FROM num)
+      SELECT (SELECT count(*) FROM half l WHERE l.p > random()) BETWEEN 45000 AND 55000 AS l,
+             (SELECT count(*) FROM half r WHERE r.p > random()) BETWEEN 45000 AND 55000 AS r
+    expect: { rows: [['true', 'true']] }
+  - explain: *volatile
+    contains: ['MaterializedCteExec: name=half']

@@ -1,0 +1,105 @@
+name: object-native-otlp-full-text
+duration: 10s
+tags: []
+description: >
+  One instance with an object-native state location stores the OTLP/HTTP log
+  exports it takes in a keyless Cayenne file logs dataset that indexes `body`
+  for full-text search. It stages each batch of exports as Vortex data files,
+  builds the full-text index runs over those files when it stages them, and
+  commits the runs with the files. `text_search` then finds every
+  acknowledged record, each once, including during a delayed publication
+  and after replaying an acknowledged export from a killed writer.
+
+sources:
+  state: { kind: files }
+
+variants:
+  spiced:
+    env:
+      SPICED_LOG: 'info,runtime::otlp_staging=debug'
+      SPICE_TEST_STAGED_INGEST_HOOK: enabled
+      SPICE_TEST_STAGED_BATCH_PAUSE: 'before_publish:1:3'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-full-text
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      full_text_search:
+        enabled: true
+      columns:
+        - name: timestamp
+        - name: service_name
+        - name: severity_text
+        - name: body
+          full_text_search:
+            enabled: true
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+
+steps:
+  - start: {}
+  # Each record's body is `<variant>/exports/<export>/<record>`, so the term
+  # `exports` is in every acknowledged record and in no other row.
+  - background: { id: exports, otlp-logs: { exports: 3, records: 10 } }
+  - stop-background: exports
+  - query: SELECT count(*) AS n FROM otel_logs
+    protocols: [flight, http]
+    expect: { rows: [['30']] }
+  - assert-log: { contains: "Staged batch 1 of staged slice '[^']+' of dataset 'otel_logs', records 1 to [0-9]+ of its ingest log, as data files" }
+    eventually: 30s
+  - assert-log: { contains: "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish" }
+    eventually: 30s
+  # The first search after acknowledgement must include the held exports.
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM text_search(otel_logs, 'exports')
+    protocols: [flight, http]
+    expect: { rows: [['30', '30']] }
+  - background: { id: more, otlp-logs: { exports: 2, records: 5 } }
+  - stop-background: more
+  - &all_rows
+    query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    protocols: [flight, http]
+    expect: { rows: [['40', '40']] }
+  - query: SELECT count(*) AS n FROM text_search(otel_logs, 'more')
+    protocols: [flight, http]
+    expect: { rows: [['10']] }
+  # Establish a published prefix before the crash. The searches above
+  # must already have returned the complete result without waiting for it.
+  - wait-metric: { name: dataset_acceleration_commit_lag_ms, labels: { dataset: otel_logs }, below: 1, timeout: 30s }
+  - kill-spiced: {}
+  - start: { ready-timeout: 10s }
+  - *all_rows
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM text_search(otel_logs, 'exports OR more')
+    protocols: [flight, http]
+    expect: { rows: [['40', '40']] }
+  # The new process pauses its first batch again. Kill it with a synced
+  # export still in the log. The replay assertion proves we hit that window.
+  - background: { id: pending, otlp-logs: { exports: 1, records: 7 } }
+  - stop-background: pending
+  - kill-spiced: {}
+  - start: { ready-timeout: 10s }
+  - assert-log: { contains: "Replaying 1 acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log" }
+  - &replayed
+    query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    protocols: [flight, http]
+    expect: { rows: [['47', '47']] }
+  - &all_search
+    query: >
+      SELECT split_part(body, '/', 2) AS batch, count(*) AS n, count(DISTINCT body) AS distinct_bodies
+      FROM text_search(otel_logs, 'exports OR more OR pending') GROUP BY 1 ORDER BY 1
+    protocols: [flight, http]
+    expect: { rows: [[exports, '30', '30'], [more, '10', '10'], [pending, '7', '7']] }
+  - restart: {}
+  - *replayed
+  - *all_search

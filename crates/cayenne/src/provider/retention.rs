@@ -136,6 +136,22 @@ impl TimeRetentionFilterBuilder {
     /// three-valued logic, so the read path would permanently hide rows retention
     /// never reclaims — violating the documented contract that NULL-timestamp rows
     /// are retained (`crates/runtime/src/accelerated_table/retention.rs`).
+    ///
+    /// `read_schema` is the schema of the rows the filter is evaluated on, which can
+    /// hold a stored text column as another string type.
+    #[must_use]
+    pub fn keep_filter_for(&self, read_schema: &SchemaRef) -> Expr {
+        read_schema.field_with_name(&self.column_name).map_or_else(
+            |_| self.keep_filter(),
+            |field| {
+                let mut builder = self.clone();
+                builder.converter = builder.converter.with_text_read_as(field.data_type());
+                builder.keep_filter()
+            },
+        )
+    }
+
+    /// [`Self::keep_filter_for`] rows of the stored schema.
     #[must_use]
     pub fn keep_filter(&self) -> Expr {
         let cutoff_nanos = self.cutoff_nanos();
@@ -273,6 +289,33 @@ mod tests {
         assert!(
             matches!(err, Error::UnsupportedDataType { .. }),
             "expected UnsupportedDataType, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_unix_nanos_uint64_column() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "time_unix_nano",
+            DataType::UInt64,
+            false,
+        )]));
+
+        assert!(
+            TimeRetentionFilterBuilder::try_new("time_unix_nano", 60, &schema).is_err(),
+            "an integer column needs a unix scale"
+        );
+
+        let builder = TimeRetentionFilterBuilder::try_new_with_unix_scale(
+            "time_unix_nano",
+            60,
+            &schema,
+            Some(1),
+        )
+        .expect("UInt64 with unix_nanos scale should be supported");
+        let filter_str = format!("{}", builder.keep_filter());
+        assert!(
+            filter_str.contains("time_unix_nano >= UInt64("),
+            "keep filter should compare the raw column with a nanosecond literal: {filter_str}"
         );
     }
 

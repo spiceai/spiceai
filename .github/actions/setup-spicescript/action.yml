@@ -21,6 +21,12 @@ description: >-
   `id-token: write` (RustFS and Docker Hub use its GitHub OIDC token).
 
 inputs:
+  testoperator:
+    description: >-
+      Path to a testoperator binary that a job of this run built from the same commit.
+      Empty: download the one built for this commit, or build it.
+    required: false
+    default: ''
   minio-endpoint:
     description: 'vars.TEST_MINIO_ENDPOINT'
     required: true
@@ -38,7 +44,7 @@ inputs:
 outputs:
   path:
     description: 'Path to the testoperator binary; run scripts with its `script` subcommand'
-    value: ${{ steps.spicescript.outputs.path }}
+    value: ${{ steps.given.outputs.path || steps.spicescript.outputs.path }}
 
 runs:
   using: composite
@@ -59,8 +65,20 @@ runs:
         minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
         minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
+    # An artifact keeps no file modes, so the binary arrives without its execute bit.
+    - name: Use the given testoperator
+      id: given
+      if: inputs.testoperator != ''
+      shell: bash
+      env:
+        TESTOPERATOR: ${{ inputs.testoperator }}
+      run: |
+        chmod +x "$TESTOPERATOR"
+        echo "path=$TESTOPERATOR" >> "$GITHUB_OUTPUT"
+
     - name: Download testoperator
       id: spicescript
+      if: inputs.testoperator == ''
       uses: $/.github/actions/build-tool
       with:
         package: testoperator

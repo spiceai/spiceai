@@ -1,0 +1,186 @@
+name: object-native-replica-merges
+duration: 80s
+tags: []
+description: >
+  Two instances share one state location (`runtime.params.cayenne_vnext:
+  enabled`): A writes a keyed dataset from a Postgres change stream, and B
+  replicates it and merges files for A while the source inserts, updates and
+  deletes rows. B is killed while it holds a merge: A takes the merge back and
+  merges the files itself. Started again, B merges and A commits the results.
+  B merges for a dataset whose name needs quotes as well.
+  When B loses the location it says once for each dataset that A merges the
+  files. Both instances answer as the source does.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs, latency: 1ms }
+
+variants:
+  # Every change is a data file rather than a row in the dataset's log, so the
+  # dataset has files to merge within the run.
+  a:
+    env: { SPICED_LOG: 'info,cayenne=debug' }
+  # B reaches the location through a proxy, which a step cuts.
+  b:
+    env: { SPICED_LOG: 'info,cayenne=debug' }
+    spicepod:
+      runtime: { state: { params: { s3_endpoint: '${sources.lake.endpoint}' } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-replica-merges
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: o_id
+        params:
+          cayenne_cdc_mem_tier_min_flush_bytes: '0'
+          cayenne_inline_flush_max_segments: '1'
+    - from: postgres:public.quoted
+      name: '"Quoted"'
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        params:
+          cayenne_cdc_mem_tier_min_flush_bytes: '0'
+          cayenne_inline_flush_max_segments: '1'
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (o_id bigint PRIMARY KEY, o_status char(1), o_total numeric(15, 2));
+        INSERT INTO orders SELECT i, 'O', i * 1.25 FROM generate_series(1, 1000) AS i;
+        CREATE TABLE quoted (id bigint PRIMARY KEY, v bigint);
+        INSERT INTO quoted SELECT i, i FROM generate_series(1, 100) AS i;
+    only: a
+  - start: {}
+    only: a
+  - query: SELECT count(*) AS n, sum(o_total) AS total FROM orders
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  - query: SELECT count(*) AS n, sum(o_total) AS total FROM orders
+    eventually: 60s
+    only: b
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+
+  # B loses the location, so the first merge A hands it stays with B while B
+  # tries to read the head, and B is killed holding it. Each round adds rows,
+  # changes rows of earlier rounds and deletes some, so the merged files hold
+  # rows that later changes replaced.
+  - source-exec: { lake: proxy-disable }
+    only: b
+  - background:
+      id: churn_cut
+      source-exec:
+        src: |
+          INSERT INTO orders SELECT 10000 + ${round} * 20 + i, 'N', i FROM generate_series(1, 20) AS i;
+          UPDATE orders SET o_status = 'U', o_total = o_total + 1 WHERE o_id % 13 = ${round} % 13;
+          DELETE FROM orders WHERE o_id % 101 = ${round} % 101;
+      every: 250ms
+    only: a
+  - assert-log: { contains: "Handed out a protected-snapshot merge to another instance" }
+    eventually: 60s
+    only: a
+  - kill-spiced: {}
+    only: b
+  - mark-metrics: killed
+    only: a
+  # A takes the merge back, and merges the files itself.
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: subset, outcome: expired, ran_on: replica }, increases: true, since: killed, timeout: 90s }
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: subset, outcome: committed, ran_on: writer }, increases: true, since: killed, timeout: 60s }
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: subset, outcome: committed, ran_on: replica }, absent: true, timeout: 1s }
+    only: a
+  - stop-background: { id: churn_cut }
+    only: a
+  - &same_rows
+    query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: a
+
+  # B is back, and merges for A.
+  - source-exec: { lake: proxy-enable }
+    only: b
+  - start: {}
+    only: b
+  - background:
+      id: churn
+      source-exec:
+        src: |
+          INSERT INTO orders SELECT 1000000 + ${round} * 20 + i, 'N', i FROM generate_series(1, 20) AS i;
+          UPDATE orders SET o_status = 'V', o_total = o_total + 1 WHERE o_id % 13 = ${round} % 13;
+          DELETE FROM orders WHERE o_id % 103 = ${round} % 103;
+          INSERT INTO quoted SELECT 1000 + ${round} * 10 + i, i FROM generate_series(1, 10) AS i;
+          UPDATE quoted SET v = v + 1 WHERE id % 13 = ${round} % 13;
+      every: 250ms
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: subset, outcome: committed, ran_on: replica }, above: 2, timeout: 90s }
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: Quoted, kind: subset, outcome: committed, ran_on: replica }, above: 0, timeout: 90s }
+    only: a
+  - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: orders, kind: subset, ran_on: replica }, above: 2, timeout: 10s }
+    only: b
+  - assert-log:
+      contains: "Dataset 'orders' \\(cayenne\\) now has its files merged by other instances, and this instance commits the merged files\\."
+    only: a
+
+  - stop-background: { id: churn }
+    only: a
+  - <<: *same_rows
+    only: [a, b]
+  - query: SELECT id, v FROM "Quoted" ORDER BY id
+    oracle-sql: SELECT id, v FROM quoted ORDER BY id
+    eventually: 60s
+
+  # B says once for each dataset that it cannot merge, and A's writes go on.
+  - background:
+      id: churn_warn
+      source-exec: { src: "INSERT INTO orders SELECT 2000000 + ${round} * 20 + i, 'W', i FROM generate_series(1, 20) AS i" }
+      every: 250ms
+    only: a
+  - source-exec: { lake: proxy-disable }
+    only: b
+  - assert-log:
+      contains: "Dataset 'orders' \\(cayenne\\) could not merge files for instance '[^']+', so that instance merges the files it did not get back\\. Queries and writes are not affected\\. Cause: "
+    eventually: 60s
+    only: b
+  - stop-background: { id: churn_warn }
+    only: a
+  - *same_rows
+  - assert-log:
+      count: { "Dataset 'orders' \\(cayenne\\) could not merge files for instance": 1, "Dataset 'Quoted' \\(cayenne\\) could not merge files for instance": '<=1' }
+    only: b

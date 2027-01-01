@@ -131,7 +131,7 @@ class PinnedToolsTest(unittest.TestCase):
         s = step(action, name)
         action_path = self.tmp / ".github" / "actions" / action
         action_path.mkdir(parents=True, exist_ok=True)
-        base = {k: v for k, v in os.environ.items() if not k.startswith(("CI_", "ACTIONS_ID_TOKEN", "RUNNER_", "GITHUB_"))}
+        base = {k: v for k, v in os.environ.items() if not k.startswith(("CI_", "ACTIONS_ID_TOKEN", "RUNNER_", "GITHUB_", "SCCACHE_"))}
         base.update(
             {
                 "PATH": f"{self.planted}:{os.environ['PATH']}",
@@ -148,7 +148,7 @@ class PinnedToolsTest(unittest.TestCase):
         for key, value in (s.get("env") or {}).items():
             base[key] = "" if "${{" in str(value) else str(value)
         base.update(env or {})
-        script = s["run"]
+        script = s["run"].replace("/usr/sbin/pkgutil", str(self.planted / "pkgutil"))
         self.assertNotIn("${{", script)
         return subprocess.run(["bash", "-e", "-c", script], env=base, capture_output=True, text=True, timeout=120)
 
@@ -207,6 +207,65 @@ class PinnedToolsTest(unittest.TestCase):
         self.assertEqual(self.calls(), ["pinned-mc alias set spice-minio http://store:9000 a b"])
         (bin_dir,) = self.path_dirs()
         self.assertTrue(bin_dir.is_relative_to(self.runner_temp), bin_dir)
+
+    def test_sccache_compile_defaults_preserve_job_settings(self):
+        step_name = "Set sccache environment variables"
+        job_env = self.tmp / "github_env"
+        # Every job gets the list of the variables that embed a path, unless it brings its own.
+        verbatim = "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,LLAMA_CPP_VOCABULARIES,PDFIUM_LIB_DIR,DEBUG_OUTPUT_DIR"
+        git_root = ["SCCACHE_BASEDIRS_GIT_ROOT=1", verbatim]
+        # On macOS the action strips the runner's work directory and caches proc macros itself.
+        mac = [f"SCCACHE_BASEDIRS={self.tmp}", verbatim, "SCCACHE_CACHE_PROC_MACROS=1"]
+        spiceio = {"RUNNER_OS": "macOS", "SPICEIO_ENDPOINT": "http://localhost:8333"}
+        incremental = ["SCCACHE_ALLOW_INCREMENTAL=cache"]
+        cases = [
+            ({}, git_root + incremental),
+            (spiceio, mac + incremental),
+            ({"RUNNER_OS": "macOS"}, mac + incremental),
+            # A job that kept the SpiceIO action's own defaults: nothing is written over them.
+            ({**spiceio, "SCCACHE_BASEDIRS_GIT_ROOT": "1", "SCCACHE_ALLOW_INCREMENTAL": "cache"}, mac),
+            ({**spiceio, "SCCACHE_BASEDIRS": "/checkout"}, mac[1:] + incremental),
+            ({**spiceio, "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS": "MY_PATH"}, [mac[0], mac[2]] + incremental),
+            ({"SCCACHE_BASEDIRS": "/checkout"}, [verbatim] + incremental),
+            ({"SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS": "MY_PATH"}, ["SCCACHE_BASEDIRS_GIT_ROOT=1"] + incremental),
+            # An empty list would protect nothing, whoever turned the stripping on.
+            ({"SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS": ""}, git_root + incremental),
+            ({"SCCACHE_BASEDIRS_GIT_ROOT": "1", "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS": ""}, [verbatim] + incremental),
+            ({**spiceio, "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS": ""}, mac + incremental),
+            ({"SCCACHE_ALLOW_INCREMENTAL": "1"}, git_root),
+            ({"SCCACHE_BASEDIRS_GIT_ROOT": "0", "SCCACHE_ALLOW_INCREMENTAL": ""}, [verbatim]),
+        ]
+        for settings, expected in cases:
+            with self.subTest(settings=settings):
+                job_env.write_text("")
+                r = self.run_step("setup-sccache", step_name, settings)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                lines = job_env.read_text().splitlines()
+                self.assertIn("SCCACHE_SETUP=true", lines)
+                knobs = ("SCCACHE_BASEDIRS", "SCCACHE_ALLOW_INCREMENTAL=", "SCCACHE_CACHE_PROC_MACROS=", "CARGO_INCREMENTAL=")
+                self.assertEqual([line for line in lines if line.startswith(knobs)], expected)
+
+    def test_spiceio_cache_steps_leave_the_compile_defaults_to_setup_sccache(self):
+        # The SpiceIO action would add its Git-root default before setup-sccache picks the macOS base directory.
+        import yaml
+
+        cache_steps = []
+        for definition in sorted((ROOT / ".github").glob("**/*.y*ml")):
+            document = yaml.safe_load(definition.read_text())
+            if not isinstance(document, dict):
+                continue
+            jobs = document.get("jobs") if isinstance(document.get("jobs"), dict) else {}
+            owners = [owner for owner in [*jobs.values(), document.get("runs")] if isinstance(owner, dict)]
+            for owner in owners:
+                steps = owner.get("steps") if isinstance(owner.get("steps"), list) else []
+                for step in (step for step in steps if isinstance(step, dict)):
+                    settings = step.get("with") if isinstance(step.get("with"), dict) else {}
+                    if "spiceai/spiceio/.github/actions/setup@" in str(step.get("uses", "")) and "immutable-objects" in settings:
+                        cache_steps.append((definition.name, step.get("name"), settings))
+        self.assertTrue(cache_steps)
+        for name, step, settings in cache_steps:
+            with self.subTest(definition=name, step=step):
+                self.assertEqual(str(settings.get("sccache-defaults")).lower(), "false")
 
     def test_setup_sccache_wraps_rustc_only_in_its_pinned_sccache(self):
         archive = tar_gz_of({"sccache-v1/sccache": (recorder(self.log, "pinned-sccache"), 0o755)})
@@ -316,6 +375,29 @@ class PinnedToolsTest(unittest.TestCase):
             text = (ROOT / path).read_text()
             self.assertIn("uses: $/.github/actions/install-aws-cli", text, path)
             self.assertNotIn("aws/install", text, path)
+
+    def test_the_macos_aws_cli_is_expanded_into_a_private_job_directory(self):
+        # Exercise the install step with a local package reader on the Linux test runner.
+        self.serve("awscli-macos", b"verified package")
+        reader = self.planted / "pkgutil"
+        reader.write_text("""#!/bin/bash
+set -eu
+[[ "$1" == --expand-full && "$(cat "$2")" == "verified package" ]] || exit 1
+bin="$3/aws-cli.pkg/Payload/aws-cli"
+mkdir -p "$bin"
+printf '%s\n' '#!/bin/bash' 'echo "pinned-mac-aws $*" >> "$GITHUB_ENV"' > "$bin/aws"
+chmod +x "$bin/aws"
+""")
+        reader.chmod(0o755)
+        result = self.run_step("install-aws-cli", "Install the AWS CLI",
+                               {"FAKE_UNAME_S": "Darwin", "FAKE_UNAME_M": "arm64"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        executable = Path((self.tmp / "github_output").read_text().strip().removeprefix("executable="))
+        self.assertTrue(executable.is_relative_to(self.runner_temp))
+        self.assertEqual(executable.name, "aws")
+        self.assertTrue(os.access(executable, os.X_OK))
+        self.assertEqual((self.tmp / "github_env").read_text().strip(), "pinned-mac-aws --version")
+        self.assertEqual((self.tmp / "github_path").read_text(), "")
 
     def test_gh_is_the_pinned_one_on_linux_and_macos(self):
         for system, machine, target in (("Linux", "x86_64", "linux_amd64.tar.gz"), ("Darwin", "arm64", "macOS_arm64.zip")):

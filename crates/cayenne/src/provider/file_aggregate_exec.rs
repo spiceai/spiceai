@@ -20,8 +20,8 @@ limitations under the License.
 //! [`CayenneFileAggregateExec`] wraps a partial `AggregateExec` over a Cayenne
 //! scan. The first partition to start decides, from the table's admission
 //! state alone, whether the run consults the cache at all: only from the
-//! second run of the plan's shape, or its first when the shape says a file's
-//! state is small, and only until one of the shape's files held a state too
+//! second run of the plan's shape, or its first for small states or an
+//! admitted window count, and only until one of the shape's files held a state too
 //! large to keep (see [`super::file_aggregate_cache`]). A run
 //! that does not consult it executes the wrapped aggregate directly, as if it
 //! were not wrapped, so a one-off query of any other shape pays
@@ -46,6 +46,7 @@ limitations under the License.
 //! the run does not recognize, and a run that finds nothing to take from or
 //! put into the cache, execute the wrapped aggregate unchanged.
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::pin::Pin;
@@ -58,7 +59,7 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::logical_expr::{Operator, Volatility};
-use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, GroupClusteringMode};
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -68,9 +69,9 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
-    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
-    InputOrderMode, Partitioning, PlanProperties, ReplaceChildrenOptions,
-    SendableRecordBatchStream, StatisticsArgs, StatisticsContext,
+    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, StatisticsArgs,
+    StatisticsContext,
 };
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DataFusionError, Result, Statistics};
@@ -80,7 +81,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion_physical_expr::expressions::{BinaryExpr, Literal};
+use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef, ScalarFunctionExpr};
@@ -231,8 +232,23 @@ impl Admission {
                     column,
                     total,
                 });
-        let shape = ShapeKey::new(Arc::clone(&matched.plan), fixed)
+        let window = matched
+            .window_group
+            .as_ref()
+            .filter(|_| !ranges.is_empty())
+            .and_then(|group| {
+                super::file_aggregate_cache::window::Window::new(
+                    matched.config.file_schema(),
+                    match group {
+                        WindowGroup::Total => None,
+                        WindowGroup::By(name) => Some(name.as_str()),
+                    },
+                    &fixed,
+                )
+            });
+        let mut shape = ShapeKey::new(Arc::clone(&matched.plan), fixed)
             .with_state(matched.state.small, row_count);
+        shape.window = window;
         Some(Self {
             cache: Arc::clone(&matched.cache),
             shape: Arc::new(shape),
@@ -567,8 +583,15 @@ impl Stream for QueueStream {
     }
 }
 
+enum WindowGroup {
+    Total,
+    By(String),
+}
+
 /// What a run needs from the plan beneath a partial aggregate it can cache.
 struct Matched {
+    /// Eligible COUNT(*) and its one group, or no group for a total.
+    window_group: Option<WindowGroup>,
     cache: Arc<FileAggregateCache>,
     /// Whether the table's files are read over a network.
     remote_store: bool,
@@ -625,8 +648,10 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
         if let Some((config, source)) = vortex_scan(node) {
             let cache = cache?;
             let mut rows = None;
-            scan_parts(config, source, &shaping, &mut parts, &mut rows)?;
+            let columns = scan_parts(config, source, &shaping, &mut parts, &mut rows)?;
+            let window_group = window_group(aggregate, &shaping, &columns, config);
             return Some(Matched {
+                window_group,
                 remote_store,
                 cache,
                 scan: Arc::clone(node),
@@ -693,6 +718,57 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
     }
 }
 
+/// Only an unmodified grouping column and predicates on the file source.
+/// Any filter above the scan still needs the ordinary, query-specific state.
+fn window_group(
+    aggregate: &AggregateExec,
+    shaping: &[&Arc<dyn ExecutionPlan>],
+    columns: &ProjectionExprs,
+    config: &FileScanConfig,
+) -> Option<WindowGroup> {
+    let [function] = aggregate.aggr_expr() else {
+        return None;
+    };
+    if !counts_rows(function) || shaping.iter().any(|node| !node.is::<ProjectionExec>()) {
+        return None;
+    }
+    // Check the composed projection, including any expression pushed into
+    // Vortex. Low-cardinality string grouping keys can be dictionary encoded.
+    // Only a lossless change of representation preserves the stored groups.
+    let schema = config.file_schema();
+    for projected in columns.iter() {
+        let expr = if let Some(cast) = projected.expr.downcast_ref::<CastExpr>() {
+            let DataType::Dictionary(key, value) = cast.cast_type() else {
+                return None;
+            };
+            if **key != DataType::UInt32
+                || !matches!(**value, DataType::Utf8 | DataType::Utf8View)
+                || cast.expr().data_type(schema).ok()? != **value
+            {
+                return None;
+            }
+            cast.expr()
+        } else {
+            &projected.expr
+        };
+        let column = expr.downcast_ref::<Column>()?;
+        if column.name() != projected.alias
+            || schema.index_of(column.name()).ok()? != column.index()
+        {
+            return None;
+        }
+    }
+    match aggregate.group_expr().expr() {
+        [] => Some(WindowGroup::Total),
+        [(expr, _)] => {
+            let group = expr.downcast_ref::<Column>()?;
+            let projected = columns.as_ref().get(group.index())?;
+            (projected.alias == group.name()).then(|| WindowGroup::By(projected.alias.clone()))
+        }
+        _ => None,
+    }
+}
+
 /// The canonical form of a partial aggregate, or `None` when its states
 /// cannot be cached: not a plain partial, a limit, a dynamic filter, a
 /// `FILTER` clause, grouping sets, an ordered input, a function outside
@@ -705,7 +781,7 @@ fn aggregate_parts(aggregate: &AggregateExec, parts: &mut Vec<Part>) -> Option<S
         && plan.dynamic_expressions_produced().is_empty()
         && aggregate.filter_expr().iter().all(Option::is_none)
         && !aggregate.group_expr().has_grouping_set()
-        && matches!(aggregate.input_order_mode(), InputOrderMode::Linear)
+        && matches!(aggregate.group_clustering_mode(), GroupClusteringMode::None)
         && plan.output_ordering().is_none()
         && matches!(
             plan.output_partitioning(),
@@ -807,7 +883,7 @@ fn scan_parts(
     shaping: &[&Arc<dyn ExecutionPlan>],
     parts: &mut Vec<Part>,
     rows: &mut Option<Arc<[Part]>>,
-) -> Option<()> {
+) -> Option<ProjectionExprs> {
     if config.limit.is_some() || !config.table_partition_cols().is_empty() {
         return None;
     }
@@ -865,7 +941,7 @@ fn scan_parts(
     }
     projection_parts(&columns, parts)?;
     *rows = keyed.then(|| Arc::from(row_parts));
-    Some(())
+    Some(columns)
 }
 
 fn projection_parts(columns: &ProjectionExprs, parts: &mut Vec<Part>) -> Option<()> {
@@ -1272,7 +1348,7 @@ fn take_from_cache(
                 taken.insert(file.location.clone());
             }
             Lookup::Fill(fill) => misses.push((file, fill)),
-            Lookup::Busy => {}
+            Lookup::Scan => {}
         }
     }
 
@@ -1301,8 +1377,9 @@ fn take_from_cache(
         .resolved_scan_concurrency_reading(&matched.config, planned_reads)
         .max(in_flight);
     let mut fills: Vec<Item> = Vec::new();
+    let file_config = LazyCell::new(|| file_config(matched, concurrency));
     for (file, fill) in misses {
-        let Ok(plan) = file_plan(input, matched, &file.splits, concurrency) else {
+        let Ok(plan) = file_plan(input, matched, &file_config, &file.splits) else {
             continue;
         };
         if plan.schema() != schema {
@@ -1433,26 +1510,35 @@ fn splits_in_flight(matched: &Matched, context: &TaskContext, streams: usize) ->
     (share / split_bytes / streams.max(1)).min(SPLITS_IN_FLIGHT)
 }
 
-/// `input` with its file scan listing only `splits`, one per partition, and its
-/// in-memory rows left out: the plan that aggregates one file. Each split
-/// decodes `concurrency` ranges at once.
-fn file_plan(
-    input: &Arc<dyn ExecutionPlan>,
-    matched: &Matched,
-    splits: &[PartitionedFile],
-    concurrency: usize,
-) -> Result<Arc<dyn ExecutionPlan>> {
+/// The scan each file's own plan starts from (see [`file_plan`]): `matched`'s,
+/// decoding `concurrency` ranges of a split at once. It lists no files, because
+/// every file's plan copies it.
+fn file_config(matched: &Matched, concurrency: usize) -> FileScanConfig {
     let mut config = matched.config.clone();
-    config.file_groups = splits
-        .iter()
-        .map(|split| FileGroup::new(vec![split.clone()]))
-        .collect();
+    config.file_groups = Vec::new();
     config.file_source = Arc::new(
         matched
             .source
             .clone()
             .with_scan_concurrency(ScanConcurrency::Explicit(concurrency)),
     );
+    config
+}
+
+/// `input` with its file scan replaced by `file_config` listing only `splits`,
+/// one per partition, and its in-memory rows left out: the plan that aggregates
+/// one file.
+fn file_plan(
+    input: &Arc<dyn ExecutionPlan>,
+    matched: &Matched,
+    file_config: &FileScanConfig,
+    splits: &[PartitionedFile],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let mut config = file_config.clone();
+    config.file_groups = splits
+        .iter()
+        .map(|split| FileGroup::new(vec![split.clone()]))
+        .collect();
     let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
     let plan = replace_scan(input, &matched.scan, &scan, &matched.memory)?;
     // The file's own plan runs one partition per split, each taken by
@@ -1637,6 +1723,7 @@ mod tests {
             .expect("a Vortex source")
             .clone();
         Matched {
+            window_group: None,
             cache: Arc::default(),
             remote_store: false,
             scan,
@@ -1674,7 +1761,8 @@ mod tests {
         let input: Arc<dyn ExecutionPlan> = Arc::new(CayenneAccelerationExec::new(union));
         let matched = matched(scan, config, vec![memory]);
 
-        let plan = file_plan(&input, &matched, &[file], 8).expect("the file's plan");
+        let plan = file_plan(&input, &matched, &file_config(&matched, 8), &[file])
+            .expect("the file's plan");
 
         let scan = plan
             .downcast_ref::<CayenneAccelerationExec>()
@@ -1682,6 +1770,117 @@ mod tests {
         assert_eq!(scan.decode_fan_out(0), Some(8));
         assert_eq!(plan.output_partitioning().partition_count(), 1);
     }
+
+    /// Counts, per thread, the bytes requested from the allocator, freed ones
+    /// included. A reallocation adds only its growth.
+    mod heap {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+        }
+
+        fn add(bytes: usize) {
+            // `try_with`: the allocator runs while thread-locals are torn down.
+            let _ = ALLOCATED.try_with(|allocated| allocated.set(allocated.get() + bytes));
+        }
+
+        pub(super) fn allocated() -> usize {
+            ALLOCATED.with(Cell::get)
+        }
+
+        struct Counting;
+
+        // SAFETY: delegates every call to `System` and only adds bookkeeping.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                add(layout.size());
+                // SAFETY: forwarded unchanged.
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                // SAFETY: forwarded unchanged.
+                unsafe { System.dealloc(ptr, layout) }
+            }
+
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                add(layout.size());
+                // SAFETY: forwarded unchanged.
+                unsafe { System.alloc_zeroed(layout) }
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                add(new_size.saturating_sub(layout.size()));
+                // SAFETY: forwarded unchanged.
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+        }
+
+        #[global_allocator]
+        static GLOBAL: Counting = Counting;
+    }
+
+    /// Planning the fill of a file costs the same however many files the scan
+    /// lists: copying the list for each fill would cost files times files.
+    #[test]
+    fn planning_a_fill_does_not_copy_the_list_of_files() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let allocated = |files: usize, fills: usize| {
+            let source = VortexSource::new(
+                TableSchema::from(Arc::clone(&schema)),
+                crate::provider::delta_encoding::write_session(),
+            );
+            let group = (0..files)
+                .map(|file| PartitionedFile::new(format!("{file}.vortex"), 100))
+                .collect();
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                    .with_file_group(FileGroup::new(group))
+                    .build();
+            let input: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config.clone());
+            let matched = matched(Arc::clone(&input), config, vec![]);
+            let shape = Admission::of(&matched).expect("a shape").shape;
+            let tracked = matched
+                .cache
+                .consult(&shape, &schema, || None, &[], |_| false)
+                .expect("a small state is kept from the first run on");
+            let classified = Classified {
+                files: scan_files(&matched.config).expect("the files"),
+                plans: (0..files)
+                    .map(|file| {
+                        if file < fills {
+                            Plan::Cacheable {
+                                deletions: DeletedRows::Nothing,
+                            }
+                        } else {
+                            Plan::Ordinary { unproven: false }
+                        }
+                    })
+                    .collect(),
+            };
+            let context = TaskContext::default();
+
+            let before = heap::allocated();
+            let run = take_from_cache(&input, &matched, classified, &context, &tracked)
+                .expect("the run's plans")
+                .expect("files to fill");
+            let bytes = heap::allocated() - before;
+            assert_eq!(run.queue.lock().len(), fills);
+            bytes
+        };
+        let bytes_per_fill = |files| (allocated(files, 9) - allocated(files, 1)) / 8;
+
+        let (few, many) = (bytes_per_fill(30), bytes_per_fill(2_400));
+
+        assert!(
+            many < 2 * few,
+            "planning one fill allocates {few} bytes in a scan of 30 files and {many} in one of \
+             2,400"
+        );
+    }
+
     /// A pool that does not say how much it can hold.
     #[derive(Debug)]
     struct NoLimitKnown;

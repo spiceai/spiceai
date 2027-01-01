@@ -89,6 +89,47 @@ const SCHEDULER_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const OBSERVE_SCHEDULER_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEDULER_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
+const OBJECT_STORE_KEY_VERSION: u32 = 1;
+const STORE_VERSION_HEADER: &str = "x-spice-object-store-key-version";
+
+fn incompatible_store_version() -> tonic::Status {
+    tonic::Status::failed_precondition(
+        "Incompatible object-store key version. Run the same Spice release on all schedulers and executors.",
+    )
+}
+
+// A channel can reconnect to a different scheduler without reloading the
+// app. Check each reply before Ballista can decode and run the returned work.
+fn check_poll_response(
+    response: tonic::codegen::http::Response<tonic::body::Body>,
+) -> tonic::codegen::http::Response<tonic::body::Body> {
+    let headers = response.headers();
+    if !response.status().is_success()
+        || headers
+            .get("grpc-status")
+            .is_some_and(|status| status != "0")
+        || headers.get(STORE_VERSION_HEADER)
+            == Some(&tonic::codegen::http::HeaderValue::from(
+                OBJECT_STORE_KEY_VERSION,
+            ))
+    {
+        return response;
+    }
+    incompatible_store_version().into_http()
+}
+
+fn require_object_store_key_version(version: u32) -> crate::Result<()> {
+    if version != OBJECT_STORE_KEY_VERSION {
+        return Err(FailedToStartClusterExecutor {
+            source: format!(
+                "Scheduler object-store key version {version} does not match executor version {OBJECT_STORE_KEY_VERSION}. Run the same Spice release on all schedulers and executors before resuming object-store queries."
+            )
+            .into(),
+        });
+    }
+    Ok(())
+}
+
 /// Upper bound on retries when the scheduler returns `Unavailable` to
 /// `allocate_initial_partitions` (i.e. its `load_datasets()` hasn't finished
 /// registering all accelerated tables yet). At ~5s per attempt this gives a
@@ -467,7 +508,18 @@ fn spawn_scheduler_poll_loop(
             };
 
             backoff.reset();
-            let scheduler = SchedulerGrpcClient::new(scheduler_connection)
+            let poll_channel = tower::ServiceBuilder::new()
+                .map_request(
+                    |mut request: tonic::codegen::http::Request<tonic::body::Body>| {
+                        request
+                            .headers_mut()
+                            .insert(STORE_VERSION_HEADER, OBJECT_STORE_KEY_VERSION.into());
+                        request
+                    },
+                )
+                .map_response(check_poll_response)
+                .service(scheduler_connection);
+            let scheduler = SchedulerGrpcClient::new(poll_channel)
                 .max_encoding_message_size(usize::MAX)
                 .max_decoding_message_size(usize::MAX);
 
@@ -1605,6 +1657,7 @@ pub async fn initialize_cluster_executor(
     }
 
     let app_definition_request = GetAppDefinitionRequest {
+        object_store_key_version: OBJECT_STORE_KEY_VERSION,
         executor_id: executor_id.clone(),
     };
 
@@ -1616,6 +1669,7 @@ pub async fn initialize_cluster_executor(
         })?;
 
     let get_app_response = response.into_inner();
+    require_object_store_key_version(get_app_response.object_store_key_version)?;
     let app_json = get_app_response.app_json;
     let ddl_statements = get_app_response.ddl_statements;
     let ddl_version = get_app_response.ddl_version;
@@ -2740,9 +2794,22 @@ async fn executor_bind_app(
             .map(|state| state.location.clone()),
     );
     let secret_store_names: Vec<String> = app_def.secrets.iter().map(|s| s.name.clone()).collect();
-    *rt.app.write().await = Some(app_def);
-    rt.search_primary_keys.update(Arc::clone(&rt.app)).await;
-
+    // On a `file://` state location the executors keep their own copies on
+    // SQLite, so neither the object-native metastore's features nor the
+    // location's check apply to them.
+    let state = app_def
+        .runtime
+        .state
+        .clone()
+        .filter(crate::state_location::executors_share_location);
+    rt.set_cayenne_vnext(
+        state.is_some()
+            && app_def
+                .runtime
+                .params
+                .get(crate::builder::CAYENNE_VNEXT_PARAM)
+                .is_some_and(|value| value == "enabled"),
+    );
     // Create a cluster client for secrets. This channel outlives every secret
     // resolution on the executor, so it is the one that most needs the keepalive
     // settings the app's `cluster_grpc_*` params carry.
@@ -2759,6 +2826,17 @@ async fn executor_bind_app(
     let expander = Box::new(ClusterSecretExpanderImpl::new(secrets_cluster_client));
     *rt.secrets.write().await =
         Secrets::new_for_cluster_executor(expander, executor_id, secret_store_names);
+
+    // Datasets that keep state in `runtime.state.location` wait for its check,
+    // which reads the location through the secrets bound above.
+    // It is installed before the Spicepod is published, so no dataset a
+    // concurrent load builds from the Spicepod misses it.
+    if let Some(state) = &state {
+        crate::state_location::install_executor_check(rt, state);
+    }
+    *rt.app.write().await = Some(app_def);
+    rt.search_primary_keys.update(Arc::clone(&rt.app)).await;
+    rt.declare_location_state().await;
 
     // Published once the scheduler's secrets are bound, which the log exporter
     // resolves its header templates through, and before the components below
@@ -2956,7 +3034,7 @@ fn apply_distributed_execution_config(cfg: SessionConfig) -> SessionConfig {
 
     // These optimizations rely on shared mutable state within a single process and are
     // incorrect (or fatal) once a plan is split into stages that run in separate
-    // executor processes; `ballista_restricted_configuration` does not cover them.
+    // executor processes; `ballista_restricted_configuration` does not cover them all.
     {
         let opts = cfg.options_mut();
 
@@ -2964,8 +3042,8 @@ fn apply_distributed_execution_config(cfg: SessionConfig) -> SessionConfig {
         // runtime and pushes it into the probe-side scan via shared plan state; across
         // a stage boundary it can never be populated, and its serialized form carries
         // probe-side column indices that don't resolve against the receiving stage's
-        // schema. (TopK/aggregate dynamic filters stay enabled — they merely remain
-        // empty across stages rather than erroring.)
+        // schema. (TopK and aggregate dynamic filters are off too:
+        // `ballista_restricted_configuration` disables every dynamic filter.)
         opts.optimizer.enable_join_dynamic_filter_pushdown = false;
 
         // An uncorrelated scalar subquery is otherwise executed by a
@@ -2976,6 +3054,12 @@ fn apply_distributed_execution_config(cfg: SessionConfig) -> SessionConfig {
         // (DataFusion's documented escape hatch for distributed execution frameworks),
         // which distribute correctly.
         opts.optimizer.enable_physical_uncorrelated_scalar_subquery = false;
+
+        // Under memory pressure a nested loop join that emits unmatched left rows spills
+        // with state its partitions share. Each task polls one partition of its own copy,
+        // so the partitions never all finish and the join would hang; without the fallback
+        // it fails with a resource error instead.
+        opts.execution.enable_nlj_coordinated_fallback = false;
     }
 
     cfg
@@ -2987,6 +3071,44 @@ mod eager_merge_tests;
 #[cfg(test)]
 mod tests {
     use super::ClusterTlsConfig;
+
+    #[test]
+    fn executor_rejects_scheduler_without_scoped_object_store_keys() {
+        super::require_object_store_key_version(1)
+            .expect("matching scheduler key version must be accepted");
+        let error = super::require_object_store_key_version(0)
+            .expect_err("a scheduler without dataset-specific keys must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("Scheduler object-store key version 0")
+        );
+        let future = super::require_object_store_key_version(2)
+            .expect_err("an unknown scheduler key version must be rejected");
+        assert!(
+            future
+                .to_string()
+                .contains("Scheduler object-store key version 2")
+        );
+    }
+
+    #[test]
+    fn poll_rejects_unversioned_work_after_reconnect() {
+        use tonic::codegen::http::Response;
+        let legacy = super::check_poll_response(Response::new(tonic::body::Body::empty()));
+        assert_eq!(legacy.headers()["grpc-status"], "9");
+        let mut current = Response::new(tonic::body::Body::empty());
+        current.headers_mut().insert(
+            super::STORE_VERSION_HEADER,
+            super::OBJECT_STORE_KEY_VERSION.into(),
+        );
+        let accepted = super::check_poll_response(current);
+        assert_eq!(accepted.headers()[super::STORE_VERSION_HEADER], "1");
+        assert!(!accepted.headers().contains_key("grpc-status"));
+        let denied =
+            super::check_poll_response(tonic::Status::permission_denied("forbidden").into_http());
+        assert_eq!(denied.headers()["grpc-status"], "7");
+    }
 
     #[test]
     fn an_executor_joins_only_a_scheduler_with_its_retention() {
@@ -3360,6 +3482,7 @@ mod tests {
         // Single-process-only optimizations must be disabled for distributed execution.
         assert!(!opts.optimizer.enable_join_dynamic_filter_pushdown);
         assert!(!opts.optimizer.enable_physical_uncorrelated_scalar_subquery);
+        assert!(!opts.execution.enable_nlj_coordinated_fallback);
         // Ballista restricted configuration disables round-robin repartition.
         assert!(!opts.optimizer.enable_round_robin_repartition);
     }
@@ -3372,6 +3495,80 @@ mod tests {
                 .with_ballista_adaptive_query_planner(true),
         );
         assert!(!cfg.ballista_adaptive_query_planner_enabled());
+    }
+
+    /// While its scheduler is down, an executor warns of the first five polls that fail,
+    /// and logs the later ones at DEBUG.
+    #[test]
+    fn an_executor_warns_of_only_the_first_five_failed_polls() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use ballista_core::extension::SessionConfigExt;
+        use ballista_core::serde::BallistaCodec;
+        use ballista_core::serde::protobuf::ExecutorRegistration;
+        use ballista_core::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient;
+        use ballista_core::serde::scheduler::ExecutorSpecification;
+        use ballista_executor::{executor::Executor, health::ExecutorHealth};
+        use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&polls);
+        let scheduler = tower::service_fn(move |_: http::Request<tonic::body::Body>| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let down = tonic::Status::unavailable("the scheduler is down");
+            let down = down.into_http::<tonic::body::Body>();
+            std::future::ready(Ok::<_, std::convert::Infallible>(down))
+        });
+        let work_dir = TempDir::new().expect("dir");
+        let executor = Executor::new_basic(
+            ExecutorRegistration {
+                id: "executor-1".to_string(),
+                specification: Some(ExecutorSpecification::default().with_vcores(1).into()),
+                ..Default::default()
+            },
+            &work_dir.path().to_string_lossy(),
+            Arc::new(|_| Ok(Arc::default())),
+            Arc::new(::datafusion::prelude::SessionConfig::new_with_ballista),
+            1,
+        );
+        let poll_loop = ballista_executor::execution_loop::poll_loop(
+            SchedulerGrpcClient::new(scheduler),
+            Arc::new(executor),
+            BallistaCodec::<LogicalPlanNode, PhysicalPlanNode>::default(),
+            None,
+            None,
+            None,
+            ExecutorHealth::new(),
+        );
+
+        // Ballista logs through `log`. This connects `log` to `tracing`.
+        drop(tracing_subscriber::registry().set_default());
+        let lines = crate::tracing_util::lines_emitted_by(tracing::Level::DEBUG, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let ended = tokio::time::timeout(Duration::from_hours(1), poll_loop).await;
+                ended.expect_err("the executor goes on");
+            });
+        });
+        let polls = polls.load(Ordering::Relaxed);
+        assert!(polls > 10, "{polls} polls");
+        let mut failures = lines
+            .iter()
+            .filter(|line| line.contains("poll work loop failed"));
+        for attempt in 1..=polls {
+            let line = failures.next().expect("a line for each failed poll");
+            assert!(line.contains(&format!("(attempt {attempt})")), "{line}");
+            let level = if attempt <= 5 { " WARN " } else { "DEBUG " };
+            assert!(line.contains(level), "{line}");
+        }
+        assert_eq!(failures.next(), None);
     }
 
     fn create_signed_certificate(

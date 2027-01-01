@@ -32,10 +32,12 @@ use datafusion::physical_expr::{LexOrdering, OrderingRequirements, PhysicalSortE
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execute_stream;
 use datafusion::physical_plan::execution_plan::{
-    Boundedness, CardinalityEffect, EmissionType, InvariantLevel, check_default_invariants,
+    Boundedness, CardinalityEffect, EmissionType, InvariantLevel, LimitBehavior,
+    check_default_invariants,
 };
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     InputDistributionRequirements, Partitioning, PlanProperties, ReplaceChildrenOptions,
@@ -123,7 +125,9 @@ pub fn stream_plan(stream: SendableRecordBatchStream) -> Arc<dyn ExecutionPlan> 
 ///
 /// When `context`'s memory pool can give every partition of `input` a sort of
 /// its own (see [`max_sort_partitions`]), each partition is sorted by its own
-/// spilling `SortExec` and a `SortPreservingMergeExec` combines them. The merge
+/// spilling `SortExec` and a `SortPreservingMergeExec` combines them, under a
+/// bounded pool in memory reserved before the sorts start
+/// ([`ReservedMergeExec`]). The merge
 /// polls each input partition from its own task, so everything below it — each
 /// sort, and whatever `input` computes per partition — runs concurrently, not
 /// on the one task that drains the result. Otherwise the partitions are
@@ -202,6 +206,9 @@ pub fn sort_plan_by(
     if sorted.properties().output_partitioning().partition_count() <= 1 {
         return Ok(sorted);
     }
+    if !already_ordered && matches!(context.memory_pool().memory_limit(), MemoryLimit::Finite(_)) {
+        return Ok(Arc::new(ReservedMergeExec::new(ordering, sorted)));
+    }
     Ok(Arc::new(SortPreservingMergeExec::new(ordering, sorted)))
 }
 
@@ -231,6 +238,12 @@ pub const SORT_PARTITION_WORKING_BYTES: usize = 128 * 1024 * 1024;
 /// as a lone sort starved by them would.
 #[must_use]
 pub fn max_sort_partitions(context: &TaskContext) -> usize {
+    sort_partitions_beside(context, 0)
+}
+
+/// [`max_sort_partitions`], counting `own` bytes the sorts' own merge already
+/// holds in the pool as free.
+fn sort_partitions_beside(context: &TaskContext, own: usize) -> usize {
     let per_sort = context
         .session_config()
         .options()
@@ -239,7 +252,10 @@ pub fn max_sort_partitions(context: &TaskContext) -> usize {
         .saturating_add(SORT_PARTITION_WORKING_BYTES);
     let pool = context.memory_pool();
     match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => (limit.saturating_sub(pool.reserved()) / 2 / per_sort).max(1),
+        MemoryLimit::Finite(limit) => {
+            let held = pool.reserved().saturating_sub(own);
+            (limit.saturating_sub(held) / 2 / per_sort).max(1)
+        }
         MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
     }
 }
@@ -289,6 +305,13 @@ pub fn write_sort_bytes(context: &TaskContext) -> usize {
 /// spills past it.
 pub const MAX_MEASURED_WRITE_SORT_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Whether [`write_sort_bytes_for`] reserves room to sort all of a measured
+/// input of `input_bytes` in memory.
+#[must_use]
+pub fn write_sort_fits_in_memory(input_bytes: u64) -> bool {
+    input_bytes.saturating_mul(2) <= MAX_MEASURED_WRITE_SORT_BYTES
+}
+
 /// The memory a write's sort reserves when its input is known to hold
 /// `input_bytes` in memory: [`write_sort_bytes`] plus twice the input, since
 /// the sort charges each batch it buffers at its size plus its sliced size
@@ -299,8 +322,8 @@ pub const MAX_MEASURED_WRITE_SORT_BYTES: u64 = 512 * 1024 * 1024;
 #[must_use]
 pub fn write_sort_bytes_for(context: &TaskContext, input_bytes: Option<u64>) -> usize {
     let input = input_bytes
+        .filter(|bytes| write_sort_fits_in_memory(*bytes))
         .map(|bytes| bytes.saturating_mul(2))
-        .filter(|bytes| *bytes <= MAX_MEASURED_WRITE_SORT_BYTES)
         .map_or(0, |bytes| usize::try_from(bytes).unwrap_or(0));
     write_sort_bytes(context).saturating_add(input)
 }
@@ -347,11 +370,20 @@ struct ReservedState {
     ceiling: usize,
     /// The bytes held in the parent pool: the floor, or `used` past it.
     held: datafusion::execution::memory_pool::MemoryReservation,
+    /// Holds the bytes past the floor instead of `held`, and only what the
+    /// parent grants, whatever the ceiling. For an operation that cannot spill,
+    /// so the parent does not count them as spillable.
+    unspillable_excess: Option<datafusion::execution::memory_pool::MemoryReservation>,
 }
 
 impl ReservedState {
     /// Return to the parent what `used` no longer needs above the floor.
     fn release_excess(&mut self, floor: usize) {
+        if let Some(excess) = &self.unspillable_excess {
+            let keep = self.used.saturating_sub(floor);
+            excess.shrink(excess.size().saturating_sub(keep));
+            return;
+        }
         let keep = self.used.max(floor);
         if self.held.size() > keep {
             self.held.shrink(self.held.size() - keep);
@@ -384,8 +416,29 @@ impl ReservedMemoryPool {
                 used: 0,
                 ceiling: bytes,
                 held,
+                unspillable_excess: None,
             }),
         })
+    }
+
+    /// [`Self::try_new`] for an operation that cannot spill: past the floor it
+    /// takes only what `parent` grants, so it never takes `parent` past its limit.
+    /// The floor still comes from `parent`'s spillable share: it is taken before
+    /// it is needed, so it must not use up the headroom of consumers that need
+    /// memory now.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_new`].
+    fn try_new_within_parent(
+        parent: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        name: &str,
+        bytes: usize,
+    ) -> Result<Self> {
+        let pool = Self::try_new(parent, name, bytes)?;
+        pool.state.lock().unspillable_excess =
+            Some(datafusion::execution::memory_pool::MemoryConsumer::new(name).register(parent));
+        Ok(pool)
     }
 
     /// Let the pool's consumers hold up to `bytes`, if that is more than they
@@ -405,7 +458,13 @@ impl fmt::Display for ReservedMemoryPool {
             datafusion::execution::memory_pool::human_readable_size(state.used),
             datafusion::execution::memory_pool::human_readable_size(self.floor),
             datafusion::execution::memory_pool::human_readable_size(state.ceiling),
-            datafusion::execution::memory_pool::human_readable_size(state.held.size()),
+            datafusion::execution::memory_pool::human_readable_size(
+                state.held.size()
+                    + state.unspillable_excess.as_ref().map_or(
+                        0,
+                        datafusion::execution::memory_pool::MemoryReservation::size
+                    )
+            ),
         )
     }
 }
@@ -422,6 +481,11 @@ impl datafusion::execution::memory_pool::MemoryPool for ReservedMemoryPool {
     ) {
         let mut state = self.state.lock();
         state.used = state.used.saturating_add(additional);
+        if let Some(excess) = &state.unspillable_excess {
+            let past_floor = state.used.saturating_sub(self.floor);
+            excess.grow(past_floor.saturating_sub(excess.size()));
+            return;
+        }
         if state.used > state.held.size() {
             let extra = state.used - state.held.size();
             state.held.grow(extra);
@@ -455,6 +519,17 @@ impl datafusion::execution::memory_pool::MemoryPool for ReservedMemoryPool {
     ) -> Result<()> {
         let mut state = self.state.lock();
         let used = state.used.saturating_add(additional);
+        if let Some(excess) = &state.unspillable_excess {
+            let extra = used
+                .saturating_sub(self.floor)
+                .saturating_sub(excess.size());
+            // A parent past its limit refuses even a request for nothing.
+            if extra > 0 {
+                excess.try_grow(extra)?;
+            }
+            state.used = used;
+            return Ok(());
+        }
         if used > state.ceiling && reservation.size() > 0 {
             let available = state.ceiling.saturating_sub(state.used);
             drop(state);
@@ -485,6 +560,155 @@ impl datafusion::execution::memory_pool::MemoryPool for ReservedMemoryPool {
     /// The floor: what the pool guarantees, not what it may grow to.
     fn memory_limit(&self) -> MemoryLimit {
         MemoryLimit::Finite(self.floor)
+    }
+}
+
+/// `context` with `pool` as its memory pool.
+fn context_with_pool(
+    context: &TaskContext,
+    pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> Result<Arc<TaskContext>> {
+    let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::from_runtime_env(
+        &context.runtime_env(),
+    )
+    .with_memory_pool(pool)
+    .build_arc()?;
+    Ok(Arc::new(TaskContext::new(
+        context.task_id(),
+        context.session_id(),
+        context.session_config().clone(),
+        context.scalar_functions().clone(),
+        context.higher_order_functions().clone(),
+        context.aggregate_functions().clone(),
+        context.window_functions().clone(),
+        runtime,
+    )))
+}
+
+/// Merges the partitions its input sorts separately, in memory reserved before
+/// any of them starts: [`MERGE_RUN_WORKING_BYTES`] for each.
+///
+/// The merge cannot spill and needs little memory, but only once the sorts have
+/// read their input. By then other consumers of a shared pool can hold all of
+/// it, and a merge refused a few megabytes wastes the work of every sort. Past
+/// the reservation, the merge takes what the pool has free.
+///
+/// If the pool has filled since planning, so that [`max_sort_partitions`] no
+/// longer allows a sort for each partition, the input is sorted as one.
+#[derive(Debug)]
+struct ReservedMergeExec {
+    merge: SortPreservingMergeExec,
+}
+
+impl ReservedMergeExec {
+    fn new(ordering: LexOrdering, sorted: Arc<dyn ExecutionPlan>) -> Self {
+        Self {
+            merge: SortPreservingMergeExec::new(ordering, sorted),
+        }
+    }
+
+    fn reserve(&self, context: &TaskContext) -> Option<ReservedMemoryPool> {
+        let partitions = self
+            .merge
+            .input()
+            .properties()
+            .output_partitioning()
+            .partition_count();
+        if partitions > max_sort_partitions(context) {
+            return None;
+        }
+        let floor = partitions.saturating_mul(MERGE_RUN_WORKING_BYTES);
+        let pool =
+            ReservedMemoryPool::try_new_within_parent(context.memory_pool(), "SortMerge", floor)
+                .ok()?;
+        // Again, now that the memory is held: another rewrite may have taken some.
+        (partitions <= sort_partitions_beside(context, floor)).then_some(pool)
+    }
+}
+
+impl DisplayAs for ReservedMergeExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ReservedMergeExec: [{}]", self.merge.expr())
+    }
+}
+
+impl ExecutionPlan for ReservedMergeExec {
+    fn name(&self) -> &'static str {
+        "ReservedMergeExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.merge.properties()
+    }
+
+    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        self.merge.input_distribution_requirements()
+    }
+
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        self.merge.required_input_ordering()
+    }
+
+    /// False though it does: the optimizer would push a finer sort above this
+    /// plan below it, and the merge would then order rows by its own keys only.
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        self.merge.benefits_from_input_partitioning()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        self.merge.children()
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        self.merge.apply_expressions(f)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [sorted]: [Arc<dyn ExecutionPlan>; 1] = children.try_into().map_err(|_| {
+            DataFusionError::Internal("ReservedMergeExec takes one child".to_string())
+        })?;
+        Ok(Arc::new(Self::new(self.merge.expr().clone(), sorted)))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let (ordering, sorted) = (self.merge.expr(), self.merge.input());
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!(
+                "ReservedMergeExec has one partition, not {partition}"
+            )));
+        }
+        if sorted.properties().output_partitioning().partition_count() == 1 {
+            return sorted.execute(0, context);
+        }
+        let Some(pool) = self.reserve(&context) else {
+            tracing::debug!("Sorting data by {ordering} using one DataFusion SortExec instead");
+            let input = sorted
+                .downcast_ref::<SortExec>()
+                .filter(|sort| sort.fetch().is_none())
+                .map_or(sorted, SortExec::input);
+            let input = Arc::new(CoalescePartitionsExec::new(Arc::clone(input)));
+            return SortExec::new(ordering.clone(), input).execute(0, context);
+        };
+        // Only the merge runs in the reserved pool: the sorts keep the context's.
+        let runs = (0..sorted.properties().output_partitioning().partition_count())
+            .map(|run| Ok(stream_plan(sorted.execute(run, Arc::clone(&context))?)))
+            .collect::<Result<Vec<_>>>()?;
+        SortPreservingMergeExec::new(ordering.clone(), UnionExec::try_new(runs)?)
+            .execute(0, context_with_pool(&context, Arc::new(pool))?)
     }
 }
 
@@ -522,23 +746,8 @@ impl ReservedSort {
             });
         }
         let pool = Arc::new(ReservedMemoryPool::try_new(parent, name, bytes)?);
-        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::from_runtime_env(
-            &context.runtime_env(),
-        )
-        .with_memory_pool(Arc::clone(&pool) as _)
-        .build_arc()?;
-        let context = Arc::new(TaskContext::new(
-            context.task_id(),
-            context.session_id(),
-            context.session_config().clone(),
-            context.scalar_functions().clone(),
-            context.higher_order_functions().clone(),
-            context.aggregate_functions().clone(),
-            context.window_functions().clone(),
-            runtime,
-        ));
         Ok(Self {
-            context,
+            context: context_with_pool(context, Arc::clone(&pool) as _)?,
             pool: Some(pool),
         })
     }
@@ -898,6 +1107,10 @@ impl ExecutionPlan for StreamingExec {
 
     fn supports_limit_pushdown(&self) -> bool {
         false
+    }
+
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::Stops
     }
 
     fn with_fetch(&self, _limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
@@ -1600,6 +1813,30 @@ mod tests {
         assert_eq!(held, 0, "finishing the sort returns everything");
     }
 
+    /// A sort hands its runs to their merge with `transfer`, which must not charge
+    /// the parent for the same bytes twice.
+    #[test]
+    fn a_transfer_in_a_reserved_pool_takes_nothing_from_the_parent() {
+        use datafusion::execution::memory_pool::{
+            GreedyMemoryPool, MemoryConsumer, MemoryPool, PeakRecordingPool,
+        };
+
+        const MIB: usize = 1024 * 1024;
+        let recorded = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+            100 * MIB,
+        ))));
+        let parent: Arc<dyn MemoryPool> = Arc::clone(&recorded) as _;
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(ReservedMemoryPool::try_new(&parent, "WriteSort", 32 * MIB).expect("floor"));
+        let run = MemoryConsumer::new("run").register(&pool);
+        let merge = MemoryConsumer::new("merge").register(&pool);
+        run.try_grow(30 * MIB).expect("within the floor");
+
+        pool.transfer(&run, &merge, 8 * MIB);
+        assert_eq!(pool.reserved(), 30 * MIB, "a transfer keeps the total");
+        assert_eq!(recorded.max_reserved(), 32 * MIB, "only the floor is held");
+    }
+
     /// A reserved pool holds its floor in the parent while idle; between the
     /// floor and its ceiling it takes from the parent, past the parent's limit
     /// when the parent is full; past the ceiling it refuses a reservation that
@@ -1697,6 +1934,108 @@ mod tests {
 
         pool.transfer(&run, &merge, 40);
         assert_eq!((pool.reserved(), recording.peak_reserved()), (40, 40));
+    }
+
+    /// One partition needs no merge: it is returned in the order it has, which
+    /// can be by more columns than the merge's, also when the pool is full.
+    #[tokio::test]
+    async fn a_merge_of_one_partition_returns_it_as_it_is() {
+        use arrow::array::Int64Array;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use futures::TryStreamExt;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let column = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as _;
+        let rows = vec![column(vec![0, 0, 0]), column(vec![3, 1, 2])];
+        let batch = RecordBatch::try_new(Arc::clone(&schema), rows).expect("batch");
+        let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &[vec![batch]],
+            Arc::clone(&schema),
+            None,
+        )
+        .expect("source");
+        let ordering = |columns: &[&str]| {
+            let columns: Vec<String> = columns.iter().map(ToString::to_string).collect();
+            build_lex_ordering(&schema, &columns).expect("ordering")
+        };
+        let finer = Arc::new(SortExec::new(ordering(&["k", "v"]), input));
+        let plan = ReservedMergeExec::new(ordering(&["k"]), finer);
+
+        // Room for the sort, not for a merge's reservation.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let context = context_with_pool(&TaskContext::default(), pool).expect("context");
+        let mut config = context.session_config().clone();
+        config.options_mut().execution.sort_spill_reservation_bytes = 0;
+        let context = TaskContext::default()
+            .with_session_config(config)
+            .with_runtime(context.runtime_env());
+        let stream = plan.execute(0, Arc::new(context)).expect("plan executes");
+        let out: Vec<RecordBatch> = stream.try_collect().await.expect("stream succeeds");
+        let values: Vec<i64> = out
+            .iter()
+            .filter_map(|b| b.column(1).as_any().downcast_ref::<Int64Array>())
+            .flat_map(|v| v.values().to_vec())
+            .collect();
+        assert_eq!(values, [1, 2, 3]);
+    }
+
+    /// Sorting as one instead keeps a limit the separate sorts carry.
+    #[tokio::test]
+    async fn a_merge_that_sorts_as_one_keeps_its_sorts_limit() {
+        use arrow::array::Int64Array;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+        use futures::TryStreamExt;
+        const POOL: usize = 1024 * 1024 * 1024;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let batch = |keys: Vec<i64>| {
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(keys))])
+                .expect("batch")
+        };
+        let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &[vec![batch(vec![4, 1, 3])], vec![batch(vec![5, 2, 6])]],
+            Arc::clone(&schema),
+            None,
+        )
+        .expect("source");
+        let ordering = build_lex_ordering(&schema, &["k".to_string()]).expect("ordering");
+        for held_bytes in [0, POOL - 64 * 1024 * 1024] {
+            let sorted = SortExec::new(ordering.clone(), Arc::clone(&input) as _)
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(1));
+            let plan = ReservedMergeExec::new(ordering.clone(), Arc::new(sorted));
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL));
+            let context =
+                context_with_pool(&TaskContext::default(), Arc::clone(&pool)).expect("context");
+            let held = MemoryConsumer::new("held").register(&pool);
+            held.try_grow(held_bytes).expect("room to hold");
+            let stream = plan.execute(0, context).expect("plan executes");
+            assert_eq!(
+                pool.reserved() == held_bytes,
+                held_bytes > 0,
+                "which plan runs"
+            );
+            let out: Vec<RecordBatch> = stream.try_collect().await.expect("stream succeeds");
+            let keys: Vec<i64> = out
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("i64")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            // The sorts share a filter, so the second may drop its own row.
+            assert!(
+                keys == [1] || keys == [1, 2],
+                "{held_bytes} bytes held: {keys:?}"
+            );
+        }
     }
 
     /// A reservation the pool cannot grant fails with `ResourcesExhausted`

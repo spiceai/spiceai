@@ -222,6 +222,14 @@ pub fn query_outlived_files_message(dataset: &str, retention: std::time::Duratio
     )
 }
 
+/// The message of [`QueryReadError::SnapshotNotKept`].
+#[must_use]
+pub fn snapshot_not_kept_message(dataset: &str) -> String {
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): this instance's view of the dataset names data its storage no longer keeps, so the query stopped rather than return incomplete results. Rerun the query; if it fails again, restart this instance to reload the dataset."
+    )
+}
+
 /// Why a query of a dataset in the object-native location stopped before it
 /// read the dataset's state or files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +252,14 @@ pub enum QueryReadError {
         /// How long files stay in storage after a commit removes them.
         retention: std::time::Duration,
     },
+    /// The scan was to read a snapshot the dataset's state no longer keeps
+    /// (see [`snapshot_not_kept_message`]).
+    SnapshotNotKept {
+        /// The dataset queried.
+        dataset: String,
+        /// The snapshot the scan was to read.
+        snapshot_id: String,
+    },
 }
 
 impl Display for QueryReadError {
@@ -256,6 +272,9 @@ impl Display for QueryReadError {
             } => f.write_str(&location_unreachable_message(dataset, location, cause)),
             Self::OutlivedFiles { dataset, retention } => {
                 f.write_str(&query_outlived_files_message(dataset, *retention))
+            }
+            Self::SnapshotNotKept { dataset, .. } => {
+                f.write_str(&snapshot_not_kept_message(dataset))
             }
         }
     }
@@ -475,6 +494,22 @@ impl DatasetStorage {
     #[must_use]
     pub fn is_local(&self) -> bool {
         self.local_root.is_some()
+    }
+
+    /// The dataset's folder on this host, for a dataset in an object-native
+    /// location that is a local directory: the directory its data path and
+    /// its log are in. `None` for a location in a bucket or in memory, and
+    /// for a data path outside the location.
+    #[must_use]
+    pub fn local_dataset_folder(&self) -> Option<std::path::PathBuf> {
+        if !self.in_location {
+            return None;
+        }
+        let recorded = url::Url::parse(&self.table_path).ok()?;
+        if recorded.scheme() != "file" {
+            return None;
+        }
+        Some(recorded.to_file_path().ok()?.parent()?.to_path_buf())
     }
 
     /// The URL the store is registered under: `cayenne://<id>/`.
@@ -911,11 +946,27 @@ impl MultipartUpload for CreateOnlyUpload {
 }
 
 /// Whether an instance that does not write the dataset may create the object
-/// at `location`: a data file outside a staging directory, which a writer's
+/// at `location`: a data file outside a staging directory, or a full-text run
+/// over such files (`_fts_index/<index key>/<hash>.fts`), which a writer's
 /// commit can name. Nothing else, a deletion vector included, is written
 /// except by the writer.
 fn creatable_without_writing(location: &Path) -> bool {
     DataFileKind::of(location.as_ref()) == Some(DataFileKind::Data)
+        || is_full_text_run(location.as_ref())
+}
+
+fn is_full_text_run(location: &str) -> bool {
+    let mut segments = location.rsplit('/');
+    match (segments.next(), segments.next(), segments.next()) {
+        (Some(name), Some(index_key), Some(dir)) => {
+            dir == "_fts_index"
+                && crate::full_text_index::owns_index_key(index_key)
+                && std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension == "fts")
+        }
+        _ => false,
+    }
 }
 
 /// A write refused by the storage of a dataset in a replicated copy.
@@ -1425,6 +1476,25 @@ mod tests {
     use super::*;
     use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
+
+    #[test]
+    fn a_standby_creates_data_files_and_full_text_runs_only() {
+        let hash = "ab".repeat(32);
+        for (location, creatable) in [
+            ("d/data/t/a.vortex".to_string(), true),
+            (format!("d/data/t/_fts_index/fts-v1-k/{hash}.fts"), true),
+            (format!("d/data/t/_fts_index/other/{hash}.fts"), false),
+            (format!("d/data/t/{hash}.fts"), false),
+            ("d/data/t/_fts_index/fts-v1-k/a.arrow".to_string(), false),
+            ("d/data/t/deletions/a.arrow".to_string(), false),
+        ] {
+            assert_eq!(
+                creatable_without_writing(&Path::from(location.as_str())),
+                creatable,
+                "{location}"
+            );
+        }
+    }
 
     fn storage(table_path: &str, store: &Arc<dyn ObjectStore>) -> DatasetStorage {
         DatasetStorage::new(

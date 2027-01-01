@@ -143,13 +143,10 @@ pub(crate) async fn loaded_checkpoint_schema(dataset: &Dataset) -> Option<Schema
 /// engine keeps the wait-for-first-write behavior.
 pub(crate) fn registers_from_acceleration(
     acceleration: Option<&Acceleration>,
-    source: &dyn DataConnector,
+    source: &SinkConnector,
 ) -> bool {
     acceleration.is_some_and(|settings| settings.engine == Engine::Cayenne)
-        && source
-            .as_any()
-            .downcast_ref::<SinkConnector>()
-            .is_some_and(SinkConnector::has_known_schema)
+        && source.has_known_schema()
 }
 
 /// What the connector a dataset of `spec` loads with stores ([`SinkConnector::stores`]): the
@@ -326,8 +323,18 @@ impl DataConnectorFactory for SinkConnectorFactory {
                 ConnectorComponent::Catalog(_) => None,
             };
 
+            // The metrics store schema is fixed, so a deprecated `otlp_metrics: all` dataset
+            // with no checkpoint yet is registered at load and answers queries before its
+            // first export.
+            let stores_metrics = matches!(
+                &params.component,
+                ConnectorComponent::Dataset(spec) if sets_deprecated_metrics_param(spec)
+            );
             let mut connector = match checkpoint_schema {
                 Some(schema) => SinkConnector::with_known_schema(schema),
+                None if stores_metrics => SinkConnector::with_known_schema(Arc::clone(
+                    &crate::opentelemetry_store::METRICS_STORE_SCHEMA,
+                )),
                 None => SinkConnector::new(placeholder_schema()),
             };
             if let ConnectorComponent::Dataset(spec) = &params.component {
@@ -406,7 +413,7 @@ impl TableProvider for SinkConnector {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
