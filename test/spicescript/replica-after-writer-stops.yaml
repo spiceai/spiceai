@@ -1,0 +1,72 @@
+name: replica-after-writer-stops
+duration: 10s
+description: >
+  A writer stops cleanly right after its first load of a dataset. A read replica
+  that starts on a copy of its state location, with no writer running, must be
+  ready and serve every row.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs, shared: true }
+
+variants:
+  writer: {}
+  replica:
+    spicepod:
+      runtime: { state: { location: 's3://${sources.lake.shared_bucket}/copy' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: replica-after-writer-stops
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/writer
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  query-timeout: 5s
+
+steps:
+  # The writer stops as soon as it answers, within a second of its load.
+  - source-exec: { src: "CREATE TABLE items AS SELECT i AS id FROM generate_series(1, 1000) i" }
+    only: writer
+  - start: { ready: false }
+    only: writer
+  - query: &items SELECT count(*) AS n FROM items
+    expect: { rows: [['1000']] }
+    eventually: 30s
+    only: writer
+  - stop: {}
+    only: writer
+  # Everything the writer ever commits has arrived before the replica starts.
+  - source-exec: { lake: 'replicate writer copy' }
+    only: writer
+  - start: { ready: false }
+    only: replica
+  - assert-log:
+      count: { 'State location ''s3://shared/copy'' is a copy of ''s3://shared/writer'', so this instance is a read replica': 1 }
+    eventually: 5s
+    only: replica
+  - http: { path: /v1/ready, method: GET }
+    expect: { status: 200 }
+    eventually: 15s
+    only: replica
+  - query: *items
+    expect: { rows: [['1000']] }
+    only: replica
