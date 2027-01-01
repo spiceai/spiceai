@@ -1513,6 +1513,44 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
         );
     }
 
+    /// Nothing listens on the port, so a pool that accepts a certificate's text gets as far
+    /// as the connection, and one that takes the text for a path fails before it.
+    #[tokio::test]
+    async fn the_pool_accepts_an_inline_pem_sslrootcert() {
+        use datafusion_table_providers::sql::db_connection_pool::postgrespool::{
+            Error, PostgresConnectionPool,
+        };
+
+        let error_for = async |certificate: &str| {
+            let params = [
+                ("host", "127.0.0.1"),
+                // Normally unused, so the connection is refused at once.
+                ("port", "1"),
+                ("user", "spice"),
+                ("db", "myapp"),
+                ("sslmode", "verify-full"),
+                ("sslrootcert", certificate),
+            ]
+            .map(|(key, value)| (key.to_string(), SecretString::from(value)));
+            PostgresConnectionPool::new(params.into())
+                .await
+                .expect_err("nothing listens on the port")
+        };
+
+        for certificate in [TEST_CA_PEM, &TEST_CA_PEM.replace('\n', "\\n")] {
+            let error = error_for(certificate).await;
+            assert!(
+                matches!(error, Error::InvalidHostOrPortError { .. }),
+                "{error}"
+            );
+        }
+        let error = error_for("/no/such/ca.pem").await;
+        assert!(
+            matches!(error, Error::InvalidRootCertPathError { .. }),
+            "{error}"
+        );
+    }
+
     #[test]
     fn path_sslrootcert_reaches_replication_params_as_a_path() {
         let repl = replication_params_from_connector_params(

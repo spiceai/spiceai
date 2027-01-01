@@ -2155,10 +2155,13 @@ mod tests {
             not_like(root(), lit("%timeout%")),
         ];
         for (column, predicate) in predicates.iter().enumerate() {
-            let result = compressed
-                .clone()
-                .apply(predicate)?
-                .execute_arrow(None, &mut ctx)?;
+            let filtered = compressed.clone().apply(predicate)?;
+            // The value is child 0 of `LIKE`, the pattern child 1.
+            assert!(
+                ctx.execute_parent(&filtered, &compressed, 0)?.is_some(),
+                "the OnPair kernel declines {predicate}, so it decompresses every value"
+            );
+            let result = filtered.execute_arrow(None, &mut ctx)?;
             let result = result
                 .as_any()
                 .downcast_ref::<BooleanArray>()
@@ -2174,6 +2177,202 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    /// `IN` over an `FSST` string column runs on the compressed codes. Without the kernel the
+    /// answers stay right and every value is decompressed first, so the kernel must answer.
+    #[test]
+    fn in_list_on_fsst_strings_is_answered_by_the_kernel() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{Array as _, BooleanArray};
+        use vortex::array::VortexSessionExecute;
+        use vortex::compressor::{BtrBlocksCompressorBuilder, CompressionSessionExt};
+        use vortex::dtype::{DType, Nullability};
+        use vortex::expr::{list_contains, lit, root};
+        use vortex::scalar::Scalar;
+
+        const REPEATS: usize = 40;
+        // Each row with its answer to `IN ('https://spice.ai/docs/a', '', 'absent')`.
+        let rows = [
+            (Some("https://spice.ai/docs/a"), Some(true)),
+            (Some("https://spice.ai/docs/ab"), Some(false)),
+            (None, None),
+            (Some(""), Some(true)),
+            (Some("https://spice.ai/docs/"), Some(false)),
+        ];
+        let list = ["https://spice.ai/docs/a", "", "absent"];
+
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let raw = VarBinArray::from_iter(
+            std::iter::repeat_n(rows.iter().map(|(value, _)| *value), REPEATS).flatten(),
+            DType::Utf8(Nullability::Nullable),
+        )
+        .into_array();
+        let fsst_scheme = session
+            .compression()
+            .schemes()
+            .iter()
+            .copied()
+            .find(|scheme| scheme.scheme_name() == "vortex.string.fsst")
+            .ok_or_else(|| anyhow::anyhow!("the session registers no FSST scheme"))?;
+        let compressed = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(fsst_scheme)
+            .build()
+            .compress(&raw, &mut ctx)?;
+        assert_eq!(compressed.encoding_id().as_ref(), "vortex.fsst");
+
+        let list = Scalar::list(
+            std::sync::Arc::new(DType::Utf8(Nullability::NonNullable)),
+            list.map(|value| Scalar::utf8(value, Nullability::NonNullable))
+                .to_vec(),
+            Nullability::NonNullable,
+        );
+        let filtered = compressed
+            .clone()
+            .apply(&list_contains(lit(list), root()))?;
+        // The list is child 0 of `IN`, the value child 1.
+        assert!(
+            ctx.execute_parent(&filtered, &compressed, 1)?.is_some(),
+            "no FSST kernel answers IN, so it decompresses every value"
+        );
+        let result = filtered.execute_arrow(None, &mut ctx)?;
+        let result = result
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| anyhow::anyhow!("IN executes to BooleanArray"))?;
+        let expected: Vec<Option<bool>> =
+            std::iter::repeat_n(rows.iter().map(|(_, answer)| *answer), REPEATS)
+                .flatten()
+                .collect();
+        assert_eq!(result.iter().collect::<Vec<_>>(), expected);
+        Ok(())
+    }
+
+    /// Zones that lie between the values of an `IN` list of dates are pruned, not only those
+    /// outside its range. Without that they are read, and the rows are the same. A list of up to
+    /// 16 values is tested value by value and a longer one by the gaps between its values.
+    #[rstest]
+    #[case::gaps_of_a_long_list((0..10).chain(40_950..40_960).map(Some).collect())]
+    #[case::short_list_holding_a_null(vec![Some(0), None, Some(40_959)])]
+    #[tokio::test]
+    async fn an_in_list_prunes_the_zones_between_its_values(
+        #[case] days: Vec<Option<i32>>,
+    ) -> anyhow::Result<()> {
+        use vortex::array::arrays::PrimitiveArray;
+        use vortex::buffer::ByteBufferMut;
+        use vortex::dtype::{DType, Nullability};
+        use vortex::expr::{get_item, list_contains, lit, root};
+        use vortex::extension::datetime::{Date, TimeUnit};
+        use vortex::file::OpenOptionsSessionExt;
+        use vortex::mask::Mask;
+        use vortex::scalar::Scalar;
+        use vortex::temporal::arrays::TemporalArray;
+
+        // The rows a zone covers in the default write strategy.
+        const ZONE: usize = 8192;
+        // One row per day, so the last of the five zones ends at day 40,959.
+        let row_count = ZONE * 5;
+
+        let session = VortexSession::default();
+        let column = PrimitiveArray::from_iter(0..i32::try_from(row_count)?).into_array();
+        let table = StructArray::try_new(
+            ["day"].into(),
+            vec![TemporalArray::new_date(column, TimeUnit::Days).into_array()],
+            row_count,
+            Validity::NonNullable,
+        )?;
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut bytes, table.into_array().to_array_stream())
+            .await?;
+        let reader = session
+            .open_options()
+            .open_buffer(bytes.freeze())?
+            .layout_reader()?;
+
+        let date = DType::Extension(Date::new(TimeUnit::Days, Nullability::Nullable).erased());
+        let values = days
+            .into_iter()
+            .map(|day| Scalar::try_new(date.clone(), day.map(Into::into)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let list = Scalar::list(std::sync::Arc::new(date), values, Nullability::NonNullable);
+        let filter = list_contains(lit(list), get_item("day", root())).bind(reader.dtype())?;
+        let kept = reader
+            .pruning_evaluation(&(0..row_count as u64), &filter, Mask::new_true(row_count))?
+            .await?;
+        let expected = Mask::from_iter((0..row_count).map(|row| matches!(row / ZONE, 0 | 4)));
+        assert_eq!(kept.true_count(), expected.true_count(), "zones kept");
+        assert_eq!(kept, expected);
+        Ok(())
+    }
+
+    /// A scan registers the reads of a split only once its concurrency admits the split, so a
+    /// memory reservation sized per split in flight covers the reads.
+    #[tokio::test]
+    async fn a_scan_registers_reads_only_for_the_splits_it_admits() -> anyhow::Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use futures::StreamExt;
+        use vortex::array::VortexSessionExecute;
+        use vortex::array::arrays::{ChunkedArray, PrimitiveArray};
+        use vortex::buffer::ByteBufferMut;
+        use vortex::file::OpenOptionsSessionExt;
+        use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex::layout::scan::scan_builder::ScanBuilder;
+        use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
+
+        const SPLITS: usize = 16;
+        const CONCURRENCY: usize = 2;
+
+        struct CountingSource(Arc<dyn SegmentSource>, Arc<AtomicUsize>);
+        impl SegmentSource for CountingSource {
+            fn request(&self, id: SegmentId) -> SegmentFuture {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.request(id)
+            }
+        }
+
+        // One segment per chunk, and one split per chunk.
+        let session = VortexSession::default();
+        let chunks = ChunkedArray::from_iter(
+            (0..SPLITS as i64).map(|i| PrimitiveArray::from_iter([i, i + 100]).into_array()),
+        );
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_strategy(Arc::new(ChunkedLayoutStrategy::new(
+                FlatLayoutStrategy::default(),
+            )))
+            .write(&mut bytes, chunks.into_array().to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(bytes.freeze())?;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let source = CountingSource(file.segment_source(), Arc::clone(&reads));
+        let reader = file.with_segment_source(Arc::new(source)).layout_reader()?;
+
+        let mut ctx = session.create_execution_ctx();
+        let mut scan = ScanBuilder::new(session, reader)
+            .with_absolute_concurrency(CONCURRENCY)
+            .into_stream()?;
+        let mut splits = Vec::new();
+        while let Some(split) = scan.next().await {
+            let split = split?.execute::<PrimitiveArray>(&mut ctx)?;
+            splits.push(split.as_slice::<i64>().to_vec());
+            let yielded = splits.len();
+            let registered = reads.load(Ordering::SeqCst);
+            assert!(
+                registered <= yielded + CONCURRENCY,
+                "{registered} splits' reads are registered after {yielded} splits of a scan \
+                 limited to {CONCURRENCY}"
+            );
+        }
+        let written: Vec<_> = (0..SPLITS as i64).map(|i| vec![i, i + 100]).collect();
+        assert_eq!(splits, written);
+        assert_eq!(reads.load(Ordering::SeqCst), SPLITS);
         Ok(())
     }
 }

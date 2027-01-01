@@ -1250,9 +1250,12 @@ mod tests {
         assert_eq!(read_file(full_file, &batch).await, batch);
     }
 
+    /// The rows and the Tokio task of a search.
+    type StringSearch = (usize, Option<tokio::task::Id>);
+
     /// String-column searches of the array itself (not of a sample) seen by
     /// [`StringSearchCounter`].
-    static STRING_SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STRING_SEARCHES: std::sync::Mutex<Vec<StringSearch>> = std::sync::Mutex::new(Vec::new());
 
     /// A scheme that never wins and counts how often a write searches a string column.
     #[derive(Debug)]
@@ -1273,12 +1276,15 @@ mod tests {
 
         fn expected_compression_ratio(
             &self,
-            _data: &vortex_btrblocks::ArrayAndStats,
+            data: &vortex_btrblocks::ArrayAndStats,
             compress_ctx: vortex_btrblocks::CompressorContext,
             _exec_ctx: &mut ExecutionCtx,
         ) -> vortex_compressor::scheme::CompressionEstimate {
             if !compress_ctx.is_sample() {
-                STRING_SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                STRING_SEARCHES
+                    .lock()
+                    .expect("no search panicked")
+                    .push((data.array().len(), tokio::task::try_id()));
             }
             vortex_compressor::scheme::CompressionEstimate::Verdict(
                 vortex_compressor::scheme::EstimateVerdict::Skip,
@@ -1296,12 +1302,12 @@ mod tests {
     }
 
     /// Writes `batch` with the full tier plus [`StringSearchCounter`], with or without plan reuse,
-    /// and returns the file and how many times its string column was searched. The count is shared
-    /// by every write of the process, so one such write runs at a time.
+    /// and returns the file and the searches of its string column. The list is shared by every
+    /// write of the process, so one such write runs at a time.
     async fn write_counting_string_searches(
         batch: &arrow::array::RecordBatch,
         plan_reuse: bool,
-    ) -> (vortex::buffer::ByteBuffer, usize) {
+    ) -> (vortex::buffer::ByteBuffer, Vec<StringSearch>) {
         static ONE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
         let _one_write = ONE_WRITE.lock().await;
@@ -1312,9 +1318,9 @@ mod tests {
         if !plan_reuse {
             strategy = strategy.with_plan_reuse(None);
         }
-        let before = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed);
+        STRING_SEARCHES.lock().expect("no search panicked").clear();
         let (file, _) = write_file(Some(strategy), batch).await;
-        let searches = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        let searches = std::mem::take(&mut *STRING_SEARCHES.lock().expect("no search panicked"));
         (file, searches)
     }
 
@@ -1332,6 +1338,7 @@ mod tests {
 
         let (file_without_reuse, searches_without_reuse) =
             write_counting_string_searches(&batch, false).await;
+        let searches_without_reuse = searches_without_reuse.len();
         assert!(
             searches_without_reuse >= blocks,
             "without plan reuse {blocks} data blocks of one string column were searched only \
@@ -1339,6 +1346,7 @@ mod tests {
         );
         let (file_with_reuse, searches_with_reuse) =
             write_counting_string_searches(&batch, true).await;
+        let searches_with_reuse = searches_with_reuse.len();
         assert!(
             searches_with_reuse <= blocks / 2,
             "{blocks} data blocks of one string column searched {searches_with_reuse} times"
@@ -1383,10 +1391,24 @@ mod tests {
             write_counting_string_searches(&batch, false).await;
         let (file_with_reuse, searches_with_reuse) =
             write_counting_string_searches(&batch, true).await;
+        // The searches are not all made by the task that polls the column. A full run holds about
+        // 2,000 values; the first block's 4,096 and the zone statistics are searched apart from it.
+        let searching_tasks: HashSet<_> = searches_with_reuse
+            .iter()
+            .filter(|(rows, _)| (1024..4096).contains(rows))
+            .map(|(_, task)| *task)
+            .collect();
+        let (searches_without_reuse, searches_with_reuse) =
+            (searches_without_reuse.len(), searches_with_reuse.len());
         let runs = dictionary_runs(file_with_reuse.clone());
         assert!(
             runs >= 18 && dictionary_runs(file_without_reuse.clone()) == runs,
             "{runs} dictionary runs"
+        );
+        assert!(
+            searching_tasks.len() >= runs.div_ceil(9),
+            "every ninth of {runs} dictionary runs is searched, but by only {} tasks",
+            searching_tasks.len()
         );
         assert!(
             searches_without_reuse >= runs,
@@ -1427,6 +1449,95 @@ mod tests {
         .await;
         assert_eq!(dictionary_runs(file.clone()), 4);
         assert_eq!(read_file(file, &batch).await, batch);
+    }
+
+    /// The lengths of the samples [`RecordingBitPacking`] compressed, in order.
+    static BIT_PACKED_SAMPLES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    /// Bit-packing, which is chosen by a trial on a sample, recording the samples it compresses.
+    #[derive(Debug)]
+    struct RecordingBitPacking;
+
+    impl vortex::compressor::Scheme for RecordingBitPacking {
+        fn scheme_name(&self) -> &'static str {
+            "spice.test.recording_bit_packing"
+        }
+
+        fn matches(&self, canonical: &vortex::array::Canonical) -> bool {
+            integer::BitPackingScheme::v1().matches(canonical)
+        }
+
+        fn produced_encodings(&self) -> Vec<vortex::array::ArrayId> {
+            integer::BitPackingScheme::v1().produced_encodings()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            _data: &vortex_btrblocks::ArrayAndStats,
+            _compress_ctx: vortex_btrblocks::CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> vortex_compressor::scheme::CompressionEstimate {
+            vortex_compressor::scheme::CompressionEstimate::Deferred(
+                vortex_compressor::scheme::DeferredEstimate::Sample,
+            )
+        }
+
+        fn encode(
+            &self,
+            data: &vortex_btrblocks::ArrayAndStats,
+            compress_ctx: &vortex_btrblocks::CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<vortex_btrblocks::Encoded> {
+            if compress_ctx.is_sample() {
+                BIT_PACKED_SAMPLES
+                    .lock()
+                    .expect("no compression panicked")
+                    .push(data.array().len());
+            }
+            integer::BitPackingScheme::v1().encode(data, compress_ctx, exec_ctx)
+        }
+    }
+
+    /// Choosing an encoding compresses each sample with a candidate once: inside a sample, the
+    /// trial of the candidate that wins is also its result. The bytes are the same either way,
+    /// so only the count shows a second compression.
+    #[test]
+    fn a_samples_winning_encoding_compresses_it_once() {
+        use vortex::array::VortexSessionExecute;
+        use vortex::array::arrays::VarBinViewArray;
+
+        // The smallest sample a trial takes of a longer array (`SAMPLE_SIZE * SAMPLE_COUNT` of
+        // `vortex-compressor`, private to it).
+        const SAMPLE: usize = 1024;
+
+        // 8 to 23 bytes, so FSST's child of string lengths packs from 8 bits into 5.
+        let strings = VarBinViewArray::from_iter_str(
+            (0..8 * SAMPLE).map(|row| format!("spice-ai{}", &"-spice-ai-spice"[..row * 7 % 16])),
+        )
+        .into_array();
+        let encodings = builder_with_schemes(&[string::FSSTScheme.id()])
+            .with_new_scheme(&RecordingBitPacking)
+            .build()
+            .compress(&strings, &mut WRITE_SESSION.create_execution_ctx())
+            .expect("FSST and bit-packing should compress the strings")
+            .display_tree_encodings_only()
+            .to_string();
+        assert!(
+            encodings.starts_with("root: vortex.fsst(")
+                && encodings.contains("fastlanes.bitpacked"),
+            "FSST with a bit-packed child: {encodings}"
+        );
+
+        // FSST has two integer children: a length per string, and one more offset than strings.
+        // The first two are the children of its own sample, the last two samples of the children
+        // of the whole array.
+        assert_eq!(
+            *BIT_PACKED_SAMPLES.lock().expect("no compression panicked"),
+            [SAMPLE, SAMPLE + 1, SAMPLE, SAMPLE],
+            "rows of each sample compressed. An extra entry can be a sample compressed twice; other \
+             sizes or another order can come from a change of Vortex's smallest sample ({SAMPLE} \
+             rows) or of the order FSST compresses its children in"
+        );
     }
 
     /// How many dictionaries the columns of `file` are written with.

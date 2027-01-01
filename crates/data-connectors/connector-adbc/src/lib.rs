@@ -2811,6 +2811,19 @@ mod function_support_tests {
         }
     }
 
+    /// Waiting for a pooled connection leaves the async runtime's thread to other work. The
+    /// only connection is given back on that same thread, so a wait that blocked it would fail.
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_for_an_adbc_connection_does_not_block_the_runtime() {
+        let pool = AdbcConnectionPoolBuilder::new(StubDatabase::default())
+            .with_max_size(Some(1))
+            .build()
+            .expect("build the stub ADBC pool");
+        let held = pool.connect().await.expect("the only connection");
+        let (waited, ()) = tokio::join!(pool.connect(), async { drop(held) });
+        waited.expect("the connection that was given back");
+    }
+
     /// A session that stays in another zone is not used, and with autocommit off the
     /// zone is committed, so that a later rollback cannot undo it.
     #[tokio::test]

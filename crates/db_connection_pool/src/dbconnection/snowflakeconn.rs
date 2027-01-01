@@ -2044,6 +2044,10 @@ mod tests {
             .try_collect()
             .await
             .expect("rows should decode");
+        rows_as_text(&batches)
+    }
+
+    fn rows_as_text(batches: &[RecordBatch]) -> Vec<String> {
         batches
             .iter()
             .flat_map(|batch| {
@@ -2106,6 +2110,41 @@ mod tests {
         ]))
         .await;
         assert_eq!(rows, ["5", "2", "4", "1", "3"]);
+    }
+
+    /// A large result is handed on while it downloads, so it never has to fit in memory: rows
+    /// arrive although the last chunk was not asked for. That request would panic, because it
+    /// has no answer.
+    #[tokio::test]
+    async fn a_streamed_result_is_handed_on_before_its_last_chunk_is_downloaded() {
+        // `MAX_CHUNK_DOWNLOAD_WORKERS` of `snowflake-api`, private to it: the chunks it downloads as
+        // one group. If that number changes, this test can fail with `unexpected request: GET one`.
+        const AT_ONCE: usize = 10;
+
+        let batch = |value: i64| column_batch("FIXED", 0, Arc::new(Int64Array::from(vec![value])));
+        let chunk = serde_json::json!({
+            "url": "https://stage.test/one", "rowCount": 1, "uncompressedSize": 1
+        });
+        let mut result = inline_rows(&batch(5));
+        result["chunks"] = serde_json::Value::Array(vec![chunk; AT_ONCE + 1]);
+        let answers = std::iter::once((QUERY, finished_query(AT_ONCE + 2, result)))
+            .chain((0..AT_ONCE).map(|_| (FIRST_CHUNK, ipc_stream(&batch(4)))));
+        let batches: Vec<RecordBatch> = connection(answers)
+            .query_arrow("SELECT c FROM t", &[], None)
+            .await
+            .expect("query should run")
+            .take(AT_ONCE + 1)
+            .try_collect()
+            .await
+            .expect("rows should decode");
+        let mut expected = vec!["5"];
+        expected.extend(["4"; AT_ONCE]);
+        assert_eq!(
+            rows_as_text(&batches),
+            expected,
+            "the row in the response, then one group of {AT_ONCE} downloaded chunks \
+             (`MAX_CHUNK_DOWNLOAD_WORKERS` of `snowflake-api`)"
+        );
     }
 
     /// Snowflake answers a query that is still running, and each early read of its result, with

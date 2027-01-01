@@ -32,6 +32,10 @@ spicepod:
       name: zoned
       params: ${sources.src.params}
       access: read_write
+    - from: postgres:public."it's"
+      name: quoted
+      params: ${sources.src.params}
+      access: read_write
 
 defaults:
   # A cluster buckets each acceleration on this column (--cluster).
@@ -49,7 +53,16 @@ steps:
         - DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET timezone TO ''Asia/Seoul''', current_database()); END $$
         - CREATE TABLE zoned (id int PRIMARY KEY, ts timestamptz NOT NULL, mark int NOT NULL)
         - INSERT INTO zoned SELECT g, TIMESTAMPTZ '2026-03-07 00:00:00+00' + g * INTERVAL '30 minutes', 0 FROM generate_series(0, 95) AS g
+  - source-exec:
+      src: CREATE TABLE "it's" (id int PRIMARY KEY, v text NOT NULL); INSERT INTO "it's" VALUES (1, 'a'), (2, 'b')
   - start: {}
+
+  # Spice looks the table up by name before each write, so the apostrophe has to be escaped there.
+  - spice-exec: INSERT INTO quoted VALUES (3, 'c')
+  - spice-exec: UPDATE quoted SET v = 'bb' WHERE id = 2
+  - spice-exec: DELETE FROM quoted WHERE id = 1
+  - source-query: { src: "SELECT id, v FROM \"it's\" ORDER BY id" }
+    expect: { rows: [['2', bb], ['3', c]] }
 
   - spice-exec: DELETE FROM items WHERE id = 2
   - source-query: { src: "SELECT id, name, value FROM items ORDER BY id" }
@@ -149,6 +162,11 @@ steps:
   - spice-exec: UPDATE zoned SET mark = 1 WHERE date_trunc('day', ts AT TIME ZONE 'America/New_York') = TIMESTAMP '2026-03-08 00:00:00'
   - source-query: { src: "SELECT min(id), max(id), count(*) FROM zoned WHERE mark = 1" }
     expect: { rows: [['58', '95', '38']] }
+  # The scan takes the filters whole, so the repeated `abs(id)` is not computed below them under a name
+  # PostgreSQL does not have.
+  - explain: UPDATE zoned SET mark = 2 WHERE abs(id) >= 10 AND abs(id) < 20
+    contains: ['full_filters=[abs(zoned.id) >= Int32(10), abs(zoned.id) < Int32(20)]']
+    omits: ['Filter:', __common_expr]
   # The filter repeats an expression.
   - spice-exec: >-
       DELETE FROM zoned WHERE extract(hour FROM ts AT TIME ZONE 'Asia/Seoul') = 0
