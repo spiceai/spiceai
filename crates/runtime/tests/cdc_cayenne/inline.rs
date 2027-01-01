@@ -29,7 +29,6 @@ limitations under the License.
 use super::make_refresh_task;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use arrow::array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray, StructArray};
 use arrow::buffer::OffsetBuffer;
@@ -207,7 +206,7 @@ async fn cdc_into_cayenne_data_inlining_e2e() {
         stream,
         None,
         None,
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::watch::Sender::new(false)),
     )
     .await
     .expect("start_changes_stream");
