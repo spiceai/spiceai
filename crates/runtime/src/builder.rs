@@ -1858,7 +1858,7 @@ fn change_buffer_reservation_bytes(
             || connector.eq_ignore_ascii_case(runtime_component::catalog::POSTGRES_PROVIDER_PREFIX)
     });
     let mailbox = if from_postgres {
-        u64::try_from(data_components::postgres_replication::shared::member_mailbox_max_bytes())
+        u64::try_from(data_components::postgres_mailbox_limit::member_mailbox_max_bytes())
             .unwrap_or(u64::MAX)
     } else {
         0
@@ -2244,10 +2244,9 @@ mod test {
             change_buffer_reservation_bytes(32 * MIB, tier_stream, None),
             32 * MIB
         );
-        let mailbox = u64::try_from(
-            data_components::postgres_replication::shared::member_mailbox_max_bytes(),
-        )
-        .expect("fits");
+        let mailbox =
+            u64::try_from(data_components::postgres_mailbox_limit::member_mailbox_max_bytes())
+                .expect("fits");
         assert!(mailbox > 0);
         for connector in ["postgres", "pg"] {
             assert_eq!(
@@ -2384,10 +2383,9 @@ mod test {
                 .collect(),
         ));
         let changes = Arc::new(app::AppBuilder::new("test").with_dataset(changes).build());
-        let mailbox = u64::try_from(
-            data_components::postgres_replication::shared::member_mailbox_max_bytes(),
-        )
-        .expect("the mailbox bound fits in u64");
+        let mailbox =
+            u64::try_from(data_components::postgres_mailbox_limit::member_mailbox_max_bytes())
+                .expect("the mailbox bound fits in u64");
         assert_cayenne_reservation(
             &changes,
             inline_admission + 64 * MIB + 128 * MIB + 8 * MIB + mailbox,

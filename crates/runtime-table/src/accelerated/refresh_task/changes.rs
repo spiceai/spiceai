@@ -5381,6 +5381,25 @@ mod tests {
         .unwrap_or_else(|_| panic!("{what}"));
     }
 
+    async fn wait_for_room(
+        budget: &runtime_acceleration::change_sink::batching::CdcBufferBudget,
+        room: usize,
+        what: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while budget.room() != room {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{what}: expected {room} bytes of room, last saw {}",
+                budget.room()
+            )
+        });
+    }
+
     /// A refresh task's changes stream restarts on a new `RefreshTask` that shares
     /// the table's change sink (`Refresher::start_changes_stream`). The bursts the
     /// previous stream handed over still hold their buffer charges until they
@@ -5425,8 +5444,13 @@ mod tests {
                 .expect("first stream is running");
         }
         wait_for_pulled(&first_pulled, 2, "the first stream takes both inputs").await;
-        // Let both inputs reach the sink with their charges.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Both inputs hold their charges, so neither is still on its way to the sink.
+        let budget = sink.buffer_budget(
+            runtime_acceleration::change_sink::batching::cdc_buffer_budget_bytes(
+                cfg.max_coalesced_bytes,
+            ),
+        );
+        wait_for_room(&budget, 0, "the first stream fills the buffer budget").await;
         first.abort();
         assert!(first.await.is_err_and(|error| error.is_cancelled()));
 
@@ -5633,6 +5657,108 @@ mod tests {
             "the stream reads on once the budget has room",
         )
         .await;
+        stream.abort();
+    }
+
+    /// A rebuild consumes an envelope that was read ahead with a group and charged
+    /// with it. Its share, and those of the envelopes around it, must all come back
+    /// to the budget, or the stream stops reading once the lost room adds up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rebuild_read_ahead_returns_its_room_to_the_buffer_budget() {
+        let applies = Arc::new(AtomicUsize::new(0));
+        let apply_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let schema = Arc::new(create_test_data_schema());
+        let sink =
+            held_publications_sink(Arc::clone(&schema), &applies, Some(&apply_gate), &release);
+        let task = refresh_task_on_sink(&sink, "rebuild_budget");
+        let log = CommitLog::new();
+        let builds = Arc::new(AtomicUsize::new(0));
+        let change = |id| make_deferred_tracked_envelope(id, &log, &builds, TestBuild::Succeeds);
+        let rebuild = cdc::ChangeEnvelope::from_parts(
+            Box::new(cdc::NoOpCommitter),
+            cdc::wrap_data_as_change_batch(&schema, &id_name_batch(&[1], &["existing"]))
+                .expect("listing snapshot wraps")
+                .with_rebuild_from_this_batch(true),
+            false,
+            true,
+            false,
+        );
+        let first = change(1);
+        let ahead = vec![change(2), rebuild, change(3)];
+        let charged: usize = std::iter::once(&first)
+            .chain(&ahead)
+            .map(cdc::ChangeEnvelope::encoded_len)
+            .sum();
+        assert!(
+            ahead.iter().all(|envelope| envelope.encoded_len() > 0),
+            "every input needs a charge to return"
+        );
+        let cfg = CdcConfig {
+            prefetch_buffer: 16,
+            max_coalesced_envelopes: 1,
+            max_coalesced_bytes: charged,
+            max_coalesce_age_ms: 0,
+            commit_timeout: Duration::from_secs(30),
+            delete_subbatch_max: CDC_DELETE_SUBBATCH_MAX_DEFAULT,
+        };
+        let budget = sink.buffer_budget(
+            runtime_acceleration::change_sink::batching::cdc_buffer_budget_bytes(
+                cfg.max_coalesced_bytes,
+            ),
+        );
+
+        // The source hands out its first input, the next three together once
+        // `backlog` opens, and the last once `later` does. Then it stays open.
+        let backlog = Arc::new(tokio::sync::Semaphore::new(0));
+        let later = Arc::new(tokio::sync::Semaphore::new(0));
+        let gated = |gate: &Arc<tokio::sync::Semaphore>, items: Vec<ChangeEnvelope>| {
+            let gate = Arc::clone(gate);
+            futures::stream::once(async move {
+                gate.acquire().await.expect("the gate stays open").forget();
+                futures::stream::iter(items.into_iter().map(Ok))
+            })
+            .flatten()
+        };
+        let source: ChangesStream = futures::stream::iter([Ok(first)])
+            .chain(gated(&backlog, ahead))
+            .chain(gated(&later, vec![change(4)]))
+            .chain(futures::stream::pending())
+            .boxed();
+        let stream =
+            tokio::spawn(async move { run_changes_stream_with_config(&task, cfg, source).await });
+
+        // The first input's apply waits, so the next three are read ahead as one
+        // group: both of its changes are built while that apply is still held.
+        wait_for_pulled(&applies, 1, "the first burst reaches the sink's apply").await;
+        backlog.add_permits(1);
+        wait_for_pulled(&builds, 3, "the group is built ahead").await;
+        assert_eq!(
+            budget.room(),
+            budget.bytes() - charged,
+            "the first input and the whole group, its rebuild included, hold their room"
+        );
+
+        apply_gate.add_permits(1024);
+        release.add_permits(1024);
+        wait_for_room(
+            &budget,
+            budget.bytes(),
+            "the group returns all of its room once the rebuild and the writes finish",
+        )
+        .await;
+
+        // The stream reads on after the rebuild, and returns that room too.
+        later.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while log.ids().await.len() < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the input after the rebuild is acknowledged");
+        assert_eq!(log.ids().await, vec![1, 2, 3, 4]);
+        wait_for_room(&budget, budget.bytes(), "the last input returns its room").await;
         stream.abort();
     }
 
