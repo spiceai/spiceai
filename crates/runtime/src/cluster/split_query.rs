@@ -24,6 +24,7 @@ limitations under the License.
 //! certificates can use.
 
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ use async_trait::async_trait;
 use data_accelerator_api::{DataAccelerator, ServerSplit};
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{exec_err, internal_err};
+use datafusion::common::{exec_err, internal_err, resources_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::{
@@ -55,7 +56,7 @@ use datafusion_distributed::{
     WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse, WorkerQueryContext, WorkerResolver,
     create_distributed_plan, grpc,
 };
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -160,8 +161,7 @@ pub(crate) struct QueryServers {
 /// What this server runs at a time.
 struct Load {
     queries: Option<Places>,
-    /// The parts of other servers' queries. Counted apart: a query waits for its
-    /// parts, so a part must not wait for a query to end.
+    /// The parts of other servers' queries. They take no place from this server's.
     parts: Places,
 }
 
@@ -450,8 +450,8 @@ fn distributed(config: SessionConfig) -> Result<SessionConfig> {
         .with_distributed_dynamic_filter_collection(false)
 }
 
-/// Runs this server's parts of queries in the session its own queries have, each
-/// once it has one of `places`, if given.
+/// Runs this server's parts of queries in the session its own queries have, no
+/// more at once than `places`, if given.
 fn worker(rt: &Arc<Runtime>, build: HeaderValue, places: Option<Arc<Semaphore>>) -> Worker {
     let runtime = Arc::downgrade(rt);
     Worker::from_session_builder(move |query: WorkerQueryContext| {
@@ -770,10 +770,11 @@ fn split_or_alone(
     Box::pin(RecordBatchStreamAdapter::new(schema, rows))
 }
 
-/// Runs `input`, a part of a query, once it has one of `places`, if given, on the
-/// runtime of this server's own queries: its rows are read by the task that serves
-/// the connection, which must not scan or aggregate.
-#[derive(Debug)]
+/// Runs `input`, a part of a query, on the runtime of this server's own queries:
+/// its rows are read by the task that serves the connection, which must not scan
+/// or aggregate. Without a free place in `places`, if given, it fails at once and
+/// the other server runs the query alone: waiting would look like hanging.
+#[derive(Clone, Debug)]
 struct PartExec {
     input: Arc<dyn ExecutionPlan>,
     cpu_runtime: Handle,
@@ -848,24 +849,38 @@ impl ExecutionPlan for PartExec {
         let rows = stream.tx();
         let input = Arc::clone(&self.input);
         let places = self.places.clone();
-        stream.spawn_on(
-            async move {
-                let _place = match places {
-                    // Fails once it is closed, which it never is.
-                    Some(places) => places.acquire_owned().await.ok(),
-                    None => None,
-                };
-                let mut input = input.execute(partition, context)?;
-                while let Some(batch) = input.next().await {
-                    let failed = batch.is_err();
-                    if rows.send(batch).await.is_err() || failed {
-                        break;
-                    }
+        let part = async move {
+            let _place = match places.map(Semaphore::try_acquire_owned) {
+                Some(Err(_)) => {
+                    return resources_err!(
+                        "This instance already runs as many parts of other instances' queries as it may"
+                    );
                 }
-                Ok(())
-            },
-            &self.cpu_runtime,
-        );
+                place => place.and_then(Result::ok),
+            };
+            let mut input = input.execute(partition, context)?;
+            while let Some(batch) = input.next().await {
+                let failed = batch.is_err();
+                if rows.send(batch).await.is_err() || failed {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        // The stream would pass a panic on to the task that serves the connection.
+        // Its rows then end without an error, and the other server takes them for
+        // all there are.
+        let part = AssertUnwindSafe(part).catch_unwind().map(|ended| {
+            ended.unwrap_or_else(|panic| {
+                let message = panic.downcast_ref::<String>().map(String::as_str);
+                let message = message.or_else(|| panic.downcast_ref::<&str>().copied());
+                exec_err!(
+                    "A part of a query panicked: {}",
+                    message.unwrap_or("no message")
+                )
+            })
+        });
+        stream.spawn_on(part, &self.cpu_runtime);
         Ok(stream.build())
     }
 }
@@ -877,9 +892,15 @@ mod tests {
     use arrow::array::Int64Array;
     use arrow::error::ArrowError;
     use arrow::record_batch::RecordBatch;
+    use arrow_schema::DataType;
+    use datafusion::logical_expr::{Volatility, create_udf};
+    use datafusion::physical_expr::ScalarFunctionExpr;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::limit::LocalLimitExec;
     use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
 
     fn rows(answers: Vec<Result<i64>>) -> SendableRecordBatchStream {
         let batches: Vec<_> = answers
@@ -993,24 +1014,116 @@ mod tests {
         drop((parts, part));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_part_waits_for_a_place_and_gives_it_back() {
+    #[tokio::test]
+    async fn a_part_without_a_place_fails_and_the_query_can_run_alone() {
         let places = Arc::new(Semaphore::new(1));
         let part = PartExec {
             input: Arc::new(PlaceholderRowExec::new(batch(0).schema())),
             cpu_runtime: Handle::current(),
             places: Some(Arc::clone(&places)),
         };
-        let other_part = Arc::clone(&places).acquire_owned().await.expect("a place");
-        let mut rows = part.execute(0, Arc::default()).expect("the part runs");
-        let minute = Duration::from_mins(1);
-        tokio::time::timeout(minute, rows.next())
-            .await
-            .expect_err("the part waits");
+        let other_part = Arc::clone(&places).try_acquire_owned();
+        let (rows, parts) = rows_of_two_servers(part.clone()).await;
+        let refused = rows.expect_err("no place");
+        assert!(!parts.alone_fails_too(&refused), "{refused}");
+
         drop(other_part);
-        assert!(matches!(rows.next().await, Some(Ok(rows)) if rows.num_rows() == 1));
-        assert!(rows.next().await.is_none());
+        let (rows, _) = rows_of_two_servers(part).await;
+        assert_eq!(rows.expect("both parts"), 2);
         assert_eq!(places.available_permits(), 1);
+    }
+
+    /// Runs `part` for every part it is sent.
+    fn worker_that_runs(part: PartExec) -> Worker {
+        Worker::from_session_builder(move |query: WorkerQueryContext| {
+            let mut builder = query.builder;
+            let part: Arc<dyn ExecutionPlan> = Arc::new(part.clone());
+            let config = builder.config().take().unwrap_or_default();
+            let config = config.with_distributed_worker_plan_rewrite_handler(
+                move |_: WorkerPlanRewriteEvent<'_>| {
+                    Ok(WorkerPlanRewriteEventResponse::new(Arc::clone(&part)))
+                },
+            );
+            async move { Ok(builder.with_config(config).build()) }
+        })
+    }
+
+    /// A query over this server, whose part returns one row, and another that
+    /// runs `part`: how many rows it returns.
+    async fn rows_of_two_servers(part: PartExec) -> (Result<usize>, Arc<Parts>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = listener.local_addr().expect("an address");
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(worker_that_runs(part).into_worker_server())
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let url = |address: &str| parse_url(&format!("http://{address}")).expect("a URL");
+        let (this, other) = (url("this:1"), url(&address.to_string()));
+        let parts = Parts::new(vec![this.clone(), other], this.clone(), Arc::default());
+
+        let schema = batch(0).schema();
+        let leaf = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let plan = Arc::new(NetworkCoalesceExec::try_new(leaf, 2, 1).expect("a collection"));
+        let config = distributed(SessionConfig::new()).expect("a configuration");
+        let planning = SessionStateBuilder::new()
+            .with_config(config.clone())
+            .build();
+        let plan = run_collection(plan, &parts, &planning)
+            .await
+            .expect("a plan");
+        let this_part = worker_that_runs(PartExec {
+            input: Arc::new(PlaceholderRowExec::new(schema)),
+            cpu_runtime: Handle::current(),
+            places: None,
+        });
+        let channels = ServerChannels {
+            tls: None,
+            io_runtime: Handle::current(),
+            open: Mutex::default(),
+        };
+        let config = config
+            .with_distributed_worker_resolver(ToServers(Arc::clone(&parts)))
+            .with_distributed_route_task_handler(ToServers(Arc::clone(&parts)))
+            .with_distributed_channel_resolver(ToServerChannels(Arc::new(channels)))
+            .with_distributed_local_worker_context(this_part.to_local_worker_context(this));
+        let context = Arc::new(TaskContext::default().with_session_config(config));
+        let rows = match plan.execute(0, context) {
+            Ok(rows) => rows.try_collect::<Vec<_>>().await,
+            Err(failed) => Err(failed),
+        };
+        let rows = rows.map(|batches| batches.iter().map(RecordBatch::num_rows).sum());
+        (rows, parts)
+    }
+
+    /// Without an error the query would return an answer without its rows.
+    #[tokio::test]
+    async fn a_part_that_panics_on_another_server_fails() {
+        let schema = batch(0).schema();
+        let one_row = Arc::new(PlaceholderRowExec::new(Arc::clone(&schema)));
+        let part = |input| PartExec {
+            input,
+            cpu_runtime: Handle::current(),
+            places: None,
+        };
+        let (rows, _) = rows_of_two_servers(part(Arc::clone(&one_row) as _)).await;
+        assert_eq!(rows.expect("both parts"), 2);
+
+        let panics = create_udf(
+            "panics",
+            vec![],
+            DataType::Int64,
+            Volatility::Volatile,
+            Arc::new(|_| panic!("a bad page")),
+        );
+        let panics = ScalarFunctionExpr::try_new(Arc::new(panics), vec![], &schema, Arc::default())
+            .expect("a function");
+        let panics = ProjectionExec::try_new([(Arc::new(panics) as _, "n".to_string())], one_row)
+            .expect("a projection");
+        let (rows, parts) = rows_of_two_servers(part(Arc::new(panics))).await;
+        let failed = rows.expect_err("the panic");
+        assert!(failed.to_string().contains("a bad page"), "{failed}");
+        assert!(!parts.alone_fails_too(&failed));
     }
 
     #[tokio::test]

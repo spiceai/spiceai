@@ -86,8 +86,9 @@ pub(super) struct Parts {
     servers: Vec<Url>,
     this_server: Url,
     failed_servers: Arc<FailedServers>,
-    /// The other servers whose part failed, and how.
-    failures: Mutex<Vec<(Url, String)>>,
+    /// How parts of other servers failed, each with its server if that is at fault:
+    /// one that had no memory or no place left is not.
+    failures: Mutex<Vec<(Option<Url>, String)>>,
     progress: watch::Sender<Progress>,
 }
 
@@ -142,7 +143,8 @@ impl Parts {
         if is_of_the_connection(error) {
             self.failed_servers.add(server, &failure);
         }
-        self.failures.lock().push((server.clone(), failure));
+        let at_fault = (!out_of_memory(error)).then(|| server.clone());
+        self.failures.lock().push((at_fault, failure));
     }
 
     /// Whether the query would fail alone too: because of what it computes, or
@@ -161,8 +163,10 @@ impl Parts {
                 "A query split over several instances failed, so this instance ran it alone: {error}"
             );
         }
-        for (server, failure) in failures {
-            self.failed_servers.add(&server, &failure);
+        for (at_fault, failure) in failures {
+            if let Some(server) = at_fault {
+                self.failed_servers.add(&server, &failure);
+            }
         }
     }
 
@@ -415,9 +419,12 @@ mod tests {
     async fn only_this_server_out_of_memory_ends_the_query() {
         let full = DataFusionError::ResourcesExhausted("no memory left".to_string());
         for (part, alone_fails_too) in [(0, true), (1, false)] {
-            let parts = parts(&Arc::default());
+            let failed: Arc<FailedServers> = Arc::default();
+            let parts = parts(&failed);
             parts.failed(part, &full);
             assert_eq!(parts.alone_fails_too(&full), alone_fails_too);
+            parts.made_up_for(&full);
+            assert!(!failed.contains(&server("b")));
         }
     }
 
