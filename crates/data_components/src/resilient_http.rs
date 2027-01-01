@@ -278,7 +278,7 @@ async fn drain_response_body(
 
 /// Removes the query string and fragment from the URL `error` carries, which its `Display`
 /// prints. A presigned URL carries its credentials in the query string.
-fn redact_error_url(mut error: reqwest::Error) -> reqwest::Error {
+pub(crate) fn redact_error_url(mut error: reqwest::Error) -> reqwest::Error {
     if let Some(url) = error.url_mut() {
         url.set_query(None);
         url.set_fragment(None);

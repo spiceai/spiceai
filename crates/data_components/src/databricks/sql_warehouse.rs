@@ -59,7 +59,8 @@ use util::{
 use crate::resilient_http::configure_client_builder;
 use crate::resilient_http::{
     DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_REQUEST_TIMEOUT, RetryConfig,
-    configure_client_builder_with_timeouts, send_request_with_retry_and_concurrency_limit,
+    configure_client_builder_with_timeouts, redact_error_url,
+    send_request_with_retry_and_concurrency_limit,
 };
 use crate::schema_discovery::{
     DatasetPermissions, NoPermissionsCheck, PermissionCheckResult, SchemaProbeResult,
@@ -675,6 +676,21 @@ fn chunk_request_failed(source: reqwest::Error) -> Error {
     }
 }
 
+/// A failed request for the next result chunk's link, naming its URL without the query string
+/// or fragment. The link comes from the warehouse's response, so a presigned URL can stand in
+/// its place, and a status or JSON decode error's `Display` prints the URL it carries.
+fn next_chunk_link_failed(error: Error) -> Error {
+    match error {
+        Error::HttpRequestFailed { source } => Error::HttpRequestFailed {
+            source: redact_error_url(source),
+        },
+        Error::JsonParsingFailed { source } => Error::JsonParsingFailed {
+            source: redact_error_url(source),
+        },
+        error => error,
+    }
+}
+
 /// A result chunk link without its query string or fragment, for a log line. The query string
 /// of a presigned link carries its storage credentials.
 fn url_without_query(url: &str) -> &str {
@@ -1249,9 +1265,14 @@ impl SqlWarehouseApi {
                             }
                         };
 
-                        match resp.error_for_status().context(HttpRequestFailedSnafu) {
+                        match resp
+                            .error_for_status()
+                            .context(HttpRequestFailedSnafu)
+                            .map_err(next_chunk_link_failed)
+                        {
                             Ok(response) => match read_json(response)
                                 .await
+                                .map_err(next_chunk_link_failed)
                                 .and_then(Self::extract_external_links)
                             {
                                 Ok(next) => next,
@@ -5719,7 +5740,7 @@ mod tests {
     /// sent them, whether the next link is a string, null, or absent, and whatever other
     /// fields the link carries.
     #[test]
-    fn external_link_from_value_reads_links() {
+    fn presigned_query_redaction_databricks_external_link_parser() {
         use crate::resilient_http::test_support::{PRESIGNED_PATH, PRESIGNED_QUERY};
 
         let external_link =
@@ -5969,6 +5990,202 @@ mod tests {
             );
             assert_eq!(api.metrics.retries_total.load(Ordering::Relaxed), 0);
             assert_eq!(api.metrics.chunks_fetched_total.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// Serves `body` as a result chunk to every request, counting the requests.
+    async fn start_chunk_server(body: Vec<u8>) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("should bind to a port");
+        let port = listener
+            .local_addr()
+            .expect("should have an address")
+            .port();
+        let body = Arc::new(body);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_for_server = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = Arc::clone(&body);
+                let requests = Arc::clone(&requests_for_server);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apache.arrow.stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+        (port, requests)
+    }
+
+    fn id_batch() -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])) as arrow::array::ArrayRef],
+        )
+        .expect("batch")
+    }
+
+    /// A failed request for the next result chunk's link fails the read with an error that
+    /// names the link's URL without its query string or fragment, whether the connection is
+    /// refused, the warehouse answers with an error status, or it answers with a body that is
+    /// not JSON. Neither the error's message, `Debug` output, and source chain nor the logs
+    /// name the query string.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn presigned_query_redaction_databricks_next_chunk_link_errors() {
+        use crate::resilient_http::test_support::{
+            PRESIGNED_PATH, PRESIGNED_QUERY, RefusingPort, assert_no_presigned_query, capture_logs,
+            lines_containing,
+        };
+
+        let next_path = "/api/2.0/sql/statements/redaction-probe-statement/result/chunks/1";
+        let (chunk, chunk_requests) =
+            start_chunk_server(arrow_stream_bytes(&id_batch()).to_vec()).await;
+        let refusing = RefusingPort::bind();
+        let not_found = MockHttpResponse::json(
+            "404 Not Found",
+            json!({"error_code": "NOT_FOUND", "message": "result chunk not found"}).to_string(),
+        );
+        let not_json = MockHttpResponse::json("200 OK", "not json");
+
+        for separator in ['?', '#'] {
+            for (case, warehouse, expected) in [
+                (
+                    "refused connection",
+                    None,
+                    // The rest of the source chain is the OS error, which differs by platform.
+                    "Failed to send request to Databricks SQL Warehouse: error sending request \
+                     for url (<url>); caused by: ",
+                ),
+                (
+                    "error status",
+                    Some(not_found.clone()),
+                    "Failed to send request to Databricks SQL Warehouse: HTTP status client error \
+                     (404 Not Found) for url (<url>)",
+                ),
+                (
+                    "non-JSON body",
+                    Some(not_json.clone()),
+                    "Failed to parse response from Databricks SQL Warehouse: error decoding \
+                     response body for url (<url>); caused by: expected ident at line 1 column 2",
+                ),
+            ] {
+                let case = format!("{case}, next link with `{separator}`");
+                let (port, warehouse_requests) = match warehouse {
+                    Some(response) => {
+                        let (port, requests) = start_mock_http_server(vec![], response).await;
+                        (port, Some(requests))
+                    }
+                    None => (refusing.port, None),
+                };
+                let api = Arc::new(SqlWarehouseApi {
+                    http_max_retries: 1,
+                    ..create_test_api(port)
+                });
+                let result = json!({
+                    "external_links": [{
+                        "chunk_index": 0,
+                        "external_link": format!(
+                            "http://127.0.0.1:{chunk}{PRESIGNED_PATH}?{PRESIGNED_QUERY}"
+                        ),
+                        "next_chunk_internal_link":
+                            format!("{next_path}{separator}{PRESIGNED_QUERY}"),
+                    }]
+                });
+                let chunks_before = chunk_requests.load(Ordering::SeqCst);
+
+                let (error, lines) = capture_logs(async {
+                    let Err(error) = Arc::clone(&api).fetch_external_links(result, None).await
+                    else {
+                        panic!("{case}: a failed request for the next chunk's link must fail");
+                    };
+                    tracing::warn!(
+                        error = %error,
+                        debug = ?error,
+                        "caller failed to read the statement result"
+                    );
+                    error
+                })
+                .await;
+
+                let message = error.to_string();
+                let expected =
+                    expected.replace("<url>", &format!("http://127.0.0.1:{port}{next_path}"));
+                match &warehouse_requests {
+                    None => {
+                        assert!(
+                            message.starts_with(&expected),
+                            "{case}: expected an error starting with {expected:?}, got {message:?}"
+                        );
+                        assert_eq!(
+                            api.metrics.retries_total.load(Ordering::Relaxed),
+                            1,
+                            "{case}: the refused request should be retried once"
+                        );
+                        for event in [
+                            "Retrying HTTP request after transient request failure",
+                            "HTTP retries exhausted after transient request failure",
+                        ] {
+                            assert_eq!(
+                                lines_containing(&lines, event).len(),
+                                1,
+                                "{case}: expected one `{event}` event"
+                            );
+                        }
+                    }
+                    Some(requests) => {
+                        assert_eq!(message, expected, "{case}");
+                        assert_eq!(
+                            requests.load(Ordering::SeqCst),
+                            1,
+                            "{case}: the warehouse should get one request for the next chunk's link"
+                        );
+                        assert_eq!(
+                            api.metrics.retries_total.load(Ordering::Relaxed),
+                            0,
+                            "{case}: the response should not be retried"
+                        );
+                    }
+                }
+                assert_eq!(
+                    chunk_requests.load(Ordering::SeqCst),
+                    chunks_before + 1,
+                    "{case}: the first chunk should download before the next link is requested"
+                );
+
+                let mut error_text = Vec::new();
+                let mut chain = Some(&error as &(dyn std::error::Error + 'static));
+                while let Some(current) = chain {
+                    error_text.extend([current.to_string(), format!("{current:?}")]);
+                    chain = current.source();
+                }
+                for text in &error_text {
+                    println!("{case}: error text: {text}");
+                }
+                assert_no_presigned_query(&error_text);
+                for event in [
+                    "Fetching chunk 0 from",
+                    "caller failed to read the statement result",
+                ] {
+                    assert_eq!(
+                        lines_containing(&lines, event).len(),
+                        1,
+                        "{case}: expected one `{event}` event"
+                    );
+                }
+                assert_no_presigned_query(&lines);
+            }
         }
     }
 }
