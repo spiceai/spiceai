@@ -5676,7 +5676,11 @@ mod tests {
         let builds = Arc::new(AtomicUsize::new(0));
         let change = |id| make_deferred_tracked_envelope(id, &log, &builds, TestBuild::Succeeds);
         let rebuild = cdc::ChangeEnvelope::from_parts(
-            Box::new(cdc::NoOpCommitter),
+            Box::new(TrackingCommitter {
+                id: 100,
+                log: Arc::clone(&log),
+                outcome: Ok(()),
+            }),
             cdc::wrap_data_as_change_batch(&schema, &id_name_batch(&[1], &["existing"]))
                 .expect("listing snapshot wraps")
                 .with_rebuild_from_this_batch(true),
@@ -5751,13 +5755,17 @@ mod tests {
         // The stream reads on after the rebuild, and returns that room too.
         later.add_permits(1);
         tokio::time::timeout(Duration::from_secs(10), async {
-            while log.ids().await.len() < 4 {
+            while log.ids().await.len() < 5 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("the input after the rebuild is acknowledged");
-        assert_eq!(log.ids().await, vec![1, 2, 3, 4]);
+        assert_eq!(
+            log.ids().await,
+            vec![1, 2, 100, 3, 4],
+            "the rebuild (100) is applied in its place in the stream"
+        );
         wait_for_room(&budget, budget.bytes(), "the last input returns its room").await;
         stream.abort();
     }

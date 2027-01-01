@@ -211,10 +211,6 @@ steps:
         OR (s.id <= 50000 AND s.qty = 2 AND o.order_id = s.order_id AND o.qty = 1)) IS NOT TRUE
     expect: { rows: [[0]] }
     eventually: 30s
-  # The changes held back at the source were applied once it was read again.
-  - query: SELECT count(*) AS bulk, count(DISTINCT id) AS keys FROM orders WHERE status = 'bulk'
-    expect: { rows: [[108000, 108000]] }
-    eventually: 120s
   # Every source row is there, and one row per key: with the checks above,
   # exactly the source's rows, with no restart.
   - query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)
@@ -223,6 +219,10 @@ steps:
   - query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)
     expect: { rows: [[true]] }
     eventually: 60s
+  # The changes held back at the source were applied once it was read again.
+  - query: SELECT count(*) AS bulk, count(DISTINCT id) AS keys FROM orders WHERE status = 'bulk'
+    expect: { rows: [[108000, 108000]] }
+    eventually: 30s
   # No loaded key is lost (#17520), and one row per key (#17341).
   - query: SELECT count(DISTINCT id) AS loaded FROM orders WHERE id <= 20000
     expect: { rows: [[20000]] }
