@@ -4465,6 +4465,7 @@ dependencies = [
  "object_store",
  "runtime",
  "runtime-component",
+ "runtime-object-store",
  "runtime-parameters",
  "runtime-secrets",
  "secrecy",
