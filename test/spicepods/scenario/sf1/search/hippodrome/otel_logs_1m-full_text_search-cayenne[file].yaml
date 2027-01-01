@@ -7,6 +7,7 @@ name: hippodrome-otel_logs_1m-cayenne[file]-fts
 # `testoperator run bench` with the scenario query file `test/scenario/search/hippodrome.yaml`:
 #   testoperator run bench -p <this file> --query-set scenario \
 #     --scenario-query-file test/scenario/search/hippodrome.yaml --disable-caching
+# The same spicepod runs the BM25 top-k queries of `test/scenario/search/searchbench_bm25.yaml`.
 #
 # Full-text arm: `text_match` on `Body` is answered from the full-text index of the column.
 # Compare with `otel_logs_1m-cayenne[file].yaml`, which has no index.

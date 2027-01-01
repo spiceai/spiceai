@@ -218,6 +218,7 @@ use snafu::ensure;
 
 use super::column_stats::ColumnStatsAccumulator;
 use super::delta_encoding::WritePolicy;
+use super::held_rows::{INGEST_LOG_CHECKPOINT, TableHeldRows};
 use super::table::{
     CayenneTableProvider, EncodeFanOut, RecordedInlineAppend, record_cayenne_write_phase,
 };
@@ -240,6 +241,17 @@ const STAGED_BATCHES_KEY: &str = "spice_sys_staged_batches";
 /// last batch with files (milliseconds since the epoch), one counter per
 /// slice, committed with that batch.
 const STAGED_SLICE_ACTIVITY_KEY: &str = "spice_sys_staged_slice_activity";
+
+/// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
+/// its checkpoints ([`StagedCheckpoint`]): the furthest position committed
+/// for each name, one counter per name.
+const STAGED_CHECKPOINTS_KEY: &str = "spice_sys_staged_checkpoints";
+/// The bookkeeping key whose counter a change of the features the dataset's head lists moves.
+pub(super) const HEAD_FEATURES_KEY: &str = "spice_sys_head_features";
+
+/// The directory of a dataset's ingest write-ahead log, in the dataset's
+/// folder ([`CayenneTableProvider::ingest_log_dir`]).
+const INGEST_LOG_DIR: &str = "ingest-wal";
 
 /// The bookkeeping key, before `/<dataset>`, under which a dataset's log keeps
 /// its retirement mark ([`RETIRED_BEFORE`]).
@@ -401,6 +413,75 @@ pub(crate) struct SlicePosition<'a> {
     /// that carries its rows, recorded as its slice's file time in the same
     /// commit; `None` for a batch of no rows.
     written_ms: Option<i64>,
+    /// The batch's checkpoint, when it carries one, advanced in the same
+    /// commit.
+    checkpoint: Option<&'a CheckpointStep>,
+}
+
+/// A batch's checkpoint ([`StagedCheckpoint`]) as its commit applies it: the
+/// position the dataset must be at for the batch to commit, and the counter
+/// the commit moves.
+struct CheckpointStep {
+    after: i64,
+    counter: [(String, i64); 1],
+}
+
+impl CheckpointStep {
+    fn name(&self) -> &str {
+        let [(name, _)] = &self.counter;
+        name
+    }
+
+    /// The writes of the dataset's ingest log the step commits: those past
+    /// the first position through the second. `None` for another source's.
+    fn ingest_log_writes(&self) -> Option<(u64, u64)> {
+        let [(name, position)] = &self.counter;
+        (name == INGEST_LOG_CHECKPOINT).then(|| {
+            (
+                u64::try_from(self.after).unwrap_or(0),
+                u64::try_from(*position).unwrap_or(0),
+            )
+        })
+    }
+}
+
+impl SlicePosition<'_> {
+    /// The counters the batch's commit advances, by the key each is kept
+    /// under: its slice's position (`number`), its slice's file time
+    /// (`written`) and, when it carries one, its checkpoint.
+    fn counters<'k>(
+        &'k self,
+        activity_key: &'k str,
+        written: &'k [(String, i64)],
+        number: &'k [(String, i64)],
+        checkpoints_key: &'k str,
+    ) -> Vec<(&'k str, &'k [(String, i64)])> {
+        let mut groups = vec![(self.key.as_str(), number), (activity_key, written)];
+        if let Some(step) = self.checkpoint {
+            groups.push((checkpoints_key, step.counter.as_slice()));
+        }
+        groups
+    }
+}
+
+/// The part of a source that a [`StagedBatch`] holds: the rows of the source
+/// named `name` past position `after`, through `position`. The dataset's log
+/// keeps the position committed for each name, `0` before any, and moves it to
+/// `position` in the commit that adds the batch's rows: neither commits
+/// without the other. A batch commits only while the dataset is at `after`,
+/// and is refused otherwise, so a source's rows commit once each and in
+/// order, whatever stopped their stager between a commit and its answer. A
+/// stager whose batch was not committed reads the position back
+/// ([`CayenneTableProvider::staged_checkpoints`]) and stages what lies past
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedCheckpoint {
+    /// The source, by a name that is the same each time it is read.
+    pub name: String,
+    /// The position the batch's rows follow.
+    pub after: u64,
+    /// The position the batch's rows reach, past `after`.
+    pub position: u64,
 }
 
 /// One data file of a [`StagedBatch`].
@@ -576,6 +657,9 @@ pub struct StagedBatch {
     /// The batch's rows, when it carries them in place of files: it then
     /// declares no file.
     pub inline: Option<StagedRows>,
+    /// The part of its source the batch holds, when its stager tracks one.
+    /// Only a batch with rows carries one.
+    pub checkpoint: Option<StagedCheckpoint>,
     /// The full-text runs the stager built over [`Self::files`]; empty for a
     /// batch that adds no file, or one of a table that indexes no column.
     pub text_runs: Vec<StagedTextRun>,
@@ -592,6 +676,7 @@ impl std::fmt::Debug for StagedBatch {
             .field("rows", &self.rows)
             .field("written_not_before_ms", &self.written_not_before_ms)
             .field("inline", &self.inline)
+            .field("checkpoint", &self.checkpoint)
             .field("text_runs", &self.text_runs)
             .field("held", &self.hold.is_some())
             .finish_non_exhaustive()
@@ -674,11 +759,19 @@ impl Drop for InlinePublishGuard<'_> {
 /// Where a batch's answer is sent once its commit ends.
 type Reply = tokio::sync::oneshot::Sender<Result<StagedCommit>>;
 
-/// Staged batches waiting for their table's write lock: the commit that takes
-/// it next carries every batch queued by then in one record
+/// A round drains the entire queue, so one generation identifies all its
+/// waiting tasks, even when a batch is resent with the same id.
+#[derive(Default)]
+struct PendingRound {
+    generation: u64,
+    batches: Vec<QueuedBatch>,
+}
+
+/// Staged batches waiting for their table's write lock: the next commit
+/// carries every batch queued by then in one record
 /// ([`CayenneTableProvider::commit_staged_files`]).
 pub(crate) struct StagedCommitQueue {
-    waiting: parking_lot::Mutex<Vec<QueuedBatch>>,
+    waiting: parking_lot::Mutex<PendingRound>,
     retirement: SliceRetirement,
     store_time: StoreTime,
     own_rows: OwnStagedRows,
@@ -1001,14 +1094,16 @@ impl StagedCommitQueue {
         );
     }
 
-    fn push(&self, batch: QueuedBatch) {
-        self.waiting.lock().push(batch);
+    fn push(&self, batch: QueuedBatch) -> u64 {
+        let mut waiting = self.waiting.lock();
+        waiting.batches.push(batch);
+        waiting.generation
     }
 
     /// For tests: how many batches wait for the round that takes them.
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
-        self.waiting.lock().len()
+        self.waiting.lock().batches.len()
     }
 
     /// How long a round gives the write lock up for earlier inline writes.
@@ -1020,12 +1115,15 @@ impl StagedCommitQueue {
     pub(crate) fn holds_rows(&self) -> bool {
         self.waiting
             .lock()
+            .batches
             .iter()
             .any(|batch| batch.inline.is_some())
     }
 
     fn take(&self) -> Vec<QueuedBatch> {
-        std::mem::take(&mut *self.waiting.lock())
+        let mut waiting = self.waiting.lock();
+        waiting.generation = waiting.generation.wrapping_add(1);
+        std::mem::take(&mut waiting.batches)
     }
 }
 
@@ -1049,6 +1147,8 @@ struct QueuedBatch {
     /// arrived, outside the write lock, or why they were refused
     /// ([`CayenneTableProvider::check_staged_rows`]).
     inline: Option<Result<CheckedRows>>,
+    /// Its checkpoint, as the counter its commit advances.
+    checkpoint: Option<CheckpointStep>,
     /// Its full-text runs as checked when it arrived
     /// ([`CayenneTableProvider::check_staged_text_runs`]), or why they were
     /// refused.
@@ -1173,6 +1273,8 @@ struct AcceptedBatch {
     discard_on_failure: bool,
     /// Its rows, when it carries them in place of files.
     inline: Option<Box<AcceptedRows>>,
+    /// Its checkpoint, as the counter its commit advances.
+    checkpoint: Option<CheckpointStep>,
     /// The full-text runs that commit with its files.
     text_runs: CheckedTextRuns,
     /// `None` for a batch that carries its rows: it holds no file.
@@ -1234,6 +1336,14 @@ enum RecordKind {
 impl AcceptedBatch {
     /// What the batch adds to a record; `None` for a batch of no rows, which
     /// only moves its slice's position.
+    /// The writes of the dataset's ingest log the batch commits
+    /// ([`CheckpointStep::ingest_log_writes`]).
+    fn ingest_log_writes(&self) -> Option<(u64, u64)> {
+        self.checkpoint
+            .as_ref()
+            .and_then(CheckpointStep::ingest_log_writes)
+    }
+
     fn record_kind(&self) -> Option<RecordKind> {
         if self.rows == 0 {
             None
@@ -1433,6 +1543,11 @@ impl Drop for DeclaredHold<'_> {
 /// The format of an encoded [`StagedBatch`] this build writes and reads.
 const STAGED_BATCH_FORMAT: u32 = 1;
 
+/// The format of an encoded [`StagedBatch`] that carries a checkpoint
+/// ([`StagedCheckpoint`]).
+const STAGED_BATCH_FORMAT_LEGACY_CHECKPOINT: u32 = 2;
+const STAGED_BATCH_FORMAT_CHECKPOINT: u32 = 3;
+
 /// A [`StagedBatch`] on the wire. Numbered fields are a contract between
 /// instances of a cluster. Tag 2 once named the snapshot the batch was staged
 /// into; a commit no longer depends on it, so a record that carries it still
@@ -1446,7 +1561,9 @@ const STAGED_BATCH_FORMAT: u32 = 1;
 /// a batch that declares no file. A build that does not know the tag skips
 /// it, reads such a batch as rows declared without files, and refuses it,
 /// committing nothing: the batch's rows are counted in tag 5 as any batch's.
-/// Tag 12 carries [`StagedBatch::text_runs`].
+/// Tag 12 carries [`StagedBatch::text_runs`] in formats 1 and 3. Unreleased
+/// format 2 wrote its checkpoint there; decode that format by its version.
+/// Tag 13 carries the checkpoint in format 3.
 #[derive(Clone, PartialEq, Message)]
 struct StagedBatchRecord {
     #[prost(uint32, tag = "1")]
@@ -1469,8 +1586,23 @@ struct StagedBatchRecord {
     written_not_before_ms: Option<i64>,
     #[prost(message, optional, tag = "11")]
     inline: Option<StagedRowsRecord>,
-    #[prost(message, repeated, tag = "12")]
-    text_runs: Vec<StagedTextRunRecord>,
+    #[prost(bytes = "vec", repeated, tag = "12")]
+    text_runs_or_legacy_checkpoint: Vec<Vec<u8>>,
+    /// Written only in [`STAGED_BATCH_FORMAT_CHECKPOINT`], which a build that
+    /// does not know the format refuses rather than committing rows without
+    /// their checkpoint.
+    #[prost(message, optional, tag = "13")]
+    checkpoint: Option<StagedCheckpointRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct StagedCheckpointRecord {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(uint64, tag = "2")]
+    after: u64,
+    #[prost(uint64, tag = "3")]
+    position: u64,
 }
 
 /// [`StagedTextRun`] on the wire.
@@ -1660,12 +1792,17 @@ impl StagedBatch {
             partition_spec,
             written_not_before_ms,
             inline,
+            checkpoint,
             text_runs,
             hold,
         } = self;
         drop(hold);
         StagedBatchRecord {
-            format: STAGED_BATCH_FORMAT,
+            format: if checkpoint.is_some() {
+                STAGED_BATCH_FORMAT_CHECKPOINT
+            } else {
+                STAGED_BATCH_FORMAT
+            },
             write_key,
             files: files.into_iter().map(StagedFileRecord::from).collect(),
             rows,
@@ -1684,21 +1821,29 @@ impl StagedBatch {
                 ipc_len: rows.ipc_len,
                 schema: rows.schema,
             }),
-            text_runs: text_runs
+            checkpoint: checkpoint.map(|checkpoint| StagedCheckpointRecord {
+                name: checkpoint.name,
+                after: checkpoint.after,
+                position: checkpoint.position,
+            }),
+            text_runs_or_legacy_checkpoint: text_runs
                 .into_iter()
-                .map(|run| StagedTextRunRecord {
-                    index_key: run.index_key,
-                    run_name: run.run_name,
-                    row_count: run.row_count,
-                    size_bytes: run.size_bytes,
-                    files: run
-                        .files
-                        .into_iter()
-                        .map(|file| StagedTextRunFileRecord {
-                            name: file.name,
-                            rows: file.rows,
-                        })
-                        .collect(),
+                .map(|run| {
+                    StagedTextRunRecord {
+                        index_key: run.index_key,
+                        run_name: run.run_name,
+                        row_count: run.row_count,
+                        size_bytes: run.size_bytes,
+                        files: run
+                            .files
+                            .into_iter()
+                            .map(|file| StagedTextRunFileRecord {
+                                name: file.name,
+                                rows: file.rows,
+                            })
+                            .collect(),
+                    }
+                    .encode_to_vec()
                 })
                 .collect(),
         }
@@ -1717,7 +1862,12 @@ impl StagedBatch {
                 reason: format!("it is not an encoded batch: {error}"),
             })?;
         ensure!(
-            record.format == STAGED_BATCH_FORMAT,
+            matches!(
+                record.format,
+                STAGED_BATCH_FORMAT
+                    | STAGED_BATCH_FORMAT_LEGACY_CHECKPOINT
+                    | STAGED_BATCH_FORMAT_CHECKPOINT
+            ),
             super::StagedBatchUndecodableSnafu {
                 reason: format!(
                     "it has format {}, which this version of Spice cannot read",
@@ -1725,6 +1875,63 @@ impl StagedBatch {
                 ),
             }
         );
+        let checkpoint_record = if record.format == STAGED_BATCH_FORMAT_LEGACY_CHECKPOINT {
+            ensure!(
+                record.checkpoint.is_none() && record.text_runs_or_legacy_checkpoint.len() == 1,
+                super::StagedBatchUndecodableSnafu {
+                    reason: "its legacy checkpoint field is missing or repeated".to_owned()
+                }
+            );
+            let raw = record
+                .text_runs_or_legacy_checkpoint
+                .first()
+                .ok_or_else(|| Error::StagedBatchUndecodable {
+                    reason: "its legacy checkpoint field is missing".to_owned(),
+                })?;
+            Some(
+                StagedCheckpointRecord::decode(raw.as_slice()).map_err(|error| {
+                    Error::StagedBatchUndecodable {
+                        reason: format!("its legacy checkpoint cannot be read: {error}"),
+                    }
+                })?,
+            )
+        } else {
+            ensure!(
+                (record.format == STAGED_BATCH_FORMAT_CHECKPOINT) == record.checkpoint.is_some(),
+                super::StagedBatchUndecodableSnafu {
+                    reason: "its checkpoint does not match its batch format".to_owned()
+                }
+            );
+            record.checkpoint
+        };
+        let text_runs = if record.format == STAGED_BATCH_FORMAT_LEGACY_CHECKPOINT {
+            Vec::new()
+        } else {
+            record
+                .text_runs_or_legacy_checkpoint
+                .into_iter()
+                .map(|raw| {
+                    StagedTextRunRecord::decode(raw.as_slice())
+                        .map_err(|error| Error::StagedBatchUndecodable {
+                            reason: format!("its full-text run cannot be read: {error}"),
+                        })
+                        .map(|run| StagedTextRun {
+                            index_key: run.index_key,
+                            run_name: run.run_name,
+                            row_count: run.row_count,
+                            size_bytes: run.size_bytes,
+                            files: run
+                                .files
+                                .into_iter()
+                                .map(|file| StagedTextRunFile {
+                                    name: file.name,
+                                    rows: file.rows,
+                                })
+                                .collect(),
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         Ok(Self {
             id: StagedBatchId {
                 slice: record.slice,
@@ -1747,24 +1954,12 @@ impl StagedBatch {
                 ipc_len: rows.ipc_len,
                 schema: rows.schema,
             }),
-            text_runs: record
-                .text_runs
-                .into_iter()
-                .map(|run| StagedTextRun {
-                    index_key: run.index_key,
-                    run_name: run.run_name,
-                    row_count: run.row_count,
-                    size_bytes: run.size_bytes,
-                    files: run
-                        .files
-                        .into_iter()
-                        .map(|file| StagedTextRunFile {
-                            name: file.name,
-                            rows: file.rows,
-                        })
-                        .collect(),
-                })
-                .collect(),
+            checkpoint: checkpoint_record.map(|checkpoint| StagedCheckpoint {
+                name: checkpoint.name,
+                after: checkpoint.after,
+                position: checkpoint.position,
+            }),
+            text_runs,
             hold: None,
         })
     }
@@ -1988,6 +2183,7 @@ impl CayenneTableProvider {
         }
         Ok(Ok(StagedBatch {
             hold: None,
+            checkpoint: None,
             id: id.clone(),
             write_key: Self::new_staging_snapshot_id(),
             files: Vec::new(),
@@ -2166,6 +2362,7 @@ impl CayenneTableProvider {
             self.discard_staged_files(&write_key).await;
             return Ok(StagedBatch {
                 hold: None,
+                checkpoint: None,
                 id,
                 write_key,
                 files: Vec::new(),
@@ -2221,6 +2418,7 @@ impl CayenneTableProvider {
         // The batch's hold ends the write from here.
         write.disarm();
         Ok(StagedBatch {
+            checkpoint: None,
             hold: Some(StagedHold {
                 files: Some(self.uncommitted_files_shared()),
                 write_key: write_key.clone(),
@@ -2304,6 +2502,7 @@ impl CayenneTableProvider {
             partition_spec,
             written_not_before_ms,
             inline,
+            checkpoint,
             text_runs,
             hold,
         } = batch;
@@ -2317,6 +2516,7 @@ impl CayenneTableProvider {
         // changed, for its sender to send to the replacement.
         let admitted = self.admit_write()?;
         let number = self.staged_batch_number(&id, rows)?;
+        let checkpoint = self.staged_checkpoint_counter(checkpoint, rows)?;
         // Staged by this table, under the key it declares, and still held by
         // its stager: the files are the ones this process wrote for it. Bound
         // to the hold's own key, so a declaration naming another write's key
@@ -2368,6 +2568,7 @@ impl CayenneTableProvider {
             sizes,
             written_not_before_ms,
             inline,
+            checkpoint,
             text_runs,
             admitted: Some(admitted),
             reply,
@@ -2387,15 +2588,10 @@ impl CayenneTableProvider {
                 table.commit_staged_round(vec![queued]).await;
             });
         } else {
-            // Queued first, then the lock: whichever commit takes the lock
-            // next carries every batch queued by then in one record, this one
-            // included, so batches sent while a commit is in flight share the
-            // next commit instead of each taking one.
-            self.staged_commits.push(queued);
+            let generation = self.staged_commits.push(queued);
             let write_lock = self.write_lock_arc();
             tokio::spawn(async move {
                 let waited = Instant::now();
-                let mut write_guard = Arc::clone(&write_lock).lock_owned().await;
                 // A round with a batch that carries its rows publishes after
                 // the inline writes that drew their sequences before it. One
                 // of a scope that has not sealed publishes only after the
@@ -2406,28 +2602,28 @@ impl CayenneTableProvider {
                 // it waited for the lock says nothing of the scope.
                 let bound = table.staged_commits.earlier_writes_wait();
                 let mut gave_up: Option<Instant> = None;
-                while table.staged_commits.holds_rows()
-                    && gave_up.is_none_or(|since| since.elapsed() < bound)
-                    && !table.sealed_inline_writes_published().await
-                {
+                let write_guard = loop {
+                    let guard = write_lock.lock().await;
+                    // Return early only when our batch is no longer queued, so
+                    // every queued batch still has a task that will take the lock.
+                    if table.staged_commits.waiting.lock().generation != generation {
+                        return;
+                    }
+                    if !table.staged_commits.holds_rows()
+                        || gave_up.is_some_and(|since| since.elapsed() >= bound)
+                        || table.sealed_inline_writes_published().await
+                    {
+                        break guard;
+                    }
                     let since = *gave_up.get_or_insert_with(Instant::now);
-                    drop(write_guard);
+                    drop(guard);
                     table
                         .wait_for_unsealed_inline_writes(bound.saturating_sub(since.elapsed()))
                         .await;
-                    write_guard = Arc::clone(&write_lock).lock_owned().await;
-                }
+                };
                 let round = table.staged_commits.take();
-                if !round.is_empty() {
-                    // The wait of the task that carries the round: how long
-                    // it queued behind earlier rounds and other writes.
-                    record_cayenne_write_phase(
-                        table.table_name(),
-                        "staged_round_lock_wait",
-                        waited,
-                    );
-                    table.commit_staged_round(round).await;
-                }
+                record_cayenne_write_phase(table.table_name(), "staged_round_lock_wait", waited);
+                table.commit_staged_round(round).await;
                 drop(write_guard);
             });
         }
@@ -2482,12 +2678,14 @@ impl CayenneTableProvider {
         for queued in round {
             let reply = queued.reply;
             let id = queued.id.clone();
+            let checkpoint = queued.checkpoint;
             let batch_started = Instant::now();
             let checked = self
                 .check_staged_batch(
                     &mut round_positions,
                     queued.id,
                     queued.number,
+                    checkpoint.as_ref(),
                     queued.write_key,
                     queued.files,
                     queued.rows,
@@ -2505,7 +2703,10 @@ impl CayenneTableProvider {
             match checked {
                 Checked::Answered(answer) => answers.push((reply, answer)),
                 Checked::InRound { position } => in_round.push((reply, id, position)),
-                Checked::Accepted(batch) => accepted.push((reply, batch)),
+                Checked::Accepted(mut batch) => {
+                    batch.checkpoint = checkpoint;
+                    accepted.push((reply, batch));
+                }
             }
         }
         record_cayenne_write_phase(self.table_name(), "staged_round_check", check_started);
@@ -2567,6 +2768,7 @@ impl CayenneTableProvider {
         round_positions: &mut BTreeMap<String, u64>,
         id: StagedBatchId,
         number: u64,
+        checkpoint: Option<&CheckpointStep>,
         write_key: String,
         files: Vec<StagedFile>,
         rows: u64,
@@ -2611,6 +2813,26 @@ impl CayenneTableProvider {
             .map_or(committed, |ahead| ahead.max(committed));
         if number <= position {
             return Checked::InRound { position };
+        }
+        // A follower can stage a batch before promotion and send it to
+        // this table during recovery. Only the prefix the current writer
+        // verified may commit while a later record is unreadable.
+        if let Some(reason) = self.held_rows().and_then(|held| held.read_error())
+            && !checkpoint
+                .and_then(CheckpointStep::ingest_log_writes)
+                .is_some_and(|(after, position)| {
+                    self.held_rows()
+                        .is_some_and(|held| held.verified_replay(&id.slice, after, position))
+                })
+        {
+            return Checked::Answered(
+                StagedBatchRefusedSnafu {
+                    table: self.table_name(),
+                    rows,
+                    reason,
+                }
+                .fail(),
+            );
         }
         if number != position + 1 {
             // Out of order whether or not the batches ahead of it in the round
@@ -2734,6 +2956,7 @@ impl CayenneTableProvider {
             written,
             committed_position: committed,
             discard_on_failure: discards_on_failure(staged_here, written_not_before_ms.is_some()),
+            checkpoint: None,
             inline: None,
             text_runs,
             _commit_hold: commit_hold,
@@ -3123,6 +3346,7 @@ impl CayenneTableProvider {
             stats,
             written,
             discard_on_failure: false,
+            checkpoint: None,
             inline: Some(Box::new(AcceptedRows {
                 entry_id: entry.inlined_id.clone(),
                 entry: Some(entry),
@@ -3381,10 +3605,14 @@ impl CayenneTableProvider {
                         number: batch.position_number,
                         rows: batch.rows,
                         written_ms: batch.written.map(|written| written.newest_ms),
+                        checkpoint: batch.checkpoint.as_ref(),
                     };
                     let reserved_delta = self.reserve_live_rows_delta();
                     let batch_started = Instant::now();
-                    let added = if batch.rows == 0 {
+                    let added = if let Err(error) = self.staged_checkpoint_follows(&position).await
+                    {
+                        Err(error)
+                    } else if batch.rows == 0 {
                         match self.native_catalog() {
                             Ok(catalog) => catalog
                                 .advance_sidecar_counters(
@@ -3486,6 +3714,19 @@ impl CayenneTableProvider {
             self,
             buffered.iter().any(|(_, batch, _)| batch.inline.is_some()),
         );
+        // A scan lists a batch's data files once this commit is accepted,
+        // ahead of their publish below: one that does reads the batch's
+        // writes from them, not from the dataset's held rows.
+        if let Some(held) = self.held_rows() {
+            for (_, batch, _) in &buffered {
+                if batch.inline.is_none()
+                    && let Some((after, position)) = batch.ingest_log_writes()
+                    && let Some((file, _)) = batch.files.first()
+                {
+                    held.committing(after, position, file.clone());
+                }
+            }
+        }
         let commit_started = Instant::now();
         let flushed = receipts
             .within(self.catalog().commit_pending_for(self.table_id()))
@@ -3529,7 +3770,14 @@ impl CayenneTableProvider {
                     }
                     published.push((reply, batch, reserved_delta));
                 }
-                Err(error) => recorded.answers.push((reply, Err(error))),
+                Err(error) => {
+                    if let Some(held) = self.held_rows()
+                        && let Some((_, position)) = batch.ingest_log_writes()
+                    {
+                        held.not_committed(position);
+                    }
+                    recorded.answers.push((reply, Err(error)));
+                }
             }
         }
         match &flushed {
@@ -3575,6 +3823,14 @@ impl CayenneTableProvider {
         let inline_published = self
             .publish_inline_appends_under_held_fence(appended, !published_files)
             .await;
+        if let Some(position) = published
+            .iter()
+            .filter_map(|(_, batch, _)| batch.ingest_log_writes())
+            .map(|(_, position)| position)
+            .max()
+        {
+            self.publish_held_rows_under_held_fence(position);
+        }
         inline_publish.disarm();
         // As an inline append does: the feed may wait for the applier, so it
         // runs under the write lock alone.
@@ -3742,7 +3998,9 @@ impl CayenneTableProvider {
             .fail();
         };
         let activity_key = self.staged_slice_activity_key();
+        let checkpoints_key = self.staged_checkpoints_key();
         let written = [(position.slice.to_string(), written_ms)];
+        let number = [(position.slice.to_string(), position.number)];
         let rows = self
             .snapshot_file_rows(snapshot_id, files, sequence)
             .await?;
@@ -3751,13 +4009,7 @@ impl CayenneTableProvider {
             .add_new_snapshot_files_and_advance_counters_under(
                 &rows,
                 full_text_runs,
-                &[
-                    (
-                        position.key.as_str(),
-                        &[(position.slice.to_string(), position.number)],
-                    ),
-                    (activity_key.as_str(), written.as_slice()),
-                ],
+                &position.counters(&activity_key, &written, &number, &checkpoints_key),
                 // The files' checks were made by this table: a takeover since
                 // it opened, which its gate refuses, may have let another
                 // instance's orphan sweep remove them.
@@ -3806,19 +4058,15 @@ impl CayenneTableProvider {
             .fail();
         };
         let activity_key = self.staged_slice_activity_key();
+        let checkpoints_key = self.staged_checkpoints_key();
         let written = [(position.slice.to_string(), written_ms)];
+        let number = [(position.slice.to_string(), position.number)];
         let held = self
             .native_catalog()?
             .add_inlined_data_and_advance_counters_under(
                 vec![entry],
                 sequence,
-                &[
-                    (
-                        position.key.as_str(),
-                        &[(position.slice.to_string(), position.number)],
-                    ),
-                    (activity_key.as_str(), written.as_slice()),
-                ],
+                &position.counters(&activity_key, &written, &number, &checkpoints_key),
                 // The entry's checks were made by this table: after a takeover
                 // since it opened, which its gate refuses, another instance
                 // may have committed the batch and flushed its rows to a file.
@@ -3875,6 +4123,107 @@ impl CayenneTableProvider {
     /// newest file of each slice's last batch with files.
     fn staged_slice_activity_key(&self) -> String {
         format!("{STAGED_SLICE_ACTIVITY_KEY}/{}", self.table_name())
+    }
+
+    /// The key under which the dataset's log keeps its checkpoints.
+    pub(super) fn staged_checkpoints_key(&self) -> String {
+        format!("{STAGED_CHECKPOINTS_KEY}/{}", self.table_name())
+    }
+
+    /// The position the dataset has committed for each checkpoint name
+    /// ([`StagedCheckpoint`]), as its log holds it; a name no batch has
+    /// committed is absent.
+    /// # Errors
+    /// Returns an error when the table's metastore keeps no checkpoints, or
+    /// its log cannot be read.
+    pub async fn staged_checkpoints(&self) -> Result<Vec<(String, u64)>> {
+        let stored = self
+            .native_catalog()?
+            .sidecar_counters(&self.staged_checkpoints_key())
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        // A checkpoint's position is taken from a `u64` no larger than
+        // `i64::MAX`, so it is never negative.
+        Ok(stored
+            .into_iter()
+            .map(|(name, position)| (name, u64::try_from(position).unwrap_or(0)))
+            .collect())
+    }
+
+    /// `checkpoint` as its batch's commit applies it, once it is one this
+    /// dataset can record.
+    fn staged_checkpoint_counter(
+        &self,
+        checkpoint: Option<StagedCheckpoint>,
+        rows: u64,
+    ) -> Result<Option<CheckpointStep>> {
+        let Some(StagedCheckpoint {
+            name,
+            after,
+            position,
+        }) = checkpoint
+        else {
+            return Ok(None);
+        };
+        let refused = |reason: String| {
+            StagedBatchRefusedSnafu {
+                table: self.table_name(),
+                rows,
+                reason,
+            }
+            .build()
+        };
+        if rows == 0 {
+            return Err(refused(
+                "it carries a checkpoint and no rows for the checkpoint to commit with".to_string(),
+            ));
+        }
+        if name.is_empty() {
+            return Err(refused("its checkpoint names no source".to_string()));
+        }
+        let (Ok(after), Ok(position)) = (i64::try_from(after), i64::try_from(position)) else {
+            return Err(refused(format!(
+                "its checkpoint, from position {after} to {position}, is over {}",
+                i64::MAX
+            )));
+        };
+        if position <= after {
+            return Err(refused(format!(
+                "its checkpoint reaches position {position}, which is not past {after}, the position it follows"
+            )));
+        }
+        Ok(Some(CheckpointStep {
+            after,
+            counter: [(name, position)],
+        }))
+    }
+
+    /// Refuse a batch whose checkpoint does not follow the dataset's, read
+    /// with the changes of the record being built: the batches recorded ahead
+    /// of it in the round have moved it.
+    async fn staged_checkpoint_follows(&self, position: &SlicePosition<'_>) -> Result<()> {
+        let Some(step) = position.checkpoint else {
+            return Ok(());
+        };
+        let committed = self
+            .native_catalog()?
+            .sidecar_counter(&self.staged_checkpoints_key(), step.name())
+            .await
+            .map_err(|source| Error::Catalog { source })?
+            .unwrap_or(0);
+        ensure!(
+            committed == step.after,
+            StagedBatchRefusedSnafu {
+                table: self.table_name(),
+                rows: position.rows,
+                reason: format!(
+                    "its checkpoint follows position {} of '{}', and the dataset has committed that source through {committed}",
+                    step.after,
+                    step.name()
+                ),
+            }
+        );
+        Ok(())
     }
 
     /// The key under which the dataset's log keeps its retirement mark.
@@ -4170,6 +4519,60 @@ impl CayenneTableProvider {
     #[must_use]
     pub fn stages_files(&self) -> bool {
         self.ensure_stages_files().is_ok()
+    }
+
+    /// Where the dataset's ingest write-ahead log lies, for a table that can
+    /// keep one: it takes staged batches, and the dataset's folder is a local
+    /// directory, where the log lies beside the data path.
+    pub(super) fn ingest_log_place(&self) -> Option<std::path::PathBuf> {
+        if !self.stages_files() {
+            return None;
+        }
+        let folder = self.dataset_storage()?.local_dataset_folder()?;
+        Some(folder.join(INGEST_LOG_DIR))
+    }
+
+    /// The dataset's local ingest log and this table's view of its rows.
+    /// The caller decides from a single observation of the write gate
+    /// whether it may open the log or only inspect a follower snapshot.
+    #[must_use]
+    pub fn ingest_log(&self) -> Option<(std::path::PathBuf, Arc<TableHeldRows>)> {
+        Some((self.ingest_log_place()?, Arc::clone(self.held_rows()?)))
+    }
+
+    /// Record in the dataset's location whether its ingest log may hold writes the dataset has
+    /// not committed, durably before this returns. While it may, the head of the dataset's log
+    /// lists the feature [`object_store_occ::headlog::INGEST_LOG`], and a build that keeps no
+    /// ingest log refuses the location: it does not serve the dataset without those writes. A
+    /// stager records `true` before its log takes a write, and `false` once the log holds none.
+    /// # Errors
+    /// Returns an error when the table's metastore lists no features, on an instance that does
+    /// not write the dataset, and when the commit is not accepted.
+    pub async fn set_ingest_log_open(&self, open: bool) -> Result<()> {
+        self.native_catalog()?
+            .set_head_feature(
+                &format!("{HEAD_FEATURES_KEY}/{}", self.table_name()),
+                object_store_occ::headlog::INGEST_LOG,
+                open,
+            )
+            .await
+            .map_err(|source| Error::Catalog { source })
+    }
+
+    /// Whether the dataset's location records that its ingest log may hold writes the dataset
+    /// has not committed ([`Self::set_ingest_log_open`]).
+    /// # Errors
+    /// Returns an error when the table's metastore lists no features, and on an instance that
+    /// does not write the dataset or whose writer is committing.
+    pub async fn ingest_log_open(&self) -> Result<bool> {
+        let features = self
+            .native_catalog()?
+            .head_features(&format!("{HEAD_FEATURES_KEY}/{}", self.table_name()))
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        Ok(features
+            .iter()
+            .any(|feature| feature == object_store_occ::headlog::INGEST_LOG))
     }
 
     /// Refuse a table whose appends cannot be staged on one instance and
@@ -4761,7 +5164,9 @@ mod tests {
     use prost::Message;
 
     use super::{
-        PartitionValuesRecord, RecordKind, StagedBatch, StagedBatchId, StagedFile,
+        Error, PartitionValuesRecord, RecordKind, STAGED_BATCH_FORMAT,
+        STAGED_BATCH_FORMAT_CHECKPOINT, STAGED_BATCH_FORMAT_LEGACY_CHECKPOINT, StagedBatch,
+        StagedBatchId, StagedBatchRecord, StagedCheckpoint, StagedCheckpointRecord, StagedFile,
         StagedFileRecord, StagedTextRun, StagedTextRunFile, is_text_run_name, split_by_record_kind,
     };
 
@@ -4897,7 +5302,31 @@ mod tests {
     }
 
     #[test]
-    fn a_declaration_round_trips_its_text_runs() {
+    fn staged_batch_versions_preserve_text_runs_and_checkpoints() {
+        #[derive(Clone, PartialEq, Message)]
+        struct FormatOneTextRuns {
+            #[prost(uint32, tag = "1")]
+            format: u32,
+            #[prost(message, repeated, tag = "12")]
+            text_runs: Vec<super::StagedTextRunRecord>,
+        }
+
+        #[derive(Clone, PartialEq, Message)]
+        struct FormatTwoCheckpoint {
+            #[prost(uint32, tag = "1")]
+            format: u32,
+            #[prost(string, tag = "3")]
+            write_key: String,
+            #[prost(uint64, tag = "5")]
+            rows: u64,
+            #[prost(string, tag = "7")]
+            slice: String,
+            #[prost(uint64, tag = "8")]
+            number: u64,
+            #[prost(message, optional, tag = "12")]
+            checkpoint: Option<StagedCheckpointRecord>,
+        }
+
         let runs = vec![StagedTextRun {
             index_key: "fts-v1-key".into(),
             run_name: format!("{}.fts", "ab".repeat(32)),
@@ -4926,13 +5355,113 @@ mod tests {
             partition_spec: Vec::new(),
             written_not_before_ms: Some(1),
             inline: None,
+            checkpoint: None,
             text_runs: runs.clone(),
             hold: None,
         };
         let files = batch.files.clone();
-        let decoded = StagedBatch::decode(&batch.encode()).expect("decode the batch");
+        let bytes = batch.encode();
+        let mut record = StagedBatchRecord::decode(bytes.as_slice()).expect("read format 1");
+        assert_eq!(record.format, STAGED_BATCH_FORMAT);
+        assert_eq!(record.text_runs_or_legacy_checkpoint.len(), 1);
+        assert_eq!(record.checkpoint, None);
+        let trunk = FormatOneTextRuns::decode(bytes.as_slice()).expect("read format 1 fields");
+        assert_eq!(trunk.format, STAGED_BATCH_FORMAT);
+        assert_eq!(trunk.text_runs.len(), 1);
+        assert_eq!(trunk.text_runs[0].index_key, "fts-v1-key");
+        assert_eq!(
+            record.text_runs_or_legacy_checkpoint[0],
+            trunk.text_runs[0].encode_to_vec()
+        );
+        let mut decoded = StagedBatch::decode(&bytes).expect("decode format 1");
         assert_eq!(decoded.text_runs, runs);
         assert_eq!(decoded.files, files);
+
+        let checkpoint = StagedCheckpoint {
+            name: "ingest-wal".to_owned(),
+            after: 0,
+            position: 3,
+        };
+        let legacy_bytes = FormatTwoCheckpoint {
+            format: STAGED_BATCH_FORMAT_LEGACY_CHECKPOINT,
+            write_key: "w".to_owned(),
+            rows: 3,
+            slice: "s".to_owned(),
+            number: 1,
+            checkpoint: Some(StagedCheckpointRecord {
+                name: checkpoint.name.clone(),
+                after: checkpoint.after,
+                position: checkpoint.position,
+            }),
+        }
+        .encode_to_vec();
+        let legacy = StagedBatch::decode(&legacy_bytes).expect("decode format 2");
+        assert_eq!(legacy.checkpoint, Some(checkpoint.clone()));
+        assert_eq!(legacy.text_runs, Vec::<StagedTextRun>::new());
+        assert_eq!(legacy.write_key, "w");
+        assert_eq!(legacy.rows, 3);
+        assert_eq!(legacy.id.slice, "s");
+        assert_eq!(legacy.id.number, 1);
+
+        decoded.checkpoint = Some(checkpoint.clone());
+        let combined = decoded.encode();
+        let combined_record =
+            StagedBatchRecord::decode(combined.as_slice()).expect("read format 3");
+        assert_eq!(combined_record.format, STAGED_BATCH_FORMAT_CHECKPOINT);
+        assert_eq!(combined_record.text_runs_or_legacy_checkpoint.len(), 1);
+        assert_eq!(
+            combined_record.checkpoint,
+            Some(StagedCheckpointRecord {
+                name: checkpoint.name.clone(),
+                after: checkpoint.after,
+                position: checkpoint.position,
+            })
+        );
+        let combined = StagedBatch::decode(&combined).expect("decode format 3");
+        assert_eq!(combined.checkpoint, Some(checkpoint));
+        assert_eq!(combined.text_runs, runs);
+        assert_eq!(combined.files, files);
+
+        let mut malformed = combined_record;
+        malformed.format = STAGED_BATCH_FORMAT;
+        assert!(matches!(
+            StagedBatch::decode(&malformed.encode_to_vec()),
+            Err(Error::StagedBatchUndecodable { .. })
+        ));
+        malformed.format = STAGED_BATCH_FORMAT_CHECKPOINT;
+        malformed.checkpoint = None;
+        assert!(matches!(
+            StagedBatch::decode(&malformed.encode_to_vec()),
+            Err(Error::StagedBatchUndecodable { .. })
+        ));
+        malformed.format = STAGED_BATCH_FORMAT_LEGACY_CHECKPOINT;
+        malformed.checkpoint = Some(StagedCheckpointRecord {
+            name: "ingest-wal".to_owned(),
+            after: 0,
+            position: 3,
+        });
+        assert!(matches!(
+            StagedBatch::decode(&malformed.encode_to_vec()),
+            Err(Error::StagedBatchUndecodable { .. })
+        ));
+        malformed.checkpoint = None;
+        malformed.text_runs_or_legacy_checkpoint.push(Vec::new());
+        assert!(matches!(
+            StagedBatch::decode(&malformed.encode_to_vec()),
+            Err(Error::StagedBatchUndecodable { .. })
+        ));
+
+        record.format = STAGED_BATCH_FORMAT_LEGACY_CHECKPOINT;
+        record.text_runs_or_legacy_checkpoint.clear();
+        assert!(matches!(
+            StagedBatch::decode(&record.encode_to_vec()),
+            Err(Error::StagedBatchUndecodable { .. })
+        ));
+        record.format = 4;
+        assert!(matches!(
+            StagedBatch::decode(&record.encode_to_vec()),
+            Err(Error::StagedBatchUndecodable { .. })
+        ));
     }
 
     #[test]

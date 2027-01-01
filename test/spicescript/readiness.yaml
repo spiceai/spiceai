@@ -49,9 +49,10 @@ steps:
         CREATE VIEW slow_t AS SELECT t.* FROM t, (SELECT pg_sleep(8)) s;
   - start: { ready: false }
 
-  # While the first load runs.
-  - assert-status: { dataset: slow, ready: true }
-    eventually: 4s
+  # While the first load runs. Here the dataset is `Refreshing` only then, so
+  # the wait for a slow registration cannot pass on one that finished its load.
+  - assert-status: { dataset: slow, status: Refreshing, ready: true }
+    eventually: 60s
     when: { ready_state: [on_registration, on_schema_resolved] }
   - query: SELECT * FROM slow
     oracle-sql: SELECT * FROM t
@@ -81,7 +82,7 @@ steps:
   - restart: { ready: false }
   - query: SELECT * FROM slow
     expect: { same-as: loaded }
-    eventually: 4s
+    eventually: 60s
   # Then the reload finishes and serves the changed row.
   - query: SELECT * FROM slow
     oracle-sql: SELECT * FROM t

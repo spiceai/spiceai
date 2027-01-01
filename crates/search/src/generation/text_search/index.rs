@@ -80,6 +80,21 @@ fn needs_unique_field(primary_key: &[String], search_fields: &[String]) -> bool 
     primary_key.len() > 1 || primary_key.iter().any(|p| search_fields.contains(p))
 }
 
+/// Whether `field` is a fast integer that `create_tantivy_schema` added as a stored column rather
+/// than as a primary key. Reads the field order of the schema the index was created with, because
+/// the configured primary key can change while the index directory is kept.
+pub(super) fn is_fast_metadata_integer(schema: &Schema, field: tantivy::schema::Field) -> bool {
+    let entry = schema.get_field_entry(field);
+    matches!(entry.field_type().value_type(), Type::I64 | Type::U64)
+        && entry.is_stored()
+        && entry.is_indexed()
+        && entry.is_fast()
+        && schema
+            .fields()
+            .take_while(|(other, _)| *other != field)
+            .any(|(_, other)| is_tokenized(other.field_type()))
+}
+
 /// A [`TextOptions`] for the default English analyzer.
 /// The `text_match` in-memory fallback uses these default options.
 pub(crate) fn tokenized_text_options() -> TextOptions {
@@ -1245,7 +1260,7 @@ impl FullTextDatabaseIndex {
 
     // Adds the Arrow [`Field`] as a stored and indexed field. With `fast`, a numeric or boolean
     // field is also a columnar fast field, so matches can read it without decoding stored
-    // documents.
+    // documents, and range filters scan it instead of visiting every distinct value in range.
     //
     // Note: for Utf8, does not tokenize.
     fn add_to_tantivy_schema(
@@ -1301,6 +1316,8 @@ impl FullTextDatabaseIndex {
         Ok(())
     }
 
+    // [`is_fast_metadata_integer`] relies on this field order: primary keys, search fields, then
+    // the other stored columns.
     fn create_tantivy_schema(
         base_table: &Arc<dyn TableProvider>,
         search_fields: &[String],
@@ -1342,7 +1359,15 @@ impl FullTextDatabaseIndex {
                 && !search_fields.contains(f)
                 && let Some((_, field)) = schema.column_with_name(f)
             {
-                Self::add_to_tantivy_schema(&mut schema_builder, field, false)?;
+                Self::add_to_tantivy_schema(
+                    &mut schema_builder,
+                    field,
+                    // Tantivy does not write a fast column whose name contains a NUL byte, and
+                    // cuts a longer name to `u16::MAX` bytes.
+                    field.data_type().is_integer()
+                        && !f.contains('\0')
+                        && u16::try_from(f.len()).is_ok(),
+                )?;
             }
         }
 
@@ -1439,8 +1464,9 @@ mod tests {
     };
     use arrow_schema::{ArrowError, Schema};
     use datafusion::datasource::{MemTable, TableProvider};
+    use datafusion::logical_expr::TableProviderFilterPushDown;
     use datafusion::physical_plan::collect;
-    use datafusion::prelude::SessionContext;
+    use datafusion::prelude::{Expr, SessionContext, col, lit, not};
     use futures::{StreamExt, TryStreamExt};
     use spice_table::{Index, WriteWindow};
     use std::time::Duration;
@@ -4315,5 +4341,639 @@ mod tests {
                 .collect();
             assert_eq!(indexed, fallback, "query {query}");
         }
+    }
+
+    /// A table keyed on `id`, searching `content`, with every other column of `rows` stored.
+    fn index_with_stored_columns(
+        rows: &RecordBatch,
+        directory: Option<&Path>,
+    ) -> Result<FullTextDatabaseIndex, super::super::Error> {
+        let stored = rows
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect::<Vec<_>>();
+        FullTextDatabaseIndex::try_new(
+            Arc::new(
+                MemTable::try_new(rows.schema(), vec![vec![rows.clone()]])
+                    .expect("Failed to create test table"),
+            ),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            directory.map(Path::to_path_buf),
+            &stored,
+            false,
+        )
+    }
+
+    /// Creates `directory` with the schema [`index_with_stored_columns`] uses, except that stored
+    /// integer columns are not fast, as earlier versions wrote it.
+    fn create_directory_without_fast_metadata(rows: &RecordBatch, directory: &Path) {
+        let index = index_with_stored_columns(rows, None).expect("failed to create the index");
+        let schema = index.reader.searcher().schema().clone();
+        let mut fields = serde_json::to_value(&schema).expect("schema serializes");
+        for field in fields.as_array_mut().expect("a schema is a list of fields") {
+            let name = field["name"].as_str().expect("field name").to_string();
+            let handle = schema.get_field(&name).expect("field exists");
+            if is_fast_metadata_integer(&schema, handle) {
+                field["options"]["fast"] = serde_json::Value::Bool(false);
+            }
+        }
+        let old: tantivy::schema::Schema =
+            serde_json::from_value(fields).expect("schema deserializes");
+        drop(tantivy::Index::create_in_dir(directory, old).expect("failed to create the index"));
+    }
+
+    fn is_fast(index: &FullTextDatabaseIndex, column: &str) -> bool {
+        let searcher = index.reader.searcher();
+        let schema = searcher.schema();
+        schema
+            .get_field_entry(schema.get_field(column).expect("column is in the index"))
+            .is_fast()
+    }
+
+    /// Writes `rows` through [`Index::compute_index`] and leaves them in one segment of their own.
+    async fn write_segment(index: &FullTextDatabaseIndex, rows: RecordBatch) {
+        let segment_ids = |index: &FullTextDatabaseIndex| {
+            index.reader.reload().expect("failed to reload the reader");
+            index
+                .reader
+                .searcher()
+                .segment_readers()
+                .iter()
+                .map(tantivy::SegmentReader::segment_id)
+                .collect::<Vec<_>>()
+        };
+        // A background merge would race the one below.
+        index
+            .writer
+            .lock()
+            .await
+            .set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        let before = segment_ids(index);
+        index
+            .compute_index(vec![rows])
+            .await
+            .expect("failed to compute_index");
+        let added = segment_ids(index)
+            .into_iter()
+            .filter(|id| !before.contains(id))
+            .collect::<Vec<_>>();
+        if added.len() > 1 {
+            merge_segments(index, &added).await;
+        }
+        assert_eq!(segment_ids(index).len(), before.len() + 1);
+    }
+
+    async fn merge_segments(index: &FullTextDatabaseIndex, ids: &[tantivy::index::SegmentId]) {
+        let writer = Arc::clone(&index.writer);
+        let ids = ids.to_vec();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "waits for the explicit merge on a blocking thread"
+        )]
+        tokio::task::spawn_blocking(move || writer.blocking_lock().merge(&ids).wait())
+            .await
+            .expect("the merge task completes")
+            .expect("failed to merge segments");
+        index.reader.reload().expect("failed to reload the reader");
+    }
+
+    /// The `id` and score of each hit, in result order.
+    async fn ranked(
+        index: &FullTextDatabaseIndex,
+        query: &str,
+        filters: &[Expr],
+        limit: usize,
+    ) -> Vec<(i64, f64)> {
+        index.reader.reload().expect("failed to reload the reader");
+        let search = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let filters = search
+            .translate_filters(filters)
+            .expect("filters translate");
+        let batches: Vec<RecordBatch> = search
+            .search(query.to_string(), filters, limit)
+            .expect("Failed to search")
+            .try_collect()
+            .await
+            .expect("Failed to collect search results");
+        batches
+            .iter()
+            .flat_map(|rows| {
+                let ids = rows["id"]
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id is Int64")
+                    .values()
+                    .to_vec();
+                let scores = rows[crate::SEARCH_SCORE_COLUMN_NAME]
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("score is Float64")
+                    .values()
+                    .to_vec();
+                ids.into_iter().zip(scores)
+            })
+            .collect()
+    }
+
+    fn sorted_ids(hits: &[(i64, f64)]) -> Vec<i64> {
+        let mut ids = hits.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn ids_of(rows: &[RecordBatch]) -> Vec<i64> {
+        let mut ids = rows
+            .iter()
+            .flat_map(|rows| {
+                rows["id"]
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id is Int64")
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Whether the pushed range `filter` reads the fast field, judged on the document `id`.
+    fn served_by_fast_field(index: &FullTextDatabaseIndex, filter: &Expr, id: i64) -> bool {
+        let searcher = index.reader.searcher();
+        let schema = searcher.schema().clone();
+        let query = tantivy_datafusion_filter::translate_filter(&schema, filter)
+            .expect("the filter translates");
+        let key =
+            tantivy::Term::from_field_i64(schema.get_field("id").expect("id is in the index"), id);
+        let address = searcher
+            .search(
+                &tantivy::query::TermQuery::new(key, IndexRecordOption::Basic),
+                &tantivy::collector::DocSetCollector,
+            )
+            .expect("id lookup")
+            .into_iter()
+            .next()
+            .expect("the document exists");
+        let explanation = query
+            .explain(&searcher, address)
+            .expect("the document matches the range");
+        serde_json::to_value(&explanation).expect("explanation serializes")["description"]
+            == "Const"
+    }
+
+    #[test]
+    fn only_stored_integer_columns_become_fast_metadata() {
+        let longest = "n".repeat(usize::from(u16::MAX));
+        let too_long = format!("{longest}n");
+        let types = [
+            ("i8", DataType::Int8, true),
+            ("i16", DataType::Int16, true),
+            ("i32", DataType::Int32, true),
+            ("i64", DataType::Int64, true),
+            ("u8", DataType::UInt8, true),
+            ("u16", DataType::UInt16, true),
+            ("u32", DataType::UInt32, true),
+            ("u64", DataType::UInt64, true),
+            ("nul\0name", DataType::Int64, false),
+            (longest.as_str(), DataType::Int64, true),
+            (too_long.as_str(), DataType::Int64, false),
+            ("f16", DataType::Float16, false),
+            ("f32", DataType::Float32, false),
+            ("f64", DataType::Float64, false),
+            ("bool", DataType::Boolean, false),
+            ("utf8", DataType::Utf8, false),
+            ("large_utf8", DataType::LargeUtf8, false),
+            ("utf8_view", DataType::Utf8View, false),
+            ("binary", DataType::Binary, false),
+            ("large_binary", DataType::LargeBinary, false),
+            ("binary_view", DataType::BinaryView, false),
+        ];
+        let mut fields = vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("content", DataType::Utf8, false),
+        ];
+        fields.extend(
+            types
+                .iter()
+                .map(|(n, t, _)| Field::new(*n, t.clone(), true)),
+        );
+        let index =
+            index_with_stored_columns(&RecordBatch::new_empty(Arc::new(Schema::new(fields))), None)
+                .expect("failed to create the index");
+        let searcher = index.reader.searcher();
+        let schema = searcher.schema();
+
+        for (name, _, integer) in types {
+            let field = schema.get_field(name).expect("column is in the index");
+            let entry = schema.get_field_entry(field);
+            let name = &name[..name.len().min(20)];
+            assert_eq!(entry.is_fast(), integer, "{name}");
+            assert_eq!(is_fast_metadata_integer(schema, field), integer, "{name}");
+            assert!(entry.is_stored() && entry.is_indexed(), "{name}");
+        }
+        let id = schema.get_field("id").expect("id is in the index");
+        assert!(schema.get_field_entry(id).is_fast());
+        assert!(
+            !is_fast_metadata_integer(schema, id),
+            "a primary key is not metadata"
+        );
+    }
+
+    const SIGNED: [Option<i64>; 12] = [
+        None,
+        Some(i64::MIN),
+        Some(i64::MIN + 1),
+        Some(-5),
+        Some(-1),
+        Some(0),
+        Some(1),
+        Some(1 << 53),
+        Some((1 << 53) + 1),
+        Some((1 << 53) + 2),
+        Some(i64::MAX - 1),
+        Some(i64::MAX),
+    ];
+    const UNSIGNED: [Option<u64>; 12] = [
+        Some(0),
+        Some(1),
+        Some(2),
+        None,
+        Some(1 << 53),
+        Some((1 << 53) + 1),
+        Some((1 << 53) + 2),
+        Some(i64::MAX as u64),
+        Some(i64::MAX as u64 + 1),
+        Some(u64::MAX - 2),
+        Some(u64::MAX - 1),
+        Some(u64::MAX),
+    ];
+
+    fn integer_rows(ids: &[i64], signed: &[Option<i64>], unsigned: &[Option<u64>]) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("content", DataType::Utf8, false),
+                Field::new("s", DataType::Int64, true),
+                Field::new("u", DataType::UInt64, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(StringArray::from(vec!["common"; ids.len()])),
+                Arc::new(Int64Array::from(signed.to_vec())),
+                Arc::new(UInt64Array::from(unsigned.to_vec())),
+            ],
+        )
+        .expect("Failed to create test batch")
+    }
+
+    /// Two segments that share the values, NULLs included, and one with only NULLs.
+    async fn integer_range_index() -> (FullTextDatabaseIndex, Vec<RecordBatch>) {
+        let segments = vec![
+            integer_rows(&(0..12).collect::<Vec<_>>(), &SIGNED, &UNSIGNED),
+            integer_rows(&(12..24).collect::<Vec<_>>(), &SIGNED, &UNSIGNED),
+            integer_rows(&[24, 25], &[None, None], &[None, None]),
+        ];
+        let index = index_with_stored_columns(&segments[0], None).expect("failed to create index");
+        for rows in &segments {
+            write_segment(&index, rows.clone()).await;
+        }
+        (index, segments)
+    }
+
+    /// Every integer range over `rows` returns the rows DataFusion selects from `rows`, and is
+    /// served by the fast field.
+    async fn assert_ranges_select(index: &FullTextDatabaseIndex, rows: &[RecordBatch]) {
+        let context = SessionContext::new();
+        let mut filters = Vec::new();
+        let signed = SIGNED.iter().flatten().map(|v| ("s", lit(*v)));
+        let unsigned = UNSIGNED.iter().flatten().map(|v| ("u", lit(*v)));
+        let bounds = signed.chain(unsigned).collect::<Vec<_>>();
+        for (column, bound) in &bounds {
+            let column = || col(*column);
+            filters.extend([
+                (true, column().lt(bound.clone())),
+                (true, column().lt_eq(bound.clone())),
+                (true, column().gt(bound.clone())),
+                (true, column().gt_eq(bound.clone())),
+                (true, bound.clone().lt(column())),
+                (true, bound.clone().gt_eq(column())),
+                (false, not(column().lt(bound.clone()))),
+                (false, not(column().gt_eq(bound.clone()))),
+            ]);
+        }
+        for (column, low) in &bounds {
+            for (_, high) in bounds.iter().filter(|(other, _)| other == column) {
+                filters.push((true, col(*column).between(low.clone(), high.clone())));
+                filters.push((false, col(*column).not_between(low.clone(), high.clone())));
+            }
+        }
+
+        let table = context
+            .read_batches(rows.to_vec())
+            .expect("failed to read the rows");
+        let search = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let mut on_fast_field = 0;
+        for (positive, filter) in filters {
+            let selected = ids_of(
+                &table
+                    .clone()
+                    .filter(filter.clone())
+                    .expect("valid filter")
+                    .collect()
+                    .await
+                    .expect("DataFusion evaluates the filter"),
+            );
+            let pushed = search.classify_filters(&[&filter]).remove(0);
+            if pushed == TableProviderFilterPushDown::Unsupported {
+                assert!(!positive, "{filter} must be pushed down");
+                continue;
+            }
+            let mut found =
+                sorted_ids(&ranked(index, "common", std::slice::from_ref(&filter), 1000).await);
+            if pushed == TableProviderFilterPushDown::Inexact {
+                assert!(
+                    selected.iter().all(|id| found.contains(id)),
+                    "{filter} lost rows: {found:?} does not contain {selected:?}"
+                );
+                found.retain(|id| selected.contains(id));
+            }
+            assert_eq!(found, selected, "{filter}");
+            if positive && let Some(id) = selected.first() {
+                assert!(served_by_fast_field(index, &filter, *id), "{filter}");
+                on_fast_field += 1;
+            }
+        }
+        assert!(
+            on_fast_field > 100,
+            "only {on_fast_field} ranges had a match"
+        );
+    }
+
+    #[tokio::test]
+    async fn integer_ranges_select_the_same_rows_as_sql() {
+        let (index, rows) = integer_range_index().await;
+        assert_ranges_select(&index, &rows).await;
+    }
+
+    #[tokio::test]
+    async fn integer_ranges_follow_replaced_deleted_and_merged_documents() {
+        let (index, _) = integer_range_index().await;
+        let replaced = integer_rows(
+            &[3, 14, 25],
+            &[Some(i64::MAX), None, Some(-1)],
+            &[None, Some(1 << 53), Some(u64::MAX)],
+        );
+        index
+            .compute_index(vec![replaced.clone()])
+            .await
+            .expect("failed to compute_index");
+        index
+            .delete_by_keys(record_batch!(("id", Int64, [5, 20])).expect("key batch"))
+            .await
+            .expect("failed to delete_by_keys");
+        index.reader.reload().expect("failed to reload the reader");
+
+        let gone = [3, 14, 25, 5, 20];
+        let mut rows = vec![replaced];
+        for id in (0..26).filter(|id| !gone.contains(id)) {
+            let value = usize::try_from(id % 12).expect("small id");
+            let (signed, unsigned) = if id < 24 {
+                (SIGNED[value], UNSIGNED[value])
+            } else {
+                (None, None)
+            };
+            rows.push(integer_rows(&[id], &[signed], &[unsigned]));
+        }
+        assert_ranges_select(&index, &rows).await;
+
+        let ids = index
+            .reader
+            .searcher()
+            .segment_readers()
+            .iter()
+            .map(tantivy::SegmentReader::segment_id)
+            .collect::<Vec<_>>();
+        merge_segments(&index, &ids).await;
+        assert_eq!(index.reader.searcher().segment_readers().len(), 1);
+        assert_ranges_select(&index, &rows).await;
+    }
+
+    /// Backward compatibility: an index whose stored integer columns are not fast opens without a
+    /// rebuild, takes writes and returns the same rows as a new one.
+    #[tokio::test]
+    async fn an_index_without_fast_metadata_keeps_working() {
+        let rows = integer_rows(&(0..12).collect::<Vec<_>>(), &SIGNED, &UNSIGNED);
+        let old_directory = tempfile::tempdir().expect("failed to create a temporary directory");
+        let new_directory = tempfile::tempdir().expect("failed to create a temporary directory");
+        create_directory_without_fast_metadata(&rows, old_directory.path());
+
+        let old = index_with_stored_columns(&rows, Some(old_directory.path()))
+            .expect("an index without fast metadata still opens");
+        let new = index_with_stored_columns(&rows, Some(new_directory.path()))
+            .expect("failed to create the index");
+        let filter = col("s").gt_eq(lit(-1_i64));
+        for index in [&old, &new] {
+            write_segment(index, rows.clone()).await;
+            index
+                .compute_index(vec![integer_rows(
+                    &[3, 30],
+                    &[Some(7), Some(8)],
+                    &[None; 2],
+                )])
+                .await
+                .expect("failed to compute_index");
+        }
+        let expected = ranked(&new, "common", std::slice::from_ref(&filter), 1000).await;
+        assert_eq!(sorted_ids(&expected), [3, 4, 5, 6, 7, 8, 9, 10, 11, 30]);
+        assert_eq!(
+            sorted_ids(&ranked(&old, "common", std::slice::from_ref(&filter), 1000).await),
+            sorted_ids(&expected)
+        );
+        assert!(!is_fast(&old, "s"), "writes keep the persisted schema");
+        assert!(is_fast(&new, "s"));
+        assert!(!served_by_fast_field(&old, &filter, 30));
+        assert!(served_by_fast_field(&new, &filter, 30));
+
+        // An earlier version checks a new index against its own schema, which is not fast.
+        ensure_persisted_schema_matches(
+            new_directory.path(),
+            new.reader.searcher().schema(),
+            old.reader.searcher().schema(),
+            &BTreeMap::new(),
+        )
+        .expect("an earlier version still opens a new index");
+    }
+
+    #[tokio::test]
+    async fn two_tables_with_fast_metadata_stay_separate() {
+        let directories =
+            [(); 2].map(|()| tempfile::tempdir().expect("failed to create a temporary directory"));
+        let rows = [
+            integer_rows(&[1, 2], &[Some(1), Some(2)], &[None; 2]),
+            integer_rows(&[3, 4], &[Some(1), Some(2)], &[None; 2]),
+        ];
+        let indexes = [0, 1].map(|i| {
+            index_with_stored_columns(&rows[i], Some(directories[i].path()))
+                .expect("failed to create the index")
+        });
+        let (first, second) = tokio::join!(
+            indexes[0].compute_index(vec![rows[0].clone()]),
+            indexes[1].compute_index(vec![rows[1].clone()]),
+        );
+        first.expect("failed to compute_index");
+        second.expect("failed to compute_index");
+
+        index_with_stored_columns(&rows[1], Some(directories[0].path()))
+            .expect_err("a directory has one writer");
+
+        let filter = [col("s").gt_eq(lit(2_i64))];
+        for (index, expected) in indexes.iter().zip([2, 4]) {
+            assert_eq!(
+                sorted_ids(&ranked(index, "common", &filter, 1000).await),
+                [expected]
+            );
+            assert!(served_by_fast_field(index, &filter[0], expected));
+        }
+    }
+
+    /// A segment whose documents are all in range scores like any other segment, so an equal hit
+    /// in it is not pushed past the limit.
+    #[tokio::test]
+    async fn query_string_ranges_score_alike_in_every_segment() {
+        let covered = integer_rows(&[1, 2], &[Some(5), Some(6)], &[None; 2]);
+        let partial = integer_rows(&[3, 4], &[Some(7), Some(100)], &[None; 2]);
+        let old_directory = tempfile::tempdir().expect("failed to create a temporary directory");
+        create_directory_without_fast_metadata(&covered, old_directory.path());
+        let old = index_with_stored_columns(&covered, Some(old_directory.path()))
+            .expect("failed to open the index");
+        let new = index_with_stored_columns(&covered, None).expect("failed to create the index");
+        for index in [&old, &new] {
+            write_segment(index, covered.clone()).await;
+            write_segment(index, partial.clone()).await;
+        }
+        assert!(!is_fast(&old, "s"));
+        assert!(is_fast(&new, "s"));
+
+        let pushed = [col("id").gt_eq(lit(0_i64))];
+        let cases: [(&str, &[Expr]); 6] = [
+            ("common AND s:[1 TO 10]", &[]),
+            ("+common s:[1 TO 10]", &[]),
+            ("common AND (common AND s:[1 TO 10])", &[]),
+            ("common AND s:[1 TO 10]", &pushed),
+            ("s:[1 TO 10]", &pushed),
+            ("s:[1 TO 10]", &[]),
+        ];
+        for (query, filters) in cases {
+            for limit in [1, 2, 1000] {
+                let expected = ranked(&old, query, filters, limit).await;
+                assert_eq!(expected[0].0, 1, "{query}: the smallest key wins the tie");
+                assert_eq!(
+                    ranked(&new, query, filters, limit).await,
+                    expected,
+                    "{query}, limit {limit}, {filters:?}"
+                );
+            }
+        }
+
+        // Boosts whose product is exactly 1.0 hide the range from the rewrite.
+        let nested = "(common AND s:[1 TO 10]^0.5)^2";
+        let expected = ranked(&old, nested, &[], 1000).await;
+        let found = ranked(&new, nested, &[], 1000).await;
+        assert_eq!(sorted_ids(&found), sorted_ids(&expected));
+        for (id, score) in found {
+            let (_, before) = expected
+                .iter()
+                .find(|(other, _)| *other == id)
+                .expect("same rows");
+            let lost = if id < 3 { 1.0 } else { 0.0 };
+            assert!(
+                (before - score - lost).abs() < 1e-5,
+                "{id}: {before} {score}"
+            );
+        }
+    }
+
+    /// A column that was part of the primary key when the directory was created keeps its scores
+    /// after it leaves the configured key.
+    #[tokio::test]
+    async fn a_former_primary_key_column_is_not_rescored() {
+        let rows = |attributes: &[&str], timestamps: &[i64]| {
+            RecordBatch::try_from_iter(vec![
+                (
+                    "attributes",
+                    Arc::new(StringArray::from(attributes.to_vec())) as ArrayRef,
+                ),
+                (
+                    "id",
+                    Arc::new(Int64Array::from(timestamps.to_vec())) as ArrayRef,
+                ),
+                (
+                    "content",
+                    Arc::new(StringArray::from(vec!["term"; timestamps.len()])) as ArrayRef,
+                ),
+            ])
+            .expect("Failed to create test batch")
+        };
+        let covered = rows(&["a"], &[1]);
+        let directory = tempfile::tempdir().expect("failed to create a temporary directory");
+        let open = |primary_key: &[&str]| {
+            FullTextDatabaseIndex::try_new(
+                Arc::new(
+                    MemTable::try_new(covered.schema(), vec![vec![covered.clone()]])
+                        .expect("Failed to create test table"),
+                ),
+                vec!["content".to_string()],
+                Some(primary_key.iter().map(|p| (*p).to_string()).collect()),
+                Some(directory.path().to_path_buf()),
+                &["id".to_string(), "content".to_string()],
+                false,
+            )
+            .expect("failed to open the index")
+        };
+        let index = open(&["attributes", "id"]);
+        write_segment(&index, covered.clone()).await;
+        write_segment(&index, rows(&["b", "c"], &[2, 3])).await;
+        drop(index);
+
+        let index = open(&["attributes"]);
+        let query = "term AND id:[1 TO 2]";
+        let searcher = index.reader.searcher();
+        let schema = searcher.schema().clone();
+        assert!(is_fast(&index, "id"));
+        let content = schema
+            .get_field("content")
+            .expect("content is in the index");
+        let id = schema.get_field("id").expect("id is in the index");
+        let unwrapped = tantivy::query::QueryParser::for_index(searcher.index(), vec![content])
+            .parse_query(query)
+            .expect("the query parses");
+        let expected = searcher
+            .search(
+                &unwrapped,
+                &tantivy::collector::TopDocs::with_limit(10).order_by_score(),
+            )
+            .expect("search runs")
+            .into_iter()
+            .map(|(score, address)| {
+                let document: TantivyDocument = searcher.doc(address).expect("stored document");
+                let key = tantivy::schema::OwnedValue::from(
+                    document.get_first(id).expect("id is stored"),
+                );
+                let tantivy::schema::OwnedValue::I64(key) = key else {
+                    panic!("id is an integer, got {key:?}");
+                };
+                (key, f64::from(score))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sorted_ids(&expected), [1, 2]);
+        assert_eq!(ranked(&index, query, &[], 1000).await, expected);
+        assert_eq!(ranked(&index, query, &[], 1).await, expected[..1]);
     }
 }

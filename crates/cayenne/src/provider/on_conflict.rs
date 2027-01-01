@@ -708,6 +708,7 @@ async fn apply_mem_tier_delete(
     table: &CayenneTableProvider,
     filters: &[Expr],
 ) -> crate::provider::Result<u64> {
+    super::finish_when_dropped::commit_may_start();
     if is_delete_all(filters) {
         table.purge_mem_tier_all().await
     } else {
@@ -832,6 +833,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                 } else {
                     Some(self.table.lock_delete_publish().await)
                 };
+            super::finish_when_dropped::commit_may_start();
             // The catalog serves the rewrite from when it is applied; readers
             // keep the entries it replaces as they were until the publish.
             let awaiting_publish = self
@@ -844,6 +846,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                     Some(self.table.publication_outcome_flag()),
                 );
             }
+            crate::provider::update_exec::hold_update_for_test("before_delete_commit").await;
             let commit = self
                 .table
                 .metadata_catalog()
@@ -997,6 +1000,8 @@ pub(crate) struct BatchValidationResult {
     /// Count of reinsert-over-tombstone resurrections among the keys above; see
     /// [`OnConflictDeletions::reinserted_over_tombstone`].
     pub(crate) reinserted_over_tombstone: usize,
+    /// See [`OnConflictDeletions::superseded_in_both_lists`].
+    pub(crate) superseded_in_both_lists: usize,
 }
 
 pub(crate) struct PreparedInsertStream {
@@ -1149,6 +1154,9 @@ pub(crate) struct OnConflictDeletions {
     /// live-row delta. Counted ONCE per resurrected key even though the key is
     /// pushed to both a file and an inline list. See `apply_on_conflict_to_batch`.
     pub(crate) reinserted_over_tombstone: usize,
+    /// How many keys are in both a file and an inline list above for the one row
+    /// they replace ([`super::pk_index::RowLocation::FileOrInlined`]).
+    pub(crate) superseded_in_both_lists: usize,
 }
 
 impl OnConflictDeletions {
@@ -1192,7 +1200,8 @@ impl OnConflictDeletions {
             (self.deleted_pk_i64.len() + self.deleted_row_keys.len()).saturating_sub(reinserts);
         let inline_key_deletes = (self.deleted_inlined_pk_i64.len()
             + self.deleted_inlined_row_keys.len())
-        .saturating_sub(reinserts);
+        .saturating_sub(reinserts)
+        .saturating_sub(self.superseded_in_both_lists);
         file_key_deletes + position_deletes.saturating_sub(file_key_deletes) + inline_key_deletes
     }
 }
@@ -1498,6 +1507,8 @@ pub(crate) struct ProtectedSnapshotScan<'a> {
     pub(crate) json_keys: &'a [crate::json_shred::JsonKeyColumn],
     /// The query's predicate cache view, shared with its main branch.
     pub(crate) predicate_scan: Option<&'a Arc<super::predicate_cache::PredicateCacheScan>>,
+    /// The order each protected snapshot's files are read in.
+    pub(crate) sorted_ordering: super::sorted_runs::SortedScanOrdering,
 }
 
 pub(crate) struct PreparedProtectedSnapshotUpdate {
@@ -1593,6 +1604,7 @@ pub(crate) struct OnConflictValidationStream {
     pub(crate) deleted_inlined_pk_i64: Vec<i64>,
     pub(crate) deleted_inlined_row_keys: Vec<Box<[u8]>>,
     reinserted_over_tombstone: usize,
+    superseded_in_both_lists: usize,
     post_validation: Arc<ParkingMutex<Option<PostValidationState>>>,
     /// The checkout window `existing_keys` was taken under, held for the whole
     /// (lazily consumed) stream and closed by the restore that stores the keyset
@@ -1650,6 +1662,7 @@ impl OnConflictValidationStream {
             deleted_inlined_pk_i64: Vec::new(),
             deleted_inlined_row_keys: Vec::new(),
             reinserted_over_tombstone: 0,
+            superseded_in_both_lists: 0,
             post_validation,
             pk_checkout,
             repeats_resolved_after_write: false,
@@ -1741,6 +1754,7 @@ impl OnConflictValidationStream {
             deleted_inlined_pk_i64,
             deleted_inlined_row_keys,
             reinserted_over_tombstone,
+            superseded_in_both_lists,
         } = validation_result.map_err(datafusion_common::DataFusionError::from)?;
 
         for (file_path, rows) in batch_delete_specs {
@@ -1753,6 +1767,7 @@ impl OnConflictValidationStream {
         self.deleted_inlined_row_keys
             .extend(deleted_inlined_row_keys);
         self.reinserted_over_tombstone += reinserted_over_tombstone;
+        self.superseded_in_both_lists += superseded_in_both_lists;
 
         self.incoming_keys.extend(kept_keys.digests());
         self.kept_keys.absorb(kept_keys);
@@ -1812,6 +1827,7 @@ impl OnConflictValidationStream {
                 deleted_inlined_pk_i64: std::mem::take(&mut self.deleted_inlined_pk_i64),
                 deleted_inlined_row_keys: std::mem::take(&mut self.deleted_inlined_row_keys),
                 reinserted_over_tombstone: self.reinserted_over_tombstone,
+                superseded_in_both_lists: self.superseded_in_both_lists,
             },
             validated_keys: std::mem::take(&mut self.kept_keys),
         };

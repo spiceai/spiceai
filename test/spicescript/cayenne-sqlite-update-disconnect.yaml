@@ -1,0 +1,54 @@
+name: cayenne-sqlite-update-disconnect
+duration: 8s
+description: >
+  A disconnected SQLite-backed UPDATE finishes its replacement after its
+  deletion commits, even if the data path resembles an object-native layout.
+sources:
+  disk: { kind: sqlite }
+variants:
+  legacy:
+    env:
+      SPICE_TEST_CAYENNE_UPDATE_HOOK: enabled
+      SPICE_TEST_CAYENNE_UPDATE_PAUSE: 'after_delete:5000'
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-sqlite-update-disconnect
+  runtime:
+    params: { cayenne_vnext: disabled }
+    state: { location: 'file://${instance.dir}/state/' }
+  datasets:
+    - from: otlp:logs
+      name: data
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        params:
+          cayenne_file_path: 'file://${instance.dir}/v1/datasets/folder'
+          cayenne_metadata_dir: '${instance.dir}/metadata'
+steps:
+  - start: {}
+  - background: { id: first, otlp-logs: { exports: 1, records: 1 } }
+  - stop-background: first
+  - query: SELECT body FROM data
+    expect: { rows: [['legacy/first/1/0']] }
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/cancel-otlp-update.py '${sources.disk.path}' '${instance.http_port}' data"
+  - source-query: { disk: SELECT outcome FROM request_outcome }
+    expect: { rows: [['timeout']] }
+  - assert-log: { contains: 'Holding UPDATE at after_delete for 5000ms for a test' }
+    eventually: 5s
+  - query: SELECT body FROM data
+    expect: { rows: [['legacy/first/1/0legacy/first/1/0']] }
+    eventually: 7s
+  - query: SELECT body FROM data
+    expect: { rows: [['legacy/first/1/0legacy/first/1/0']] }
+    consistently: 2s
+  - restart: {}
+  - query: SELECT body FROM data
+    expect: { rows: [['legacy/first/1/0legacy/first/1/0']] }
