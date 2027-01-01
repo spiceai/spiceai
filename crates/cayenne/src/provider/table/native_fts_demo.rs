@@ -661,7 +661,7 @@ impl NativeTextQuery {
         let count = match &plan {
             Some(plan) if schema.fields().is_empty() && predicate.is_none() => plan
                 .single_term_count(
-                    data.store.as_ref(),
+                    data.index_store(),
                     &runs,
                     self.config.text_search.read_concurrency.get(),
                 )
