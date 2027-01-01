@@ -579,15 +579,19 @@ async fn retention_leaves_no_snapshot_in_a_table_without_files() {
     assert_eq!(table.rows().await, [] as [(i64, i64); 0]);
 }
 
-/// Retention that cannot register the empty snapshot deletes nothing.
+/// Retention that cannot register the empty snapshot still removes the expired files
+/// of the main snapshot, which frees space on a full volume, and nothing else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retention_deletes_nothing_when_it_cannot_register_the_empty_snapshot() {
+async fn retention_removes_the_main_files_when_it_cannot_register_the_empty_snapshot() {
     let dir = tempfile::tempdir().expect("temp dir");
     let catalog = catalog_in(&dir).await;
     let table = Table::empty("file_delete_fails", &dir, &catalog, DeletionMode::Key).await;
     let _held = table.provider.hold_post_write_maintenance();
-    table.overwrite(&[(7, 0), (8, 0)]).await;
+    // The overwrite gives key 9 a file of its own.
+    table.overwrite(&[(7, 0), (8, 0), (9, EXPIRED)]).await;
     table.write(&[(3, EXPIRED), (7, EXPIRED)]).await;
+    let rows = [(3, EXPIRED), (7, EXPIRED), (8, 0), (9, EXPIRED)];
+    assert_eq!(table.rows().await, rows);
     let metastore = rusqlite::Connection::open(dir.path().join("metadata").join("cayenne.db"))
         .expect("open the metastore");
     metastore
@@ -602,7 +606,7 @@ async fn retention_deletes_nothing_when_it_cannot_register_the_empty_snapshot() 
     assert_eq!(
         table.rows().await,
         rows,
-        "the failed delete removed nothing"
+        "the failed delete removed key 9's file, and brought no row back"
     );
     metastore
         .execute_batch("DROP TRIGGER refuse")
