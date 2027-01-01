@@ -47,6 +47,7 @@ limitations under the License.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -100,6 +101,17 @@ const PROXY_LISTEN: u16 = 9100;
 /// The proxy that delays requests by method, for `latency: s3-standard`.
 const ENVOY_IMAGE: &str = "envoyproxy/envoy:v1.31.5";
 
+/// Caps on how fast the `s3-standard` proxy sends response bodies, in KiB/s.
+/// With no cap, a response arrives as fast as the loopback carries it, much
+/// faster than S3 sends it to one host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Throughput {
+    /// The cap on each response, as S3 caps one connection.
+    pub per_request_kib: Option<NonZeroU64>,
+    /// The cap on all responses together, as the host's network link caps them.
+    pub total_kib: Option<NonZeroU64>,
+}
+
 /// The proxy `spiced` reaches the store through, with `latency:`.
 struct Proxy {
     container: Container,
@@ -123,7 +135,12 @@ impl ObjectStore {
         run_id: &str,
         staging: PathBuf,
         latency: Option<Latency>,
+        throughput: Throughput,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            throughput == Throughput::default() || latency == Some(Latency::S3Standard),
+            "a throughput cap needs `latency: s3-standard`, whose Envoy applies it"
+        );
         std::fs::create_dir_all(&staging)?;
         let secret = store_secret();
         let Some(latency) = latency else {
@@ -150,7 +167,7 @@ impl ObjectStore {
                 ENVOY_IMAGE,
                 Some(vec![
                     "--config-yaml".to_string(),
-                    envoy_config().to_string(),
+                    envoy_config(throughput).to_string(),
                     "--log-level".into(),
                     "warn".into(),
                     // The access log is flushed every 10 s by default, and
@@ -912,9 +929,29 @@ fn is_envoy_local_reply(status: reqwest::StatusCode, body: &str) -> bool {
 /// at Envoy's 15 s default. The proxy changes only timing: it adds no
 /// `x-envoy-*` headers, request id or `x-forwarded-proto`, and the upstream
 /// connection is idle for at most 4 s, well before a store would close it.
-fn envoy_config() -> serde_json::Value {
+///
+/// With [`Throughput`] caps, the fault filter also limits each response's body
+/// rate, and `envoy.filters.http.bandwidth_limit` shares one token bucket
+/// across all responses.
+fn envoy_config(throughput: Throughput) -> serde_json::Value {
     const FAULT: &str = "envoy.filters.http.fault";
     const FAULT_TYPE: &str = "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault";
+    let fault = |delay_ms: u64| {
+        let mut fault = json!({
+            "@type": FAULT_TYPE,
+            "delay": {
+                "fixed_delay": format!("{}.{:03}s", delay_ms / 1000, delay_ms % 1000),
+                "percentage": { "numerator": 100, "denominator": "HUNDRED" },
+            },
+        });
+        if let Some(kib) = throughput.per_request_kib {
+            fault["response_rate_limit"] = json!({
+                "fixed_limit": { "limit_kbps": kib.get() },
+                "percentage": { "numerator": 100, "denominator": "HUNDRED" },
+            });
+        }
+        fault
+    };
     let route = |name: String, reads: bool, delay_ms: u64, cumulative: Option<u64>| {
         let mut matcher = json!({ "prefix": "/" });
         if reads {
@@ -940,13 +977,7 @@ fn envoy_config() -> serde_json::Value {
                 "timeout": "0s",
                 "retry_policy": { "retry_on": "reset-before-request", "num_retries": 2 },
             },
-            "typed_per_filter_config": { FAULT: {
-                "@type": FAULT_TYPE,
-                "delay": {
-                    "fixed_delay": format!("{}.{:03}s", delay_ms / 1000, delay_ms % 1000),
-                    "percentage": { "numerator": 100, "denominator": "HUNDRED" },
-                },
-            } },
+            "typed_per_filter_config": { FAULT: fault(delay_ms) },
         })
     };
     let mut routes = Vec::new();
@@ -962,6 +993,24 @@ fn envoy_config() -> serde_json::Value {
             ));
         }
     }
+    let mut http_filters = vec![json!({ "name": FAULT, "typed_config": { "@type": FAULT_TYPE } })];
+    if let Some(kib) = throughput.total_kib {
+        http_filters.push(json!({
+            "name": "envoy.filters.http.bandwidth_limit",
+            "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.bandwidth_limit.v3.BandwidthLimit",
+                "stat_prefix": "total",
+                "enable_mode": "RESPONSE",
+                "limit_kbps": kib.get(),
+            },
+        }));
+    }
+    http_filters.push(
+        json!({ "name": "envoy.filters.http.router", "typed_config": {
+        "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router",
+        "suppress_envoy_headers": true,
+    } }),
+    );
     json!({
         "admin": { "address": { "socket_address": { "address": "127.0.0.1", "port_value": 9901 } } },
         "static_resources": {
@@ -998,13 +1047,7 @@ fn envoy_config() -> serde_json::Value {
                             "virtual_hosts": [{ "name": "s3", "domains": ["*"], "routes": routes }],
                             "request_headers_to_remove": ["x-forwarded-proto"],
                         },
-                        "http_filters": [
-                            { "name": FAULT, "typed_config": { "@type": FAULT_TYPE } },
-                            { "name": "envoy.filters.http.router", "typed_config": {
-                                "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router",
-                                "suppress_envoy_headers": true,
-                            } },
-                        ],
+                        "http_filters": http_filters,
                     },
                 }] }],
             }],

@@ -240,9 +240,16 @@ pub async fn start(
         "postgres" => Box::new(postgres::Postgres::start(name, run_id, version).await?),
         "mysql" => Box::new(mysql::Mysql::start(name, run_id, version, spec.partitionable).await?),
         "files" => Box::new(files::Files::new(dir)?),
-        "rustfs" => {
-            Box::new(object_store::ObjectStore::start(name, run_id, dir, spec.latency).await?)
-        }
+        "rustfs" => Box::new(
+            object_store::ObjectStore::start(
+                name,
+                run_id,
+                dir,
+                spec.latency,
+                object_store::Throughput::default(),
+            )
+            .await?,
+        ),
         "iceberg" => Box::new(iceberg::Iceberg::start(name, run_id, dir).await?),
         "clickhouse" => Box::new(clickhouse::ClickHouse::start(name, run_id, version).await?),
         "mock-http" => Box::new(mock_http::MockHttp::start().await?),

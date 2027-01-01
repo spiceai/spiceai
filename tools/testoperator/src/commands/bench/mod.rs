@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+mod cold;
+
 use super::{RowCounts, get_dataset_app_and_start_request, load_app};
 use crate::{
     args::{DatasetTestArgs, Runs, SourceType},
@@ -149,6 +151,13 @@ async fn state_location_size(app: &App, state: &RuntimeState) -> anyhow::Result<
 }
 
 pub(crate) async fn run(args: &DatasetTestArgs, runs: Runs) -> anyhow::Result<RowCounts> {
+    if args.cold {
+        anyhow::ensure!(
+            !args.common.is_system_adapter(),
+            "`--cold` starts `spiced` itself, so it cannot use a system adapter"
+        );
+        return cold::run(args, runs).await;
+    }
     super::ensure_shared_client_connections(args, "bench")?;
     super::ensure_layout_applies(args)?;
     // Two SUT acquisition paths: when a system adapter is configured, delegate
