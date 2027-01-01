@@ -20,7 +20,9 @@ use arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
 use super::schema_cast::SchemaCastScanExec;
 use super::wrap_with_filter;
@@ -83,7 +85,16 @@ pub async fn scan_source(
         .scan(state, Some(&projection), &pushed, limit_in_source)
         .await?;
     let plan = wrap_with_filter(cast_to(plan, read_schema), state, &residual)?;
-    Ok(cast_to(plan, output_schema))
+    let plan = cast_to(plan, output_schema);
+    if limit_in_source == limit {
+        return Ok(plan);
+    }
+    let plan = if plan.output_partitioning().partition_count() > 1 {
+        Arc::new(CoalescePartitionsExec::new(plan)) as Arc<dyn ExecutionPlan>
+    } else {
+        plan
+    };
+    Ok(Arc::new(GlobalLimitExec::new(plan, 0, limit)))
 }
 
 fn cast_to(plan: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Arc<dyn ExecutionPlan> {
@@ -113,9 +124,8 @@ pub(super) fn filter_support(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Int64Array, RecordBatch, StringArray};
-    use arrow::datatypes::{DataType, Field};
-    use arrow::util::pretty::pretty_format_batches;
+    use arrow::array::{AsArray, Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Int64Type};
     use async_trait::async_trait;
     use datafusion::catalog::MemTable;
     use datafusion::common::ScalarValue;
@@ -173,20 +183,29 @@ mod tests {
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-                Arc::new(StringArray::from(vec!["Oslo", "Rome", "Lima"])),
-                Arc::new(StringArray::from(vec![Some("closed"), None, Some("open")])),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec!["Oslo", "Rome", "Lima", "Bern"])),
+                Arc::new(StringArray::from(vec![
+                    Some("closed"),
+                    Some("open"),
+                    None,
+                    Some("open"),
+                ])),
             ],
         )
         .expect("batch builds");
         Source {
-            rows: MemTable::try_new(schema, vec![vec![batch]]).expect("table builds"),
+            rows: MemTable::try_new(
+                schema,
+                vec![vec![batch.slice(0, 2)], vec![batch.slice(2, 2)]],
+            )
+            .expect("table builds"),
             support,
             handed: Mutex::new(Vec::new()),
         }
     }
 
-    async fn rows(source: &Source, filters: &[Expr], limit: Option<usize>) -> String {
+    async fn ids(source: &Source, filters: &[Expr], limit: Option<usize>) -> Vec<i64> {
         let ctx = SessionContext::new();
         // The accelerator holds text as another type than the source.
         let table = Schema::new(vec![
@@ -200,44 +219,51 @@ mod tests {
         let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
             .await
             .expect("scan runs");
-        pretty_format_batches(&batches)
-            .expect("rows format")
-            .to_string()
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
-    fn text(value: &str) -> Expr {
-        lit(ScalarValue::Utf8View(Some(value.to_string())))
+    fn open() -> Expr {
+        col("status").eq(lit(ScalarValue::Utf8View(Some("open".to_string()))))
     }
 
-    const OPEN: &str = "+----+\n| id |\n+----+\n| 3  |\n+----+";
-
+    /// Rows 2 and 4 match, in two partitions, and the first row of each does not.
     #[tokio::test]
-    async fn a_refused_filter_is_applied_here_and_before_the_limit() {
-        let source = source(TableProviderFilterPushDown::Unsupported);
-        assert_eq!(
-            rows(&source, &[col("status").eq(text("open"))], Some(1)).await,
-            OPEN
-        );
-        assert_eq!(*source.handed.lock(), [(vec![], None)]);
+    async fn a_filter_the_source_does_not_settle_is_applied_here_and_then_the_limit() {
+        for (support, handed) in [
+            (TableProviderFilterPushDown::Unsupported, vec![]),
+            (
+                TableProviderFilterPushDown::Inexact,
+                vec![open().to_string()],
+            ),
+        ] {
+            let source = source(support);
+            assert_eq!(ids(&source, &[open()], None).await, [2, 4]);
+            assert_eq!(ids(&source, &[open()], Some(2)).await, [2, 4]);
+            let one = ids(&source, &[open()], Some(1)).await;
+            assert!(one == [2] || one == [4], "{one:?}");
+            assert!(ids(&source, &[open()], Some(0)).await.is_empty());
+            assert_eq!(*source.handed.lock(), vec![(handed, None); 4]);
+        }
     }
 
-    #[tokio::test]
-    async fn an_inexact_filter_is_handed_over_and_applied_again() {
-        let source = source(TableProviderFilterPushDown::Inexact);
-        let filter = col("status").eq(text("open"));
-        assert_eq!(
-            rows(&source, std::slice::from_ref(&filter), Some(1)).await,
-            OPEN
-        );
-        assert_eq!(*source.handed.lock(), [(vec![filter.to_string()], None)]);
-    }
-
+    /// The source ignores the filter it says it applies, so its rows show that nothing filters
+    /// them again.
     #[tokio::test]
     async fn an_exact_filter_and_the_limit_are_left_to_the_source() {
         let source = source(TableProviderFilterPushDown::Exact);
-        let filter = col("status").eq(text("open"));
-        rows(&source, std::slice::from_ref(&filter), Some(1)).await;
-        assert_eq!(*source.handed.lock(), [(vec![filter.to_string()], Some(1))]);
+        assert_eq!(ids(&source, &[open()], Some(9)).await, [1, 2, 3, 4]);
+        assert_eq!(*source.handed.lock(), [(vec![open().to_string()], Some(9))]);
     }
 
     #[tokio::test]
