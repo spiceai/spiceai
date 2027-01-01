@@ -20,7 +20,8 @@ spicepod:
     - from: postgres:public.items
       name: items
       params: ${sources.src.params}
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 40s, on_schema_change: append_new_columns }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 40s }
+      on_schema_change: append_new_columns
     - from: postgres:public.ratios
       name: ratios
       params: ${sources.src.params}
