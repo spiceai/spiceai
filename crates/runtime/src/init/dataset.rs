@@ -910,6 +910,9 @@ impl Runtime {
     /// connector does not take it, before the accelerator is initialized: that drains
     /// the serving acceleration, and deletes its files with `mode: file_create`.
     async fn refuse_unsupported_type_action(&self, ds: &Dataset) -> Result<()> {
+        let Some(err) = dataconnector::unsupported_type_action_refusal(ds).await else {
+            return Ok(());
+        };
         // First use publishes the table before removing its pending entry.
         let serves = self.df.awaits_first_use(&ds.name).await || self.df.table_exists(&ds.name);
         // A stored replica is served without its connector.
@@ -922,13 +925,10 @@ impl Runtime {
         {
             return Ok(());
         }
-        match dataconnector::unsupported_type_action_refusal(ds).await {
-            Some(err) => Err(self.report_connector_failure(
-                ds,
-                Error::UnableToInitializeDataConnector { source: err.into() },
-            )),
-            None => Ok(()),
-        }
+        Err(self.report_connector_failure(
+            ds,
+            Error::UnableToInitializeDataConnector { source: err.into() },
+        ))
     }
 
     /// Registers the component metrics `data_connector` offers for `ds`.
