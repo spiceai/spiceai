@@ -2248,27 +2248,36 @@ mod tests {
         Ok(())
     }
 
-    /// Zones that lie between the values of a long `IN` list are pruned, not only those outside
-    /// its range. Without the gap test they are read, and the rows are the same.
+    /// Zones that lie between the values of an `IN` list of dates are pruned, not only those
+    /// outside its range. Without that they are read, and the rows are the same. A list of up to
+    /// 16 values is tested value by value and a longer one by the gaps between its values.
+    #[rstest]
+    #[case::gaps_of_a_long_list((0..10).chain(40_950..40_960).map(Some).collect())]
+    #[case::short_list_holding_a_null(vec![Some(0), None, Some(40_959)])]
     #[tokio::test]
-    async fn an_in_list_prunes_the_zones_between_its_values() -> anyhow::Result<()> {
+    async fn an_in_list_prunes_the_zones_between_its_values(
+        #[case] days: Vec<Option<i32>>,
+    ) -> anyhow::Result<()> {
         use vortex::array::arrays::PrimitiveArray;
         use vortex::buffer::ByteBufferMut;
-        use vortex::dtype::{DType, Nullability, PType};
+        use vortex::dtype::{DType, Nullability};
         use vortex::expr::{get_item, list_contains, lit, root};
+        use vortex::extension::datetime::{Date, TimeUnit};
         use vortex::file::OpenOptionsSessionExt;
         use vortex::mask::Mask;
         use vortex::scalar::Scalar;
+        use vortex::temporal::arrays::TemporalArray;
 
         // The rows a zone covers in the default write strategy.
         const ZONE: usize = 8192;
-        const ZONES: usize = 5;
-        let row_count = ZONE * ZONES;
+        // One row per day, so the last of the five zones ends at day 40,959.
+        let row_count = ZONE * 5;
 
         let session = VortexSession::default();
+        let column = PrimitiveArray::from_iter(0..i32::try_from(row_count)?).into_array();
         let table = StructArray::try_new(
-            ["id"].into(),
-            vec![PrimitiveArray::from_iter(0..row_count as i64).into_array()],
+            ["day"].into(),
+            vec![TemporalArray::new_date(column, TimeUnit::Days).into_array()],
             row_count,
             Validity::NonNullable,
         )?;
@@ -2282,18 +2291,13 @@ mod tests {
             .open_buffer(bytes.freeze())?
             .layout_reader()?;
 
-        // Ten values in the first zone and ten in the last. Up to 16 values, upstream tests each
-        // value on its own, which prunes the zones between them too.
-        let last_zone = (row_count - ZONE) as i64;
-        let list = Scalar::list(
-            std::sync::Arc::new(DType::Primitive(PType::I64, Nullability::NonNullable)),
-            (0..10)
-                .chain(last_zone..last_zone + 10)
-                .map(Scalar::from)
-                .collect(),
-            Nullability::NonNullable,
-        );
-        let filter = list_contains(lit(list), get_item("id", root())).bind(reader.dtype())?;
+        let date = DType::Extension(Date::new(TimeUnit::Days, Nullability::Nullable).erased());
+        let values = days
+            .into_iter()
+            .map(|day| Scalar::try_new(date.clone(), day.map(Into::into)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let list = Scalar::list(std::sync::Arc::new(date), values, Nullability::NonNullable);
+        let filter = list_contains(lit(list), get_item("day", root())).bind(reader.dtype())?;
         let kept = reader
             .pruning_evaluation(&(0..row_count as u64), &filter, Mask::new_true(row_count))?
             .await?;

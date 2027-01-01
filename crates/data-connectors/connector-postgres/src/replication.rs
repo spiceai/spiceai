@@ -1521,10 +1521,12 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
             Error, PostgresConnectionPool,
         };
 
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port();
+        // Bound and never listening, so the port refuses connections and no one else takes it.
+        let socket = tokio::net::TcpSocket::new_v4().expect("create a socket");
+        socket
+            .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("bind a free port");
+        let port = socket.local_addr().expect("the bound address").port();
         let error_for = async |certificate: &str| {
             let params = [
                 ("host", "127.0.0.1"),

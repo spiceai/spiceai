@@ -1391,11 +1391,11 @@ mod tests {
             write_counting_string_searches(&batch, false).await;
         let (file_with_reuse, searches_with_reuse) =
             write_counting_string_searches(&batch, true).await;
-        // Each run that is searched is searched in a task of its own on the CPU pool, so the runs
-        // after it do not wait for the task that polls the column. Runs are under 8,192 rows.
+        // The searches are not all made by the task that polls the column. A full run holds about
+        // 2,000 values; the first block's 4,096 and the zone statistics are searched apart from it.
         let searching_tasks: HashSet<_> = searches_with_reuse
             .iter()
-            .filter(|(rows, _)| *rows < 8192)
+            .filter(|(rows, _)| (1024..4096).contains(rows))
             .map(|(_, task)| *task)
             .collect();
         let (searches_without_reuse, searches_with_reuse) =
