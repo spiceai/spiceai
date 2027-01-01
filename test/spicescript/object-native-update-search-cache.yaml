@@ -1,0 +1,160 @@
+name: object-native-update-search-cache
+duration: 4s
+description: >
+  Two instances run the same Spicepod over one object-native local state
+  location, with the search results cache and the SQL results cache on. The
+  first to start writes two Cayenne datasets without a primary key; the second
+  serves them as a replica. `docs` has one full-text column, which Cayenne
+  indexes itself; `notes` has two, so each instance searches a Tantivy index
+  of its own. Each instance caches a `/v1/search` and SQL through
+  `text_search` that find one row. One `UPDATE` of each dataset on the writer,
+  committed as one change, takes the word from that row and gives it to
+  another, while each instance asks its cached statements back to back. Once
+  an instance's own SQL shows the UPDATE, and for `notes` once its index holds
+  it, no cached read answers from before it: each returns the other row, and
+  is then a HIT with it.
+
+sources:
+  # One file directory and one state location for both instances.
+  src: { kind: files, shared: true }
+  state: { kind: files, shared: true }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-update-search-cache
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+    caching:
+      search_results: { enabled: true, item_ttl: 10m }
+      sql_results: { enabled: true, item_ttl: 10m }
+  datasets:
+    - from: file:${sources.src.path}/docs.csv
+      name: docs
+      access: read_write
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration }
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+    - from: file:${sources.src.path}/notes.csv
+      name: notes
+      access: read_write
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration }
+      columns:
+        - { name: Body, full_text_search: { enabled: true, row_id: [DocId] } }
+        - { name: Title, full_text_search: { enabled: true, row_id: [DocId] } }
+
+defaults:
+  # The instances work together, so they run side by side.
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          1,apple pie
+          2,banana bread
+          3,pear tart
+        notes.csv: |
+          DocId,Body,Title
+          1,apple pie,first
+          2,banana bread,second
+          3,pear tart,third
+    only: a
+
+  # A starts first and writes the datasets; B then serves them as a replica.
+  - start: {}
+    only: a
+  - query: SELECT count(*) AS n FROM docs
+    expect: { rows: [['3']] }
+    eventually: 60s
+    only: a
+  - query: SELECT count(*) AS n FROM notes
+    expect: { rows: [['3']] }
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  - query: SELECT count(*) AS n FROM docs
+    expect: { rows: [['3']] }
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM notes
+    expect: { rows: [['3']] }
+    eventually: 60s
+
+  # Each instance caches a search and two statements that find row 2.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "banana", "keywords": ["banana"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 2 }] }
+    eventually: 60s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "banana", "keywords": ["banana"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 2 }] }
+    eventually: 30s
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(docs, 'banana') ORDER BY \"DocId\"" }
+    expect: { status: 200, body-contains: '[{"DocId":2}]' }
+    eventually: 60s
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(docs, 'banana') ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"DocId":2}]' }
+    eventually: 30s
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'banana', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, body-contains: '[{"DocId":2}]' }
+    eventually: 60s
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'banana', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"DocId":2}]' }
+    eventually: 30s
+
+  # Each instance asks both cached statements back to back from before the
+  # UPDATEs until its own reads show them, so reads land while an UPDATE runs.
+  - background:
+      id: cached-docs
+      query: "SELECT \"DocId\" FROM text_search(docs, 'banana') ORDER BY \"DocId\""
+  - background:
+      id: cached-notes
+      query: "SELECT \"DocId\" FROM text_search(notes, 'banana', \"Body\") ORDER BY \"DocId\""
+
+  # One UPDATE of each dataset on the writer: row 2 loses the word, row 3 gains it.
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: "UPDATE docs SET \"Body\" = CASE \"DocId\" WHEN 2 THEN 'plum bread' ELSE 'banana tart' END WHERE \"DocId\" IN (2, 3)" }
+    expect: { status: 200 }
+    only: a
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: "UPDATE notes SET \"Body\" = CASE \"DocId\" WHEN 2 THEN 'plum bread' ELSE 'banana tart' END WHERE \"DocId\" IN (2, 3)" }
+    expect: { status: 200 }
+    only: a
+
+  # Once an instance's own SQL shows the UPDATE of `docs`, its cached search and
+  # its cached statement return row 3, and are then a HIT with it.
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM docs WHERE \"DocId\" = 3 AND \"Body\" = 'banana tart'" }
+    expect: { status: 200, body-contains: '"n":1' }
+    eventually: 60s
+  - stop-background: cached-docs
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "banana", "keywords": ["banana"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 3 }] }
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(docs, 'banana') ORDER BY \"DocId\"" }
+    expect: { status: 200, body-contains: '[{"DocId":3}]' }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "banana", "keywords": ["banana"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 3 }] }
+    eventually: 30s
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(docs, 'banana') ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"DocId":3}]' }
+    eventually: 30s
+
+  # `notes` is searched through each instance's own Tantivy index: the writer
+  # updates it after the UPDATE's rows, and the replica fills it again after it
+  # follows the commit. Another statement, so that this read stores nothing
+  # under the cached one's key, waits for the index.
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT \"DocId\" FROM text_search(notes, 'banana', \"Body\") ORDER BY \"DocId\" LIMIT 9" }
+    expect: { status: 200, body-contains: '[{"DocId":3}]' }
+    eventually: 60s
+  - stop-background: cached-notes
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'banana', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, body-contains: '[{"DocId":3}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'banana', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"DocId":3}]' }
+    eventually: 30s
