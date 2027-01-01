@@ -4073,7 +4073,7 @@ mod tests {
             cache_provider.cache_is_enabled_for_plan_naming(&stable, &names),
             "premise: the same call is cached when it is not volatile"
         );
-        let volatile = bound_call("names_its_table", customers.clone(), true);
+        let volatile = bound_call("names_its_table", customers, true);
         assert!(!cache_provider.cache_is_enabled_for_plan_naming(&volatile, &names));
         assert!(!cache_provider.cache_is_enabled_for_plan_naming(&volatile, &|_| true));
         let over_a_volatile_call = bound_call("names_its_table", volatile, false);
