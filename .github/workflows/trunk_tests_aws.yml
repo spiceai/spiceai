@@ -203,6 +203,10 @@ jobs:
           dockerhub-oidc-connection-id: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
           hf-token: ${{ secrets.SPICE_SECRET_HF_TOKEN }}
 
+      - name: Install the Oracle client
+        if: ${{ !matrix.older_duckdb && !matrix.live }}
+        uses: $/.github/actions/setup-oracle-odpi
+
       # The checked-out commit sets up the runner: testoperator, which takes the
       # `script` subcommand, or on a release branch or an older run's commit that
       # predates it, the standalone spicescript binary, which takes none.

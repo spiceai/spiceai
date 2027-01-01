@@ -78,6 +78,7 @@ write-retry = { workspace = true }
 url = { workspace = true }
 util = { path = "../util", features = ["datafusion"] }
 uuid = { workspace = true, features = ["v7"] }
+# The footer decoder must use the FlatBuffers version of Vortex's generated bindings.
 flatbuffers = { workspace = true }
 # `files` exposes `vortex::file::WriteStrategyBuilder` for the delta-encoding
 # write-strategy overrides (provider/delta_encoding.rs). The feature is already

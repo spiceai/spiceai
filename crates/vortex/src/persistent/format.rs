@@ -599,7 +599,7 @@ impl VortexFormat {
         runtime_env: &RuntimeEnv,
         store: &Arc<dyn ObjectStore>,
         object: &ObjectMeta,
-    ) -> DFResult<Footer> {
+    ) -> DFResult<CachedVortexMetadata> {
         if let Some(entry) = runtime_env
             .cache_manager
             .get_file_metadata_cache()
@@ -610,7 +610,7 @@ impl VortexFormat {
                 .as_any()
                 .downcast_ref::<CachedVortexMetadata>()
         {
-            return Ok(cached.footer().clone());
+            return Ok(cached.clone());
         }
         let reader = object_store_reader(
             Arc::clone(store),
@@ -631,7 +631,7 @@ impl VortexFormat {
                     object.location
                 ))
             })?;
-        Ok(file.footer().clone())
+        Ok(CachedVortexMetadata::new(&file))
     }
 
     /// Invalidates every cached artifact Vortex holds for the exact object-store

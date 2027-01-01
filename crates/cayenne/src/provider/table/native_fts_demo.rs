@@ -60,11 +60,11 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use roaring::RoaringBitmap;
 use vortex::array::VortexSessionExecute;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex_datafusion::VortexFormat;
 
 use super::CayenneTableProvider;
-use crate::full_text_index::{NativeTextSearchConfig, SIMPLE_ANALYZER, demo_analyzer};
+use crate::full_text_index::{Analyzer, NativeTextSearchConfig};
 use crate::metadata::RecordedFileStatistics;
 use crate::provider::delete::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
 use crate::provider::file_pruning::{build_listing_pruning_predicate, should_prune_statistics};
@@ -136,6 +136,7 @@ struct NativeTextQuery {
     table: Arc<CayenneTableProvider>,
     index_key: String,
     column: String,
+    analyzer: Analyzer,
     text: String,
     query: LocalTextQuery,
     schema: SchemaRef,
@@ -185,8 +186,8 @@ impl CayenneTableProvider {
     /// The column configured with the local native search analyzer.
     #[must_use]
     pub fn local_text_search_column(&self) -> Option<&str> {
-        let config = self.full_text_write.as_ref()?.column();
-        (config.analyzer == SIMPLE_ANALYZER).then_some(config.name)
+        let index = self.full_text_write.as_ref()?;
+        index.local_analyzer().map(|_| index.column().name)
     }
 
     /// Plan a search of the local demo index.
@@ -222,10 +223,13 @@ impl CayenneTableProvider {
         text: &str,
         query: LocalTextQuery,
     ) -> Result<Arc<dyn TableProvider>> {
-        let index = self
+        let (index, analyzer) = self
             .full_text_write
             .as_ref()
-            .filter(|index| index.column().analyzer == SIMPLE_ANALYZER)
+            .and_then(|index| {
+                let analyzer = index.local_analyzer()?;
+                Some((index, analyzer))
+            })
             .ok_or_else(|| {
                 DataFusionError::Plan("This table has no native text index".to_owned())
             })?;
@@ -242,6 +246,7 @@ impl CayenneTableProvider {
             table: Arc::clone(self),
             index_key: column.index_key(),
             column: column.name.to_owned(),
+            analyzer,
             text: text.to_owned(),
             query,
             schema,
@@ -577,7 +582,7 @@ impl NativeTextQuery {
                 files: &visibility,
                 total_field_bytes,
             },
-            &mut demo_analyzer(),
+            &mut self.analyzer.build(),
             &request,
             &self.config.text_search,
         )
@@ -640,7 +645,7 @@ impl NativeTextQuery {
                     files: &visibility,
                     total_field_bytes: 0,
                 },
-                &mut demo_analyzer(),
+                &mut self.analyzer.build(),
                 &request,
                 &self.config.text_search,
             )
@@ -1825,10 +1830,8 @@ async fn read_file_rows(
     let mut batches = Vec::new();
     while let Some(chunk) = stream.try_next().await.map_err(external)? {
         let mut execution = session.create_execution_ctx();
-        let arrow_session = execution.session().clone();
-        let array = arrow_session
-            .arrow()
-            .execute_arrow(chunk, Some(&target), &mut execution)
+        let array = chunk
+            .execute_arrow(Some(&target), &mut execution)
             .map_err(external)?;
         batches.push(RecordBatch::from(array.as_struct().clone()));
     }
@@ -1868,10 +1871,8 @@ async fn read_file(
     let mut batches = Vec::new();
     while let Some(chunk) = stream.try_next().await.map_err(external)? {
         let mut execution = session.create_execution_ctx();
-        let arrow_session = execution.session().clone();
-        let array = arrow_session
-            .arrow()
-            .execute_arrow(chunk, Some(&target), &mut execution)
+        let array = chunk
+            .execute_arrow(Some(&target), &mut execution)
             .map_err(external)?;
         batches.push(RecordBatch::from(array.as_struct().clone()));
     }

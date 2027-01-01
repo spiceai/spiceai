@@ -65,7 +65,8 @@ pub fn convert_json_to_param_values(json: Value) -> Result<ParamValues, Error> {
 /// # Supported JSON Types
 /// - Null -> `ScalarValue::Utf8(None)`
 /// - Bool -> `ScalarValue::Boolean(Some(bool))`
-/// - Number -> `ScalarValue::Int64(Some(i64))` if integer, else `ScalarValue::Float64(Some(f64))`
+/// - Number -> `ScalarValue::Int64(Some(i64))` if it fits `i64`, else `ScalarValue::UInt64(Some(u64))`
+///   if it fits `u64`, else `ScalarValue::Float64(Some(f64))`
 /// - String -> `ScalarValue::Utf8(Some(String))`
 /// - Arrays and objects return an error (handled at a higher level).
 fn json_to_scalar(json: &Value) -> Result<ScalarValue, Error> {
@@ -75,6 +76,9 @@ fn json_to_scalar(json: &Value) -> Result<ScalarValue, Error> {
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Ok(ScalarValue::Int64(Some(i)))
+            } else if let Some(u) = n.as_u64() {
+                // Values above `i64::MAX` must not fall through to `f64`, which loses precision.
+                Ok(ScalarValue::UInt64(Some(u)))
             } else if let Some(f) = n.as_f64() {
                 Ok(ScalarValue::Float64(Some(f)))
             } else {
@@ -276,5 +280,25 @@ mod tests {
         );
         expected_map.insert("is_active".to_string(), ScalarValue::Boolean(Some(true)));
         assert_eq_param_values(&result, &ParamValues::from(expected_map));
+    }
+
+    #[test]
+    fn json_to_scalar_keeps_values_above_i64_max_as_uint64() {
+        assert_eq!(
+            json_to_scalar(&json!(9_223_372_036_854_775_807_u64)).expect("i64::MAX"),
+            ScalarValue::Int64(Some(i64::MAX))
+        );
+        assert_eq!(
+            json_to_scalar(&json!(9_223_372_036_854_775_808_u64)).expect("i64::MAX + 1"),
+            ScalarValue::UInt64(Some(9_223_372_036_854_775_808))
+        );
+        assert_eq!(
+            json_to_scalar(&json!(u64::MAX)).expect("u64::MAX"),
+            ScalarValue::UInt64(Some(u64::MAX))
+        );
+        assert_ne!(
+            json_to_scalar(&json!(u64::MAX)).expect("u64::MAX"),
+            json_to_scalar(&json!(u64::MAX - 1)).expect("u64::MAX - 1")
+        );
     }
 }

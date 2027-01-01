@@ -22,6 +22,7 @@ limitations under the License.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use snafu::ResultExt;
 use tokio_postgres::NoTls;
@@ -933,7 +934,29 @@ async fn advance_slot_for_rebootstrap(
     }
 }
 
-/// The server's current WAL insert position.
+/// The source's current WAL position, with the time just before it was read:
+/// every change durably committed at the source before then is at or below it.
+/// `None` if the source takes longer than `timeout` to answer.
+pub async fn read_source_head(
+    params: &ReplicationParams,
+    timeout: Duration,
+) -> Result<Option<(u64, Instant)>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let Ok(connected) = tokio::time::timeout_at(deadline, connect_setup(params)).await else {
+        return Ok(None);
+    };
+    let (client, conn_task) = connected?;
+    let read_at = Instant::now();
+    if let Ok(lsn) = tokio::time::timeout_at(deadline, current_wal_lsn(&client)).await {
+        return Ok(Some((lsn?, read_at)));
+    }
+    // Dropping the client does not close a connection with a query that is
+    // still unanswered.
+    conn_task.abort();
+    Ok(None)
+}
+
+/// The server's current WAL write position.
 async fn current_wal_lsn(client: &tokio_postgres::Client) -> Result<u64> {
     let row = client
         .query_one("SELECT pg_current_wal_lsn()::text", &[])
