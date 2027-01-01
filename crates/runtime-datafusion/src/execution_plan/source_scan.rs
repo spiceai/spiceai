@@ -275,7 +275,7 @@ mod tests {
             assert_eq!(ids(&source, &[open()], Some(2)).await, [2, 4]);
             let one = ids(&source, &[open()], Some(1)).await;
             assert!(one == [2] || one == [4], "{one:?}");
-            assert!(ids(&source, &[open()], Some(0)).await.is_empty());
+            assert_eq!(ids(&source, &[open()], Some(0)).await, [0_i64; 0]);
             assert_eq!(*source.handed.lock(), vec![(handed, None); 4]);
         }
     }

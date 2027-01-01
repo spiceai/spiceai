@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use arrow::datatypes::{Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow_tools::record_batch;
 use async_stream::stream;
 use async_trait::async_trait;
@@ -27,12 +27,14 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::projection::{ProjectionMapping, ProjectionTargets};
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{EquivalenceProperties, OrderingRequirements};
 use datafusion::physical_plan::execution_plan::{
     CardinalityEffect, InvariantLevel, LimitBehavior, check_default_invariants,
 };
 use datafusion::physical_plan::filter_pushdown::{
-    ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
+    ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
+    FilterPushdownPropagation,
 };
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -46,8 +48,17 @@ use datafusion::physical_plan::{
 use futures::StreamExt;
 use std::any::Any;
 use std::clone::Clone;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+
+fn is_text(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, values) => is_text(values),
+        DataType::RunEndEncoded(_, values) => is_text(values.data_type()),
+        data_type => data_type.is_string(),
+    }
+}
 
 pub struct SchemaCastScanExec {
     input: Arc<dyn ExecutionPlan>,
@@ -59,6 +70,24 @@ pub struct SchemaCastScanExec {
 }
 
 impl SchemaCastScanExec {
+    /// The output columns that the input holds as text and the output does not, or the reverse.
+    /// A filter or sort on one means something else below the cast: as text, `10 days` comes
+    /// before `2 days`.
+    fn columns_cast_to_or_from_text(&self) -> HashSet<usize> {
+        let input = self.input.schema();
+        self.output_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| {
+                input
+                    .field_with_name(field.name())
+                    .is_ok_and(|column| is_text(column.data_type()) != is_text(field.data_type()))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     fn with_input(&self, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
         let [input]: [Arc<dyn ExecutionPlan>; 1] = children.try_into().map_err(|_| {
             DataFusionError::Execution("SchemaCastScanExec expects exactly one input".to_string())
@@ -603,7 +632,32 @@ impl ExecutionPlan for SchemaCastScanExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> Result<FilterDescription> {
-        FilterDescription::from_children(parent_filters, &self.children())
+        let recast = self.columns_cast_to_or_from_text();
+        if recast.is_empty() {
+            return FilterDescription::from_children(parent_filters, &self.children());
+        }
+        let input = self.input.schema();
+        let kept = self
+            .output_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(index, field)| {
+                !recast.contains(index)
+                    && input
+                        .fields()
+                        .get(*index)
+                        .is_some_and(|column| column.name() == field.name())
+            })
+            .map(|(index, _)| (index, index))
+            .collect();
+        Ok(FilterDescription::new().with_child(
+            ChildFilterDescription::from_child_with_column_mapping(
+                &parent_filters,
+                kept,
+                &self.input,
+            )?,
+        ))
     }
 
     fn handle_child_pushdown_result(
@@ -623,6 +677,14 @@ impl ExecutionPlan for SchemaCastScanExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>, DataFusionError> {
+        let recast = self.columns_cast_to_or_from_text();
+        if order
+            .iter()
+            .flat_map(|sort| collect_columns(&sort.expr))
+            .any(|column| recast.contains(&column.index()))
+        {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
         let target_schema = Arc::clone(&self.target_schema);
         let result = self.input.try_pushdown_sort(order)?;
         Ok(result.map(|plan| {
