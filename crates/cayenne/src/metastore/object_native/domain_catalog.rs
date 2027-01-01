@@ -2232,7 +2232,7 @@ impl Domain {
                 let size = table
                     .index_runs
                     .get(&id)
-                    .map_or(run.size, |&(_, size)| size);
+                    .map_or(run.size, |entry| entry.size);
                 if table.index_runs.contains_key(&id) {
                     unregistered.insert(id);
                 }
