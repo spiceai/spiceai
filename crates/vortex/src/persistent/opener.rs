@@ -113,6 +113,7 @@ use crate::persistent::stream::PrunableStream;
 #[derive(Default)]
 pub(super) struct BoundFilters {
     entries: RwLock<FilterEntries>,
+    live_sources: live_filter::Sources,
 }
 
 #[derive(Default)]
@@ -649,7 +650,7 @@ impl FileOpener for VortexOpener {
                     followed = dynamic_filters
                         .iter()
                         .filter_map(|dynamic_filter| {
-                            live_filter::first_key_bound(&expr_convertor, dynamic_filter, &this_file_schema)
+                            bound_filters.live_sources.first_key_bound(&expr_convertor, dynamic_filter, &this_file_schema)
                         })
                         .collect();
                     match make_vortex_predicate(expr_convertor.as_ref(), &pushed, &this_file_schema) {
@@ -1758,6 +1759,7 @@ mod tests {
         };
         let scan = plan(Arc::clone(&dynamic) as PhysicalExprRef)?;
         let other_scan = plan(predicate(3))?;
+        let sibling = plan(Arc::clone(&dynamic) as PhysicalExprRef)?;
         let mut filters = Vec::new();
         for (config, partition, update, expected) in [
             (&scan, 0, None, &[1, 2][..]),
@@ -1766,6 +1768,7 @@ mod tests {
             (&scan, 3, None, &[1, 2, ROWS - 2]),
             (&scan, 2, Some(2), &[1, ROWS - 2]),
             (&other_scan, 2, None, &[1, 2, ROWS - 2]),
+            (&sibling, 2, None, &[1, ROWS - 2]),
         ] {
             if let Some(limit) = update {
                 dynamic.update(predicate(limit))?;
@@ -1819,6 +1822,10 @@ mod tests {
             "a changed snapshot needs a new tree"
         );
         assert_ne!(filters[2], filters[5], "separate scans own their bindings");
+        assert_ne!(
+            filters[4], filters[6],
+            "separate scans of the same dynamic filter own their bindings"
+        );
         Ok(())
     }
 
