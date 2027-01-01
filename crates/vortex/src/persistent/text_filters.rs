@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use datafusion::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::compute::{cast, concat_batches};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
@@ -296,6 +296,36 @@ async fn text_adapted_from_integer() -> anyhow::Result<()> {
             rows(&session, sql).await?,
             rows(&session, &sql.replace("file_rows", "memory_rows")).await?
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn json_columns_are_filtered_above_the_scan() -> anyhow::Result<()> {
+    let body = Field::new("Body", DataType::Utf8View, true)
+        .with_metadata([("ARROW:extension:name".to_owned(), "arrow.json".to_owned())]);
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("RowId", DataType::Int64, false),
+            body,
+        ])),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..3)),
+            cast(
+                &StringArray::from(vec![Some(r#"{"a":"X"}"#), None, Some(r#"{"a":"y"}"#)]),
+                &DataType::Utf8View,
+            )?,
+        ],
+    )?;
+    let session = tables(batch, "COPY memory_rows TO '/text/' STORED AS vortex").await?;
+    for filter in [
+        r#"lower("Body") LIKE '%x%'"#,
+        r#"lower(coalesce("Body", '')) LIKE '%x%'"#,
+        r#"contains("Body", 'X')"#,
+        r#"ends_with("Body", 'X"}')"#,
+        r#"strpos("Body", 'X') = 7"#,
+    ] {
+        compare(&session, filter, Placement::Above).await?;
     }
     Ok(())
 }

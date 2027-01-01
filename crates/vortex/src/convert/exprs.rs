@@ -44,6 +44,7 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::projection::ProjectionExprs;
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_plan::expressions as df_expr;
 use itertools::Itertools;
 use vortex::array::Canonical;
@@ -1551,6 +1552,12 @@ fn has_text_arguments(call: &ScalarFunctionExpr, schema: &Schema) -> bool {
     call.args().iter().all(|arg| {
         arg.data_type(schema).is_ok_and(|ty| {
             ty.is_string() || matches!(ty, DataType::Dictionary(_, values) if values.is_string())
+        })
+        // Vortex stores a labeled column (`arrow.json`) as its own type, which these functions reject.
+        && collect_columns(arg).iter().all(|column| {
+            schema
+                .field_with_name(column.name())
+                .is_ok_and(|field| field.extension_type_name().is_none())
         })
     })
 }
