@@ -2487,6 +2487,7 @@ impl DataFusion {
                 .clear_dataset_recovery(&dataset_table_ref);
         }
 
+        let mut ready_after_replay = false;
         let is_ready = match table {
             Table::Accelerated {
                 source,
@@ -2509,8 +2510,9 @@ impl DataFusion {
                             false,
                         )
                         .await?;
-                    if recovery.is_some() {
-                        self.replay_ingest_log(&dataset_table_ref).await?;
+                    if let Some(recovery) = &recovery {
+                        ready_after_replay =
+                            self.replay_ingest_log(&dataset_table_ref, recovery).await?;
                     }
                     notifier
                 } else if let Some(sink) = source.as_any().downcast_ref::<SinkConnector>()
@@ -2570,8 +2572,9 @@ impl DataFusion {
                             None,
                         )
                         .await?;
-                    if recovery.is_some() {
-                        self.replay_ingest_log(&dataset_table_ref).await?;
+                    if let Some(recovery) = &recovery {
+                        ready_after_replay =
+                            self.replay_ingest_log(&dataset_table_ref, recovery).await?;
                     }
                     notifier
                 }
@@ -2613,7 +2616,13 @@ impl DataFusion {
         };
 
         if let Some(recovery) = recovery {
-            recovery.finish();
+            if ready_after_replay {
+                recovery.finish_ready(error::unrecovered_ingest_log_message(
+                    &dataset_table_ref.to_string(),
+                ));
+            } else {
+                recovery.finish();
+            }
         }
 
         // A dataset that stores profiles counts the samples written to it from here, at 0:
@@ -2792,7 +2801,11 @@ impl DataFusion {
 
     /// Replays the ingest log of `table`, when it is an OTLP dataset that keeps one
     /// ([`crate::otlp_staging::replay_ingest_log`]).
-    async fn replay_ingest_log(&self, table: &TableReference) -> Result<()> {
+    async fn replay_ingest_log(
+        &self,
+        table: &TableReference,
+        recovery: &status::DatasetRecovery<'_>,
+    ) -> Result<bool> {
         // A planner may have copied the old provider before publication
         // and still be preparing its cache entry. Advance the generation
         // even when opening the new log fails.
@@ -2808,11 +2821,15 @@ impl DataFusion {
                     "Cannot replay the ingest log of dataset '{table}' without its runtime"
                 )),
             })?;
-        crate::otlp_staging::replay_ingest_log(&df, table)
+        let replay = crate::otlp_staging::replay_ingest_log(&df, table)
             .await
             .map_err(|cause| Error::UnableToRegisterTableToDataFusion {
                 source: DataFusionError::Execution(cause),
-            })
+            });
+        if let Err(error) = &replay {
+            recovery.record_failed_replay(&error.to_string());
+        }
+        replay
     }
 
     pub fn mark_dataset_writable(&self, dataset_name: &TableReference) -> Result<()> {

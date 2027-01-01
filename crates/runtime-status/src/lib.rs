@@ -146,7 +146,24 @@ struct DatasetReadyHold {
     warmup: Option<HashSet<TableReference>>,
     /// A dataset in recovery cannot even be warmed yet. Track the latest
     /// registration so that dropping a superseded one cannot release it.
-    recovering: HashMap<TableReference, (Arc<()>, bool)>,
+    recovering: HashMap<TableReference, RecoveryHold>,
+}
+
+#[derive(Debug)]
+struct RecoveryHold {
+    owner: Arc<()>,
+    pending_ready: bool,
+    failed_replay: Option<String>,
+}
+
+fn is_unreadable_ingest_log_error(table: &TableReference, message: &str) -> bool {
+    let record =
+        format!("Failed to query dataset '{table}' (cayenne): acknowledged ingest log record ");
+    let source = message
+        .strip_prefix("Failed to find latest timestamp in accelerated table: External error: ")
+        .unwrap_or(message);
+    source.starts_with(&record)
+        && source.contains(" is unreadable, so a complete result cannot be returned.")
 }
 
 /// Defers the first `Ready` while an installed dataset replays its writes.
@@ -158,12 +175,39 @@ pub struct DatasetRecovery<'a> {
     table: &'a TableReference,
     owner: Arc<()>,
     finished: bool,
+    replay_gate_error: Option<String>,
+    prior_recovery_error: Option<String>,
 }
 
 impl DatasetRecovery<'_> {
     /// Publish a deferred `Ready`, subject to any cache warmup still in progress.
     pub fn finish(mut self) {
         self.finished = true;
+    }
+
+    /// Publish `Ready` after replay when the visible error came from the
+    /// recovery gate or a failed prior recovery. Preserve a new refresh error.
+    pub fn finish_ready(mut self, replay_gate_error: String) {
+        self.replay_gate_error = Some(replay_gate_error);
+        self.finished = true;
+    }
+
+    /// Keep the exact replay failure so a successful retry can clear its
+    /// resulting status without clearing an unrelated refresh failure.
+    pub fn record_failed_replay(&self, error: &str) {
+        if error.is_empty() {
+            return;
+        }
+        let mut hold = self
+            .status
+            .dataset_ready_hold
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(current) = hold.recovering.get_mut(self.table)
+            && Arc::ptr_eq(&current.owner, &self.owner)
+        {
+            current.failed_replay = Some(error.to_owned());
+        }
     }
 }
 
@@ -174,16 +218,32 @@ impl Drop for DatasetRecovery<'_> {
             .dataset_ready_hold
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((owner, pending)) = hold.recovering.get(self.table) else {
+        let Some(current) = hold.recovering.get(self.table) else {
             return;
         };
-        if !Arc::ptr_eq(owner, &self.owner) {
+        if !Arc::ptr_eq(&current.owner, &self.owner) {
             return;
         }
         if !self.finished {
             return;
         }
-        let publish = *pending;
+        let replay_ready = self.replay_gate_error.as_ref().is_some_and(|gate_error| {
+            match self.status.get_dataset_status(self.table) {
+                Some(ComponentStatus::Initializing | ComponentStatus::Refreshing) => true,
+                Some(ComponentStatus::Error(Some(message))) => {
+                    (message == *gate_error
+                        || message
+                            .strip_prefix(
+                                "Failed to find latest timestamp in accelerated table: External error: ",
+                            )
+                            .is_some_and(|source| source.starts_with(gate_error)))
+                        || is_unreadable_ingest_log_error(self.table, &message)
+                        || self.prior_recovery_error.as_deref() == Some(message.as_str())
+                }
+                _ => false,
+            }
+        });
+        let publish = current.pending_ready || replay_ready;
         hold.recovering.remove(self.table);
         if publish {
             if let Some(pending) = &mut hold.warmup {
@@ -667,19 +727,44 @@ impl RuntimeStatus {
             .dataset_ready_hold
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (prior_replay_failure, previous_ready) = hold
+            .recovering
+            .get(table)
+            .map_or((None, false), |previous| {
+                (previous.failed_replay.clone(), previous.pending_ready)
+            });
+        let prior_recovery_error = prior_replay_failure.as_deref().and_then(|failure| {
+            match self.get_dataset_status(table) {
+                Some(ComponentStatus::Error(Some(message)))
+                    if message == failure || is_unreadable_ingest_log_error(table, &message) =>
+                {
+                    Some(message)
+                }
+                _ => None,
+            }
+        });
         // A preloaded table can finish its refresh before registration.
         // Return that readiness to warmup once recovery completes.
-        let ready = hold
+        let warmup_ready = hold
             .warmup
             .as_mut()
             .is_some_and(|pending| pending.remove(table));
-        hold.recovering
-            .insert(table.clone(), (Arc::clone(&owner), ready));
+        let ready = previous_ready || warmup_ready;
+        hold.recovering.insert(
+            table.clone(),
+            RecoveryHold {
+                owner: Arc::clone(&owner),
+                pending_ready: ready,
+                failed_replay: prior_replay_failure.clone(),
+            },
+        );
         DatasetRecovery {
             status: self,
             table,
             owner,
             finished: false,
+            replay_gate_error: None,
+            prior_recovery_error,
         }
     }
 
@@ -713,9 +798,9 @@ impl RuntimeStatus {
             ComponentStatus::Disabled | ComponentStatus::ShuttingDown
         ) {
             hold.recovering.remove(dataset);
-        } else if let Some((_, ready)) = hold.recovering.get_mut(dataset) {
-            *ready = status == ComponentStatus::Ready;
-            if *ready {
+        } else if let Some(recovery) = hold.recovering.get_mut(dataset) {
+            recovery.pending_ready = status == ComponentStatus::Ready;
+            if recovery.pending_ready {
                 return;
             }
         }
@@ -2479,6 +2564,284 @@ mod tests {
             Some(ComponentStatus::Ready)
         );
         assert!(status.is_ready());
+    }
+
+    #[test]
+    fn replay_completion_does_not_hide_an_unrelated_refresh_failure() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        status.update_dataset(&logs, ComponentStatus::Refreshing);
+        let replay = status.begin_dataset_recovery(&logs);
+        status.update_dataset(&logs, ComponentStatus::Ready);
+        status.update_dataset(
+            &logs,
+            ComponentStatus::error_with_message("accelerator file unreadable"),
+        );
+
+        replay.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+        assert_eq!(
+            status
+                .get_dataset_status(&logs)
+                .and_then(|current| current.error_message().map(ToOwned::to_owned)),
+            Some("accelerator file unreadable".to_string())
+        );
+        assert!(!status.is_ready());
+    }
+
+    #[test]
+    fn replay_completion_releases_the_recovery_gate_error() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let replay = status.begin_dataset_recovery(&logs);
+        let gate_error =
+            "Failed to query dataset 'logs': its acknowledged ingest log has not been recovered";
+        status.update_dataset(&logs, ComponentStatus::error_with_message(gate_error));
+
+        replay.finish_ready(gate_error.to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Ready)
+        );
+        assert!(status.is_ready());
+    }
+
+    #[test]
+    fn successful_replay_retry_clears_the_previous_recovery_error() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        status.update_dataset(&logs, ComponentStatus::Refreshing);
+        let failed = status.begin_dataset_recovery(&logs);
+        failed.record_failed_replay("Failed to replay ingest log: record 2 unreadable");
+        drop(failed);
+        status.update_dataset(
+            &logs,
+            ComponentStatus::error_with_message("Failed to replay ingest log: record 2 unreadable"),
+        );
+
+        let retry = status.begin_dataset_recovery(&logs);
+        retry.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Ready)
+        );
+        assert!(status.is_ready());
+    }
+
+    #[test]
+    fn successful_replay_retry_clears_a_wrapped_unreadable_log_error() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let failed = status.begin_dataset_recovery(&logs);
+        failed.record_failed_replay("Unable to register table: record 2 unreadable");
+        drop(failed);
+        status.update_dataset(
+            &logs,
+            ComponentStatus::error_with_message(
+                "Failed to find latest timestamp in accelerated table: External error: Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Is the 'time_column' parameter correct?",
+            ),
+        );
+
+        let retry = status.begin_dataset_recovery(&logs);
+        retry.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Ready)
+        );
+    }
+
+    #[test]
+    fn successful_replay_clears_a_wal_read_error_written_during_retry() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let retry = status.begin_dataset_recovery(&logs);
+        status.update_dataset(
+            &logs,
+            ComponentStatus::error_with_message(
+                "Failed to find latest timestamp in accelerated table: External error: Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Is the 'time_column' parameter correct?",
+            ),
+        );
+
+        retry.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Ready)
+        );
+    }
+
+    #[test]
+    fn replay_completion_preserves_a_later_error_quoting_the_old_failure() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let failure = "Unable to register table: record 2 unreadable";
+        let failed = status.begin_dataset_recovery(&logs);
+        failed.record_failed_replay(failure);
+        drop(failed);
+        status.update_dataset(&logs, ComponentStatus::error_with_message(failure));
+
+        let retry = status.begin_dataset_recovery(&logs);
+        let later_error = format!("accelerator file unreadable; earlier error: {failure}");
+        status.update_dataset(
+            &logs,
+            ComponentStatus::error_with_message(later_error.clone()),
+        );
+        retry.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::error_with_message(later_error))
+        );
+    }
+
+    #[test]
+    fn replay_retry_preserves_an_unrelated_error_mentioning_the_ingest_log() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let failed = status.begin_dataset_recovery(&logs);
+        failed.record_failed_replay("Failed to replay ingest log: record 2 unreadable");
+        drop(failed);
+        let unrelated = "accelerator file unreadable; acknowledged ingest log still pending";
+        status.update_dataset(&logs, ComponentStatus::error_with_message(unrelated));
+
+        let retry = status.begin_dataset_recovery(&logs);
+        retry.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::error_with_message(unrelated))
+        );
+    }
+
+    #[test]
+    fn replay_retry_preserves_an_unrelated_error_quoting_a_complete_ingest_log_error() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let failed = status.begin_dataset_recovery(&logs);
+        failed.record_failed_replay("Unable to register table: record 2 unreadable");
+        drop(failed);
+        let prior_error = "Failed to find latest timestamp in accelerated table: External error: Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Is the 'time_column' parameter correct?";
+        status.update_dataset(&logs, ComponentStatus::error_with_message(prior_error));
+
+        let retry = status.begin_dataset_recovery(&logs);
+        let unrelated = format!("accelerator file unreadable; prior failure: {prior_error}");
+        status.update_dataset(
+            &logs,
+            ComponentStatus::error_with_message(unrelated.clone()),
+        );
+        retry.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::error_with_message(unrelated))
+        );
+    }
+
+    #[test]
+    fn replay_completion_preserves_an_unrelated_error_quoting_the_gate() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let gate =
+            "Failed to query dataset 'logs': its acknowledged ingest log has not been recovered";
+        let replay = status.begin_dataset_recovery(&logs);
+        let unrelated = format!("accelerator file unreadable; prior failure: {gate}");
+        status.update_dataset(
+            &logs,
+            ComponentStatus::error_with_message(unrelated.clone()),
+        );
+        replay.finish_ready(gate.to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::error_with_message(unrelated))
+        );
+    }
+
+    #[test]
+    fn successful_local_replay_finishes_initializing_or_refreshing() {
+        for initial in [ComponentStatus::Initializing, ComponentStatus::Refreshing] {
+            let status = RuntimeStatus::new();
+            let logs = TableReference::bare("logs");
+            status.update_dataset(&logs, initial);
+
+            let replay = status.begin_dataset_recovery(&logs);
+            replay.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+            assert_eq!(
+                status.get_dataset_status(&logs),
+                Some(ComponentStatus::Ready)
+            );
+        }
+    }
+
+    #[test]
+    fn replay_retry_preserves_an_unrelated_error_before_it_starts() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let failed = status.begin_dataset_recovery(&logs);
+        failed.record_failed_replay("Failed to replay ingest log: record 2 unreadable");
+        drop(failed);
+        status.update_dataset(
+            &logs,
+            ComponentStatus::error_with_message("Failed to replay ingest log: record 2 unreadable"),
+        );
+        status.update_dataset(
+            &logs,
+            ComponentStatus::error_with_message("accelerator file unreadable"),
+        );
+
+        let retry = status.begin_dataset_recovery(&logs);
+        retry.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+        assert_eq!(
+            status
+                .get_dataset_status(&logs)
+                .and_then(|current| current.error_message().map(ToOwned::to_owned)),
+            Some("accelerator file unreadable".to_string())
+        );
+        assert!(!status.is_ready());
+    }
+
+    #[test]
+    fn interrupted_retry_keeps_the_recorded_replay_failure() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let failed = status.begin_dataset_recovery(&logs);
+        failed.record_failed_replay("Failed to replay ingest log: record 2 unreadable");
+        drop(failed);
+        status.update_dataset(
+            &logs,
+            ComponentStatus::error_with_message("Failed to replay ingest log: record 2 unreadable"),
+        );
+        drop(status.begin_dataset_recovery(&logs));
+
+        let retry = status.begin_dataset_recovery(&logs);
+        retry.finish_ready("acknowledged ingest log has not been recovered".to_string());
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Ready)
+        );
+    }
+
+    #[test]
+    fn replacement_keeps_ready_deferred_by_the_previous_registration() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        status.update_dataset(&logs, ComponentStatus::Refreshing);
+        drop(status.begin_dataset_recovery(&logs));
+        status.update_dataset(&logs, ComponentStatus::Ready);
+
+        let replacement = status.begin_dataset_recovery(&logs);
+        replacement.finish();
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Ready)
+        );
     }
 
     #[test]

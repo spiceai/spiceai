@@ -17,10 +17,10 @@ use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_physical_expr::{PhysicalExprRef, split_conjunction};
 use datafusion_physical_plan::expressions as df_expr;
 use parking_lot::{Mutex, MutexGuard};
-use vortex::array::scalar_fn::fns::dynamic_expression::DynamicExpressionSource;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
 use vortex::expr::{BoundExpression, Expression, and_collect, dynamic_expression, lit};
+use vortex::functions::dynamic_expression::DynamicExpressionSource;
 
 use super::opener::{implied_single_column_bound, only_column_of};
 use crate::convert::exprs::ExpressionConvertor;
@@ -32,7 +32,7 @@ pub(super) fn first_key_bound(
     schema: &Schema,
 ) -> Option<Expression> {
     let live = Live::new(convertor, filter, schema)?;
-    let input = convertor.convert(&live.column).ok()?;
+    let input = convertor.convert(&live.column, schema).ok()?;
     Some(dynamic_expression(Arc::new(live), [input]))
 }
 
@@ -120,7 +120,9 @@ impl Live {
         if !self.convertor.can_be_pushed_down(&renamed, &self.scope) {
             return None;
         }
-        self.convertor.convert_predicate(renamed.as_ref()).ok()
+        self.convertor
+            .convert_predicate(renamed.as_ref(), &self.scope)
+            .ok()
     }
 
     /// An unavailable or untranslatable filter imposes no additional restriction.

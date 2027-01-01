@@ -258,6 +258,8 @@ const _: () = assert!(
 /// The exports a logs dataset's stager keeps, waiting or in a batch; past
 /// it an export waits to be queued.
 const KEPT_EXPORTS: usize = 2048;
+const STAGER_STOPPED_BEFORE_COMMIT: &str = "its stager stopped before the batch committed";
+const STAGER_STOPPED_BEFORE_SEND: &str = "its stager stopped before the export was sent";
 
 fn parse_count_and_millis(value: &str) -> Option<(u64, Duration)> {
     let (number, millis) = value.split_once(':')?;
@@ -460,18 +462,18 @@ pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
 pub(crate) async fn replay_ingest_log(
     df: &Arc<DataFusion>,
     table: &TableReference,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let provider = df
         .get_accelerated_table_provider(&staged_name(table))
         .await
         .map_err(|error| error.to_string())?;
     let Some(store) = crate::otlp_datasets::connector_store(&provider) else {
         df.fence_ingest_cache(table, false);
-        return Ok(());
+        return Ok(false);
     };
     if !stages(df, table).await {
         df.fence_ingest_cache(table, false);
-        return Ok(());
+        return Ok(false);
     }
     // The table is new: a log that an export opened while the table before it was going
     // away is closed, and opened for this one.
@@ -487,7 +489,7 @@ pub(crate) async fn replay_ingest_log(
         ingest_log::read_replica(home.clone(), after, name.clone()).await?;
         staged_ingest::forget_cached_reads(df, &name).await;
         held.finish_inspection(None);
-        return Ok(());
+        return Ok(false);
     }
     let stager = stager(df, table, store.signal);
     // A follower may have just refused an export. Its cached absence of
@@ -507,8 +509,24 @@ pub(crate) async fn replay_ingest_log(
     if let Some(home) = home {
         home.held.ensure_writes_allowed()?;
     }
+    // A local OTLP sink has no source load to wait for. Its installed table
+    // and acknowledged log are complete now; the registration guard publishes
+    // Ready only after this function returns successfully.
+    let ready = if df.runtime_status().dataset_read_replica(table).is_none() {
+        let accelerated = spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
+            provider.as_ref(),
+            spice_table::LayerWalk::Read,
+        )
+        .ok_or_else(|| {
+            format!("the acceleration of dataset '{table}' is unavailable after replay")
+        })?;
+        accelerated.refresher().set_initial_load_completed(true);
+        true
+    } else {
+        false
+    };
     df.fence_ingest_cache(table, false);
-    Ok(())
+    Ok(ready)
 }
 
 /// The stagers this runtime has started for `table`, including signals without a log.
@@ -985,7 +1003,15 @@ pub(crate) async fn store_export(
     });
     match export_answer(answer.await) {
         Ok(()) => Ok(()),
-        Err(ExportFailure::NotStored(cause)) => Err(not_stored(cause)),
+        Err(ExportFailure::NotStored(cause)) => {
+            if (cause == STAGER_STOPPED_BEFORE_COMMIT || cause == STAGER_STOPPED_BEFORE_SEND)
+                && df.runtime_status().dataset_recovery_pending(table)
+            {
+                Err(recovery_status().await)
+            } else {
+                Err(not_stored(cause))
+            }
+        }
         Err(ExportFailure::OutcomeUnknown(cause)) => {
             Err(unknown_export_status(name, &dataset, &cause))
         }
@@ -1980,9 +2006,7 @@ impl Lane {
                 | Outcome::CommittedBefore { .. }
                 | Outcome::Unknown(_) => None,
                 Outcome::Failed(cause) | Outcome::StageAgainAsFiles(cause) => Some(cause.clone()),
-                Outcome::Stopped => {
-                    Some("its stager stopped before the batch committed".to_string())
-                }
+                Outcome::Stopped => Some(STAGER_STOPPED_BEFORE_COMMIT.to_string()),
             };
             if let Some(cause) = definite_failure {
                 answer(exports, &Err(ExportFailure::NotStored(cause)));
@@ -2069,10 +2093,9 @@ impl Lane {
                         Outcome::Failed(cause) | Outcome::StageAgainAsFiles(cause) => {
                             Some((*number, cause.clone()))
                         }
-                        Outcome::Stopped => Some((
-                            *number,
-                            "its stager stopped before the batch committed".to_string(),
-                        )),
+                        Outcome::Stopped => {
+                            Some((*number, STAGER_STOPPED_BEFORE_COMMIT.to_string()))
+                        }
                         _ => None,
                     })
                     .min_by_key(|(number, _)| *number);
@@ -2109,7 +2132,7 @@ impl Lane {
                             Some((failed, _)) if *failed < later.number => {
                                 "an earlier batch of its staged slice was not committed".to_string()
                             }
-                            _ => "its stager stopped before the batch committed".to_string(),
+                            _ => STAGER_STOPPED_BEFORE_COMMIT.to_string(),
                         };
                         if first_failure
                             .as_ref()
@@ -2147,7 +2170,7 @@ impl Lane {
                 return;
             }
             Outcome::Failed(cause) => cause,
-            Outcome::Stopped => "its stager stopped before the batch committed".to_string(),
+            Outcome::Stopped => STAGER_STOPPED_BEFORE_COMMIT.to_string(),
         };
         answer(exports, &Err(ExportFailure::NotStored(cause.clone())));
         let slice = self.slice();
@@ -2197,7 +2220,7 @@ impl Lane {
 /// A queued or staged export that retirement proved was never sent.
 fn retired_unsent_refusal() -> Result<(), ExportFailure> {
     Err(ExportFailure::NotStored(
-        "its stager stopped before the export was sent".to_string(),
+        STAGER_STOPPED_BEFORE_SEND.to_string(),
     ))
 }
 

@@ -54,8 +54,8 @@ use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::expr::BoundExpression;
-use vortex::expr::and_collect;
 use vortex::expr::Expression;
+use vortex::expr::and_collect;
 use vortex::expr::col;
 use vortex::expr::pack;
 use vortex::expr::root;
@@ -3581,6 +3581,55 @@ mod tests {
             pretty_format_batches_with_options(&data, &format_opts)?.to_string()
         );
 
+        Ok(())
+    }
+
+    /// A selected-row scan evaluates a fallible filter on the retained rows.
+    /// The excluded first row would overflow if the filter read the whole column.
+    #[tokio::test]
+    async fn selected_rows_filter_two_columns_without_evaluating_excluded_rows()
+    -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "/selected-filter.vortex";
+        let batch = record_batch!(
+            ("a", Int32, vec![i32::MAX, 1, 7]),
+            ("b", Int32, vec![1, 1, 3])
+        )?;
+        let size = write_arrow_to_vortex(object_store.clone(), path, batch.clone()).await?;
+        let vortex_file = SESSION
+            .open_options()
+            .open_object_store(&object_store, Path::parse(path)?)
+            .await?;
+        let reader = vortex_file.layout_reader()?;
+        let predicate = vortex::expr::lt(
+            vortex::expr::checked_add(vortex::expr::col("a"), vortex::expr::col("b")),
+            vortex::expr::lit(9_i32),
+        )
+        .bind(reader.dtype())?;
+        let selected = Mask::from_iter([false, true, true]);
+        let filtered = reader
+            .filter_evaluation(&(0..3), &predicate, MaskFuture::ready(selected.clone()))?
+            .await?;
+        assert_eq!(filtered, Mask::from_iter([false, true, false]));
+
+        let schema = batch.schema();
+        let mut file = PartitionedFile::new(path.to_string(), size);
+        file.extensions.insert(
+            VortexAccessPlan::default()
+                .with_selection(crate::include_by_index(&Buffer::from_iter(vec![1, 2]))),
+        );
+
+        let mut opener = make_test_opener(
+            object_store,
+            Arc::clone(&schema),
+            ProjectionExprs::from_indices(&[0, 1], &schema),
+        );
+        opener.filter = Some(logical2physical(&(col("a") + col("b")).lt(lit(9)), &schema));
+        let actual = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+        assert_eq!(
+            actual,
+            [record_batch!(("a", Int32, vec![1]), ("b", Int32, vec![1]))?]
+        );
         Ok(())
     }
 
