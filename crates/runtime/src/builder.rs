@@ -1837,7 +1837,7 @@ fn estimate_cayenne_reservation_bytes(
 ///   back at that bound.
 ///
 /// A change stream from PostgreSQL adds its replication member's mailbox, which
-/// buffers upstream of the sink, bounded by its own byte limit.
+/// buffers upstream of the sink and stops admitting at its own byte limit.
 fn change_buffer_reservation_bytes(
     max_coalesced_bytes: u64,
     profile: data_accelerator_api::SpicepodWriteProfile,
@@ -2135,8 +2135,8 @@ mod test {
 
     /// A change stream in `runtime.state.location` commits each burst before serving
     /// it, so the pod reserves its change buffer, not the in-memory CDC tier. A pod
-    /// with another table still on the tier keeps the tier, and a cluster keeps its
-    /// tables off the location.
+    /// with another table still on the tier keeps the tier, as does a cluster executor
+    /// whose state location is not an object store.
     #[test]
     fn a_change_stream_in_the_state_location_reserves_its_buffer_not_the_tier() {
         use spicepod::acceleration::{Mode, RefreshMode};
@@ -2175,7 +2175,19 @@ mod test {
         };
         assert!(
             cayenne_workload(Some(&located), &executor).uses_cdc_tier(),
-            "a cluster executor keeps its tables off the state location"
+            "a cluster executor without an object-store state location keeps its tables off it"
+        );
+        let shared = spicepod::component::runtime::RuntimeState {
+            location: "s3://bucket/state".to_string(),
+            params: None,
+        };
+        let sharing_executor = data_accelerator_api::EngineConfig {
+            state: Some(&shared),
+            ..executor
+        };
+        assert!(
+            !cayenne_workload(Some(&located), &sharing_executor).uses_cdc_tier(),
+            "a cluster executor commits its change streams to an object-store state location"
         );
 
         // Mixed: a memory-mode change stream stays on the tier beside a located one.

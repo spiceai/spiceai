@@ -7455,8 +7455,9 @@ fn data_in_state_location(catalog: &dyn cayenne::MetadataCatalog, stored_path: &
 /// object-native metastore, predicted before any component exists.
 ///
 /// It does when it is a file acceleration and `runtime.params.cayenne_vnext` is
-/// enabled outside a cluster, the rule [`CayenneAccelerator::metastore_type_for`]
-/// applies when the dataset opens. The one exception there, a `refresh_mode:
+/// enabled, on a single instance or on a cluster executor whose state location is
+/// an object store, the rule [`CayenneAccelerator::metastore_type_for`] applies
+/// when the dataset opens. The one exception there, a `refresh_mode:
 /// disabled` dataset an earlier release kept on SQLite, writes no change stream,
 /// so it never asks this question. An invalid `cayenne_vnext` value refuses the
 /// dataset when it opens; until then it is read as disabled, which keeps the
@@ -7465,12 +7466,20 @@ fn spicepod_places_in_state_location(
     acceleration: &spicepod::acceleration::Acceleration,
     config: &data_accelerator_api::EngineConfig<'_>,
 ) -> bool {
+    use runtime_component::ClusterRole;
     use spicepod::acceleration::Mode;
 
+    let placed_by_role = match config.cluster_role {
+        None => true,
+        Some(ClusterRole::Executor) => config
+            .state
+            .is_some_and(|state| metastore::is_object_store_location(&state.location)),
+        Some(ClusterRole::Scheduler) => false,
+    };
     matches!(
         acceleration.mode(),
         Mode::File | Mode::FileCreate | Mode::FileUpdate
-    ) && config.cluster_role.is_none()
+    ) && placed_by_role
         && cayenne::vnext_enabled(config.runtime_params).unwrap_or(false)
 }
 
@@ -8837,13 +8846,20 @@ mod tests {
         use spicepod::acceleration::Mode;
 
         let accelerator = CayenneAccelerator::new();
-        let profile = |mode: Mode, vnext: Option<&str>, cluster_role: Option<&ClusterRole>| {
+        let profile_at = |mode: Mode,
+                          vnext: Option<&str>,
+                          cluster_role: Option<&ClusterRole>,
+                          location: Option<&str>| {
+            let state = location.map(|location| spicepod::component::runtime::RuntimeState {
+                location: location.to_string(),
+                params: None,
+            });
             let params: HashMap<String, String> = vnext.map_or_default(|value| {
                 HashMap::from([("cayenne_vnext".to_string(), value.to_string())])
             });
             let config = data_accelerator_api::EngineConfig {
                 runtime_params: &params,
-                state: None,
+                state: state.as_ref(),
                 cluster_role,
                 scan_cache_budget_bytes: 0,
             };
@@ -8862,9 +8878,10 @@ mod tests {
                 )
                 .expect("the engine classifies its own acceleration")
         };
+        let profile = |mode: Mode, vnext: Option<&str>| profile_at(mode, vnext, None, None);
 
         for mode in [Mode::File, Mode::FileCreate, Mode::FileUpdate] {
-            let located = profile(mode.clone(), Some("enabled"), None);
+            let located = profile(mode.clone(), Some("enabled"));
             assert!(located.streams_changes(), "{mode:?}: still a change stream");
             assert!(
                 !located.uses_cdc_tier,
@@ -8872,22 +8889,33 @@ mod tests {
             );
         }
 
+        let on_node = |role: ClusterRole, location: Option<&str>| {
+            profile_at(Mode::File, Some("enabled"), Some(&role), location)
+        };
+        let located = on_node(ClusterRole::Executor, Some("s3://bucket/state"));
+        assert!(located.streams_changes());
+        assert!(
+            !located.uses_cdc_tier,
+            "executors share an object-store state location, so it has no tier"
+        );
+
         // Not in the state location: the tier stays.
         let kept = [
-            ("memory mode", profile(Mode::Memory, Some("enabled"), None)),
-            ("vnext unset", profile(Mode::File, None, None)),
+            ("memory mode", profile(Mode::Memory, Some("enabled"))),
+            ("vnext unset", profile(Mode::File, None)),
+            ("vnext disabled", profile(Mode::File, Some("disabled"))),
+            ("invalid vnext", profile(Mode::File, Some("yes"))),
             (
-                "vnext disabled",
-                profile(Mode::File, Some("disabled"), None),
-            ),
-            ("invalid vnext", profile(Mode::File, Some("yes"), None)),
-            (
-                "cluster executor",
-                profile(Mode::File, Some("enabled"), Some(&ClusterRole::Executor)),
+                "executor on a file:// location",
+                on_node(ClusterRole::Executor, Some("file:///state")),
             ),
             (
-                "cluster scheduler",
-                profile(Mode::File, Some("enabled"), Some(&ClusterRole::Scheduler)),
+                "executor without a state location",
+                on_node(ClusterRole::Executor, None),
+            ),
+            (
+                "scheduler",
+                on_node(ClusterRole::Scheduler, Some("s3://bucket/state")),
             ),
         ];
         for (case, kept) in kept {

@@ -341,9 +341,10 @@ static COALESCING_LIMITS: LazyLock<CoalescingLimits> = LazyLock::new(|| Coalesci
     ),
 });
 
-/// The most estimated Arrow bytes one member's mailbox holds: what one dataset on a
-/// shared replication slot buffers upstream of its change sink. The runtime counts it
-/// in the memory it reserves for that dataset.
+/// The estimated Arrow bytes at which one member's mailbox stops admitting: what one
+/// dataset on a shared replication slot buffers upstream of its change sink, give or
+/// take the last transaction admitted below the limit. The runtime counts it in the
+/// memory it reserves for that dataset.
 #[must_use]
 pub fn member_mailbox_max_bytes() -> usize {
     COALESCING_LIMITS.max_mailbox_bytes
