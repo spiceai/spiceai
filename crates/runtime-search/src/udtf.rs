@@ -61,19 +61,22 @@ pub fn table_ref_from_column_expr(c: &Column) -> TableReference {
     }
 }
 
+/// The name `arg` is written under, when it is written `name => value`.
+fn argument_name(arg: &Expr) -> Option<&str> {
+    const PARAMETER_NAME: &str = "spice.parameter_name";
+    let metadata = match arg {
+        Expr::Literal(_, Some(metadata)) => metadata,
+        Expr::Alias(alias) => alias.metadata.as_ref()?,
+        _ => return None,
+    };
+    metadata.inner().get(PARAMETER_NAME).map(String::as_str)
+}
+
 /// Whether `arg` is written `name => value`. A table function takes its named
 /// arguments apart from its positional ones, wherever the call wrote them.
 #[must_use]
 pub fn is_named_argument(arg: &Expr) -> bool {
-    const PARAMETER_NAME: &str = "spice.parameter_name";
-    match arg {
-        Expr::Literal(_, Some(metadata)) => metadata.inner().contains_key(PARAMETER_NAME),
-        Expr::Alias(alias) => alias
-            .metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.inner().contains_key(PARAMETER_NAME)),
-        _ => false,
-    }
+    argument_name(arg).is_some()
 }
 
 /// The table a `text_search` or `vector_search` call with `args` searches: its first
@@ -88,12 +91,14 @@ pub fn searched_table_argument(args: &[Expr]) -> Option<TableReference> {
 }
 
 /// The tables a call of the table function `function` with `args` reads, when the call
-/// names every one of them: a `text_search` or `vector_search` call names the table it
-/// searches, and an `rrf` or `rerank` call holds such calls as arguments.
+/// names every one of them and its rows depend on nothing else: a `text_search` or
+/// `vector_search` call names the table it searches, and an `rrf` or `rerank` call holds
+/// such calls as arguments.
 ///
 /// `None` when that cannot be shown, and the call may read what it does not name: for
 /// any other function; for a search whose table argument is not a table name; for an
-/// `rrf` or `rerank` that holds no search; and for a call with an argument that is
+/// `rrf` or `rerank` that holds no search; for an `rrf` with a `time_column`, whose
+/// scores decay with the time of the call; and for a call with an argument that is
 /// neither a value computed from the input row nor one of these calls (a subquery, or a
 /// call of any other function, which may be a table function).
 #[must_use]
@@ -109,7 +114,14 @@ fn call_names_its_tables(function: &str, args: &[Expr], tables: &mut Vec<TableRe
             return false;
         };
         tables.push(table);
-    } else if function != crate::rrf::RRF_UDF_NAME && function != crate::rerank::RERANK_UDTF_NAME {
+    } else if function == crate::rrf::RRF_UDF_NAME {
+        if args
+            .iter()
+            .any(|arg| argument_name(arg) == Some("time_column"))
+        {
+            return false;
+        }
+    } else if function != crate::rerank::RERANK_UDTF_NAME {
         return false;
     }
     let named_before = tables.len();
@@ -687,6 +699,24 @@ mod tests {
                 "a fusion of no search",
                 "rrf",
                 vec![named("limit", of_the_row("n"))],
+            ),
+            (
+                "a fusion whose scores decay with the time of the call",
+                "rrf",
+                vec![
+                    docs(),
+                    call("vector_search", vec![table("vdocs"), text("zulu")]),
+                    named("time_column", text("created_at")),
+                ],
+            ),
+            (
+                "a fusion whose scores decay with the time of the call, by a column",
+                "rrf",
+                vec![
+                    docs(),
+                    call("vector_search", vec![table("vdocs"), text("zulu")]),
+                    named("time_column", table("created_at")),
+                ],
             ),
         ] {
             assert_eq!(tables_named_by_call(function, &args), None, "{why}");
