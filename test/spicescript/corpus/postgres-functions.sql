@@ -214,3 +214,12 @@ SELECT id, date_bin(INTERVAL '15 minutes', ts, TIMESTAMP '1970-01-01') FROM t;
 
 -- sends federated: date_trunc
 SELECT id, date_trunc('hours', ts) FROM t;
+
+-- PostgreSQL has no date_part or date_trunc over text.
+-- oracle-sql: SELECT id, CAST(date_part('month', ts) AS int) FROM t
+-- keeps federated: date_part
+SELECT id, date_part('month', CAST(ts AS VARCHAR)) FROM t;
+
+-- oracle-sql: SELECT id, date_trunc('month', ts) FROM t
+-- keeps federated: date_trunc
+SELECT id, date_trunc('month', CAST(ts AS VARCHAR)) FROM t;

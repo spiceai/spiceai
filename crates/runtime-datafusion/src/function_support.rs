@@ -1009,6 +1009,8 @@ fn is_a_stride_postgres_bins_by(stride: &Expr) -> bool {
 ///   in `DataFusion`.
 /// * `date_part('minute', …)` of the difference of two timestamps, a `Duration`,
 ///   is the minute within the hour there, and all of its minutes in `DataFusion`.
+/// * `date_part` and `date_trunc` have no form over text, which `DataFusion` reads as a
+///   timestamp.
 /// * `to_hex` of a negative `integer` has 8 digits, and 16 in `DataFusion`. The
 ///   operand is a `bigint` column or cast, because `PostgreSQL` types an
 ///   expression such as `0 - id` more narrowly.
@@ -1029,16 +1031,21 @@ fn postgres_can_translate(
                 })
         }
         ("date_trunc", args) => {
-            matches!(args, [Expr::Literal(unit, _), _] if unit.try_as_str().flatten()
-                .is_some_and(|unit| names_one_of(unit, POSTGRES_DATE_TRUNC_UNITS)))
+            matches!(args, [Expr::Literal(unit, _), source] if unit.try_as_str().flatten()
+                .is_some_and(|unit| names_one_of(unit, POSTGRES_DATE_TRUNC_UNITS))
+                && !operand_type(source, scope).is_some_and(|data_type| is_text(&data_type)))
         }
         ("date_part", [Expr::Literal(field, _), source]) => {
             field.try_as_str().flatten().is_some_and(|field| {
                 names_one_of(field, POSTGRES_DATE_PART_FIELDS)
                     && operand_type(source, scope).is_some_and(|data_type| match data_type {
-                        DataType::Duration(_) => false,
                         DataType::Interval(_) => !field.eq_ignore_ascii_case("epoch"),
-                        _ => true,
+                        DataType::Timestamp(..)
+                        | DataType::Date32
+                        | DataType::Date64
+                        | DataType::Time32(_)
+                        | DataType::Time64(_) => true,
+                        _ => false,
                     })
             })
         }
@@ -2694,12 +2701,13 @@ mod tests {
     /// The same for `PostgreSQL`.
     #[test]
     fn postgres_reads_the_type_of_a_qualified_column_in_a_scan_filter() {
-        use datafusion::functions::datetime::expr_fn::date_part;
+        use datafusion::functions::datetime::expr_fn::{date_part, date_trunc};
         use datafusion::functions::expr_fn::round;
 
         let scope = DFSchema::try_from(Schema::new(vec![
             Field::new("i", DataType::Int64, true),
             Field::new("f", DataType::Float64, true),
+            Field::new("s", DataType::Utf8, true),
             Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
         ]))
         .expect("schema");
@@ -2709,6 +2717,9 @@ mod tests {
             (round(vec![col("t.i"), lit(2)]).eq(lit(1)), true),
             (round(vec![col("t.f"), lit(2)]).eq(lit(1)), false),
             (date_part(lit("year"), col("t.missing")).eq(lit(1)), false),
+            (date_part(lit("year"), col("t.s")).eq(lit(2024)), false),
+            (date_trunc(lit("year"), col("t.ts")).is_not_null(), true),
+            (date_trunc(lit("year"), col("t.s")).is_not_null(), false),
         ] {
             assert_eq!(support.supports(&filter, Some(&scope)), sent, "{filter}");
         }
