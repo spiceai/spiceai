@@ -284,8 +284,9 @@ impl CayenneTableProvider {
             paths,
             total_bytes,
         };
+        // Only the full rewrite can merge these, which the writer runs alone.
         if !self.can_subset_rewrite_current_small_files(&candidate, &chosen.files) {
-            return Ok(Err(CompactionOutcome::DeclinedNoCandidates));
+            return Ok(Err(CompactionOutcome::DeclinedNotConfigured));
         }
         let Some(held) = self.hold_current_files(&candidate.paths) else {
             return Ok(Err(CompactionOutcome::DeclinedLockBusy));

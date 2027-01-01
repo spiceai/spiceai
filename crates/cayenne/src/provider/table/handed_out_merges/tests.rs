@@ -113,6 +113,9 @@ impl Instance {
         let table = Arc::new(table);
         ctx.register_table(name, Arc::clone(&table) as _)
             .expect("register the table");
+        // Tests that share a process would skip a bake while another test's runs.
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        *table.compaction_lock.bake_slot_override.lock() = Some(slot);
         Self { ctx, table }
     }
 
@@ -1097,6 +1100,32 @@ impl Pair {
         pair
     }
 
+    /// The writer's commits get no answer from now on, whether the next one `lands` or not.
+    fn lose_answers(&self, lands: bool) {
+        let is_head = |path: &Path| path.filename() == Some("head");
+        if lands {
+            self.faults.arm(Op::Cas, is_head, Fault::DropResponse);
+        } else {
+            self.faults.fail_while(Op::Cas, is_head);
+        }
+        self.faults.fail_while(Op::Get, is_head);
+    }
+
+    /// The store answers again, and the writer has read its state back.
+    async fn answer_again(&self) {
+        self.faults.clear_rules();
+        let catalog = self.writer.table.catalog();
+        let native = catalog.as_any().downcast_ref::<ObjectNativeCatalog>();
+        let native = native.expect("the object-native catalog");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while native.is_reading_back(self.name) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the log reads its state back");
+    }
+
     /// Deletes rows by key, which leaves those stored inline where they are.
     async fn key_delete(&mut self, ids: std::ops::Range<i64>) {
         let keys = ids.clone().map(datafusion_expr::lit).collect();
@@ -1525,26 +1554,80 @@ async fn a_bake_takes_what_a_staged_update_held_back_once_it_ends() {
     }
 }
 
+/// Short waits, so that a lost answer is given up on within a test.
+fn gives_up_soon() -> NativeCatalogConfig {
+    NativeCatalogConfig {
+        retry_delay: Duration::from_millis(1),
+        read_back_wait: Duration::from_millis(500),
+        ..NativeCatalogConfig::default()
+    }
+}
+
+/// A settle whose answer is lost may have removed the inline rows. Whether it did or
+/// not, a flush after it and a small write after that leave every row visible.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settle_of_unknown_outcome_hides_no_later_row() {
+    for (name, lands) in [("settle_lost_landed", true), ("settle_lost", false)] {
+        let mut pair = Pair::with_inline_rows(name, gives_up_soon()).await;
+        pair.key_delete(10_000..10_006).await;
+        pair.drain_writes_maintenance().await;
+        // The read caches the view of the inline rows that the flush could take.
+        pair.assert_rows().await;
+        let table = Arc::clone(&pair.writer.table);
+        pair.lose_answers(lands);
+        let error = table.drop_hidden_inline_rows().await;
+        let error = error.expect_err("no definite answer").to_string();
+        assert!(error.contains("The outcome of this change"), "{error}");
+        pair.answer_again().await;
+        let left = if lands { 0 } else { 6 };
+        assert_eq!(pair.inline_rows().await, left, "lands: {lands}");
+
+        table.checkpoint_inlined_data().await.expect("flush");
+        pair.upsert(20_000, 20_000, 9).await;
+        assert_eq!(pair.inline_rows().await, 1, "the write is inline");
+        pair.assert_rows().await;
+    }
+}
+
+/// An update refused before it joins the record of its batch never commits, so its
+/// deletes hold back no later bake.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_its_record_refused_holds_back_no_bake() {
+    let mut pair = Pair::with_inline_rows("handed_out_refused_update", gives_up_soon()).await;
+    pair.key_delete(10_000..10_002).await;
+    pair.drain_writes_maintenance().await;
+    let before = pair.expected.clone();
+    let update = pair.stage_update(300..400).await;
+    pair.expected = before;
+    let table = Arc::clone(&pair.writer.table);
+    assert!(table.staged_key_deletes.oldest().is_some(), "staged");
+    pair.lose_answers(true);
+    // The dataset takes no change until this one's outcome is known.
+    pair.writer
+        .table
+        .drop_hidden_inline_rows()
+        .await
+        .expect_err("no definite answer");
+    let (refused, scope) = crate::catalog::with_same_record_commits(update.finish()).await;
+    let refused = refused.expect_err("the record takes no change").to_string();
+    drop(scope);
+    pair.answer_again().await;
+    pair.assert_rows().await;
+    assert_eq!(table.staged_key_deletes.oldest(), None, "{refused}");
+}
+
 /// The record that settles the inline rows for a returned bake can land with its
 /// answer lost. The bake is then not committed, its return is not refused, and its
 /// files are kept for another return.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bake_whose_settle_has_an_unknown_outcome_commits_when_sent_again() {
-    // Short waits, so that the lost answer is given up on within the test.
-    let native = NativeCatalogConfig {
-        retry_delay: Duration::from_millis(1),
-        read_back_wait: Duration::from_millis(500),
-        ..NativeCatalogConfig::default()
-    };
-    let mut pair = Pair::with_inline_rows("handed_out_bake_settle_lost", native).await;
+    let mut pair = Pair::with_inline_rows("handed_out_bake_settle_lost", gives_up_soon()).await;
     pair.key_delete(10_000..10_002).await;
     let bake = pair.hand_out().await;
     assert!(bake.bake);
     let bake = pair.merge(&bake).await;
     pair.drain_writes_maintenance().await;
-    let is_head = |path: &Path| path.filename() == Some("head");
-    pair.faults.arm(Op::Cas, is_head, Fault::DropResponse);
-    pair.faults.fail_while(Op::Get, is_head);
+    pair.lose_answers(true);
     let table = Arc::clone(&pair.writer.table);
     let error = table
         .commit_handed_out_merge(&bake)
@@ -1559,19 +1642,7 @@ async fn a_bake_whose_settle_has_an_unknown_outcome_commits_when_sent_again() {
     let no_bake = Arc::new(tokio::sync::Semaphore::new(0));
     *table.compaction_lock.bake_slot_override.lock() = Some(no_bake);
     let no_merge = table.hold_compaction().await;
-    pair.faults.clear_rules();
-    let native = table
-        .catalog()
-        .as_any()
-        .downcast_ref::<ObjectNativeCatalog>()
-        .expect("the object-native catalog");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while native.is_reading_back(pair.name) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the log reads its state back");
+    pair.answer_again().await;
     assert_eq!(pair.inline_rows().await, 4, "the record landed");
     pair.assert_rows().await;
     let data = table.data_files_prefix(&bake.id);
@@ -4016,5 +4087,52 @@ async fn a_pass_with_nobody_asking_holds_the_compaction_lock_alone() {
         ]
     );
     assert!(trio.files().await.len() < before.len());
+    trio.assert_rows().await;
+}
+
+/// A transaction's write leaves a snapshot of its own, which only the full rewrite
+/// takes into the current one. The writer runs that while other instances ask for merges.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_writer_folds_a_transactions_files_while_others_ask() {
+    let mut trio = Trio::with_batches("small_files_transaction", 0).await;
+    let table = Arc::clone(&trio.writer.table);
+    let rows = RecordBatch::try_new(
+        keyless_schema(),
+        vec![
+            Arc::new(Int64Array::from(vec![-1])),
+            Arc::new(Int64Array::from(vec![5])),
+        ],
+    )
+    .expect("a batch");
+    let txn = crate::CayenneTransaction::new();
+    let token = table.transaction_write_token().await;
+    txn.register(
+        table.table_id().to_string(),
+        token.clone(),
+        table.clone_for_write_operations(),
+    );
+    let stream = RecordBatchStreamAdapter::new(keyless_schema(), futures::stream::iter([Ok(rows)]));
+    let staged = table
+        .begin_staged_upsert_occ(token, Box::pin(stream), 1)
+        .await;
+    txn.set_staged(table.table_id(), staged.expect("stage the row"));
+    txn.commit().await.expect("commit");
+    trio.expected.push((-1, 5));
+    for _ in 0..8 {
+        trio.append().await;
+    }
+    assert_eq!(
+        table.protected_snapshots.load().len(),
+        1,
+        "premise: its own snapshot"
+    );
+    assert!(
+        trio.hand_out().await.is_none(),
+        "no other instance can merge them"
+    );
+    let merged = table.compact_current_snapshot_small_files().await;
+    assert!(merged.expect("a pass"), "the full rewrite ran");
+    assert!(table.protected_snapshots.load().is_empty());
+    assert!(trio.files().await.len() < 8, "fewer files");
     trio.assert_rows().await;
 }

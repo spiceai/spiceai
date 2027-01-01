@@ -1267,6 +1267,8 @@ impl CayenneCdcWrite {
             .await
             {
                 prepared.retain_files_for_wal_recovery();
+                // A refused change is not buffered, so these deletes never commit.
+                prepared.release_staged_key_delete();
                 return Err(Error::Catalog { source });
             }
             // A later write of the scope reads this one from the writer view:
@@ -39201,6 +39203,9 @@ impl CayenneTableProvider {
         self.run_test_post_inline_commit_hook().await;
         awaiting_publish.release();
         let committed = committed.map_err(|source| {
+            // It may have landed: a flush must not count the rows of a cached entry
+            // that is gone.
+            self.bump_inlined_structural_epoch();
             outcome.settle();
             Error::Catalog { source }
         })?;
