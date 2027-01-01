@@ -1602,6 +1602,13 @@
             }
           ]
         },
+        "spill_limit": {
+          "description": "Maximum disk space that spilled data can use in total, for example\n`500GiB`. Defaults to 100 GiB. The runtime never uses more than 80% of\nthe space available in `temp_directory` at startup.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "target_partitions": {
           "description": "Overrides `DataFusion`'s local query target partition count.",
           "type": [
