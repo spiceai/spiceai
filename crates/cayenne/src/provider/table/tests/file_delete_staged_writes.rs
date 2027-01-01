@@ -54,6 +54,24 @@ impl Table {
     /// A table with the expired key 3 in a file, and the current key 1 and the
     /// expired key 4 in the inline tier.
     async fn seeded(name: &'static str, dir: &TempDir, catalog: &Arc<dyn MetadataCatalog>) -> Self {
+        let mut table = Self::empty(name, dir, catalog, DeletionMode::Key).await;
+        table
+            .seed(&[&[(3, EXPIRED), (5, EXPIRED)], &[(1, 0)], &[(4, EXPIRED)]])
+            .await;
+        assert_eq!(
+            table.provider.cached_inlined_row_count(),
+            2,
+            "premise: keys 1 and 4 are inline"
+        );
+        table
+    }
+
+    async fn empty(
+        name: &'static str,
+        dir: &TempDir,
+        catalog: &Arc<dyn MetadataCatalog>,
+        deletion_mode: DeletionMode,
+    ) -> Self {
         let ctx = SessionContext::new();
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -73,7 +91,9 @@ impl Table {
                 base_path: dir.path().join("data").to_string_lossy().into_owned(),
                 partition_column: None,
                 vortex_config: VortexConfig {
-                    deletion_mode: DeletionMode::Key,
+                    deletion_mode,
+                    bake_deletion_index_trigger: 1,
+                    compaction_trigger_files: 1,
                     cdc_durability: CdcDurability::File,
                     inline_max_rows: 1,
                     compaction_background_interval_ms: 3_600_000,
@@ -82,32 +102,26 @@ impl Table {
             })
             .await
             .expect("create the table");
-        let mut table = Self {
+        Self {
             name,
             ctx,
             now: chrono::Utc::now().timestamp_micros(),
             catalog: Arc::clone(catalog),
             provider: Arc::new(provider),
-        };
-        for rows in [
-            &[(3, EXPIRED), (5, EXPIRED)][..],
-            &[(1, 0)],
-            &[(4, EXPIRED)],
-        ] {
-            table.write(rows).await;
         }
-        table
-            .provider
+    }
+
+    /// Writes each batch, and opens the table again. One row goes inline, and more
+    /// go to a file.
+    async fn seed(&mut self, writes: &[&[(i64, i64)]]) {
+        for rows in writes {
+            self.write(rows).await;
+        }
+        self.provider
             .drain_in_flight_maintenance()
             .await
             .expect("finish the seed writes' maintenance");
-        table.reopen().await;
-        assert_eq!(
-            table.provider.cached_inlined_row_count(),
-            2,
-            "premise: keys 1 and 4 are inline"
-        );
-        table
+        self.reopen().await;
     }
 
     fn builder(
@@ -131,14 +145,36 @@ impl Table {
         self.provider = Arc::new(opened);
     }
 
-    async fn stage(&self, rows: &[(i64, i64)]) -> CayenneCdcWrite {
+    fn batch(&self, rows: &[(i64, i64)]) -> RecordBatch {
         let (ids, times): (Vec<i64>, Vec<i64>) =
             rows.iter().map(|(id, time)| (*id, self.now + time)).unzip();
-        let batch = event_time_batch(self.provider.table_schema(), &ids, &times);
+        event_time_batch(self.provider.table_schema(), &ids, &times)
+    }
+
+    async fn stage(&self, rows: &[(i64, i64)]) -> CayenneCdcWrite {
         self.provider
-            .write_cdc_append_stream(single_batch_stream(batch), &self.ctx.task_ctx())
+            .write_cdc_append_stream(single_batch_stream(self.batch(rows)), &self.ctx.task_ctx())
             .await
             .expect("stage the write")
+    }
+
+    /// Replaces the table's rows with `rows`, in the main snapshot.
+    async fn overwrite(&self, rows: &[(i64, i64)]) {
+        let plan = self
+            .provider
+            .insert_into(
+                &self.ctx.state(),
+                datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                    &[vec![self.batch(rows)]],
+                    self.provider.table_schema(),
+                    None,
+                )
+                .expect("input"),
+                InsertOp::Overwrite,
+            )
+            .await
+            .expect("plan the overwrite");
+        collect(plan, self.ctx.task_ctx()).await.expect("overwrite");
     }
 
     async fn write(&self, rows: &[(i64, i64)]) {
@@ -362,4 +398,106 @@ async fn an_inline_flush_for_a_delete_is_refused_while_a_staged_write_replaces_a
         table.rows().await,
         [(1, 1), (2, 1), (3, EXPIRED), (4, EXPIRED), (5, EXPIRED)]
     );
+}
+
+/// Compaction of a table with position deletes flushes the inline rows too. Here a
+/// write stages between that pass's check for staged writes and its `write_lock`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn position_compaction_keeps_one_row_for_a_key_a_staged_write_replaces() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let catalog = catalog_in(&dir).await;
+    let table = Table::empty(
+        "file_delete_position",
+        &dir,
+        &catalog,
+        DeletionMode::Position,
+    )
+    .await;
+    let held = table.provider.hold_post_write_maintenance();
+    for rows in [&[(3, 0), (5, 0)][..], &[(3, 1), (5, 1)], &[(1, 0)]] {
+        table.write(rows).await;
+    }
+    assert_eq!(
+        table.provider.cached_inlined_row_count(),
+        1,
+        "premise: key 1 is inline"
+    );
+    let writer = table.provider.write_lock_arc().lock_owned().await;
+    let table = Arc::new(table);
+    let (writing, compacting) = (Arc::clone(&table), Arc::clone(&table));
+    // `write_lock` is fair: the write, which asks first, takes it first.
+    let stage = tokio::spawn(async move { writing.stage_replacement().await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let compaction = tokio::spawn(async move {
+        compacting
+            .provider
+            .compact_current_snapshot_small_files()
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !compaction.is_finished(),
+        "premise: compaction waits for `write_lock`"
+    );
+    drop(writer);
+    let staged = stage.await.expect("the write stages");
+    let compacted = tokio::time::timeout(TIMEOUT, compaction).await;
+    let compacted = compacted
+        .expect("compaction ends")
+        .expect("compaction runs");
+    assert!(
+        !compacted.expect("compaction"),
+        "the pass is left to the next trigger"
+    );
+    staged.finish().await.expect("the write publishes");
+    let rows = [(1, 1), (2, 1), (3, 1), (5, 1)];
+    assert_eq!(table.rows().await, rows);
+    let compacted = table.provider.compact_current_snapshot_small_files().await;
+    assert!(compacted.expect("compaction"), "the next pass compacts");
+    assert_eq!(table.rows().await, rows);
+    drop(held);
+    let mut table = Arc::into_inner(table).expect("the tasks ended");
+    table.reopen().await;
+    assert_eq!(table.rows().await, rows, "reopened");
+}
+
+/// Key 7 is current in the main snapshot, and an expired version in the only
+/// protected snapshot replaces it. Retention that removes the expired version does not
+/// bring the replaced one back, with or without a write staged meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scheduled_retention_does_not_bring_back_a_replaced_row() {
+    for staging in [false, true] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let catalog = catalog_in(&dir).await;
+        let mut table =
+            Table::empty("file_delete_replaced", &dir, &catalog, DeletionMode::Key).await;
+        let held = table.provider.hold_post_write_maintenance();
+        table.overwrite(&[(7, 0), (8, 0)]).await;
+        table.write(&[(3, EXPIRED), (7, EXPIRED)]).await;
+        let staged = if staging {
+            table.write(&[(1, 0)]).await;
+            Some(table.stage_replacement().await)
+        } else {
+            None
+        };
+        assert_eq!(table.provider.protected_snapshot_ids().len(), 1, "premise");
+        assert_eq!(ended(table.start_delete(true)).await, Ok(2), "keys 3 and 7");
+        let mut rows = if staging { vec![(1, 0)] } else { vec![] };
+        rows.push((8, 0));
+        assert_eq!(table.rows().await, rows, "staging: {staging}");
+        if let Some(staged) = staged {
+            staged.finish().await.expect("the write publishes");
+            rows = vec![(1, 1), (2, 1), (8, 0)];
+        }
+        assert_eq!(ended(table.start_delete(true)).await, Ok(0));
+        table.provider.drain_orphan_dv_sweep(1).await;
+        assert_eq!(table.rows().await, rows, "staging: {staging}: next pass");
+        drop(held);
+        table.reopen().await;
+        assert_eq!(table.rows().await, rows, "staging: {staging}: reopened");
+        table.write(&[(7, 2), (9, 2)]).await;
+        rows.insert(rows.len() - 1, (7, 2));
+        rows.push((9, 2));
+        assert_eq!(table.rows().await, rows, "staging: {staging}: key 7 again");
+    }
 }

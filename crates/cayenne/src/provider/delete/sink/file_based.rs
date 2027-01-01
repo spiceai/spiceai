@@ -70,6 +70,8 @@ struct DeletionCheckScanResult {
     files: Vec<(ObjectMeta, Option<usize>)>,
     /// `true` when every file in the table matched — the table is fully expired.
     all_matched: bool,
+    /// Whether the table held no file at all.
+    no_files: bool,
 }
 
 /// Whether a file's statistics for the retention column prove that retention
@@ -246,6 +248,7 @@ impl FileBasedDeletionSink {
 
         Ok(DeletionCheckScanResult {
             all_matched: !eligible.is_empty() && eligible.len() == total_files,
+            no_files: total_files == 0,
             files: eligible,
         })
     }
@@ -500,6 +503,10 @@ impl FileBasedDeletionSink {
             }
         }
 
+        if !(main_scan.all_matched || main_scan.no_files) {
+            self.keep_one_protected_snapshot(&mut emptied_snapshot_ids);
+        }
+
         if total_deleted_rows == 0 {
             tracing::debug!(
                 table = %self.table_name,
@@ -602,6 +609,22 @@ impl FileBasedDeletionSink {
                     self.table_name
                 )),
             })
+    }
+
+    /// Takes one snapshot out of `emptied` when it names every protected snapshot.
+    ///
+    /// A scan hides the main snapshot's superseded rows only beside a protected
+    /// snapshot: with none left it takes a key's re-insert to be in the main
+    /// snapshot, and would show the version that the expired row replaced. The one
+    /// kept holds no file, and compaction folds it with the rest.
+    fn keep_one_protected_snapshot(&self, emptied: &mut Vec<String>) {
+        let protected = self.protected_snapshots.load();
+        if protected.keys().any(|id| !emptied.contains(id)) {
+            return;
+        }
+        if let Some((oldest, _)) = protected.iter().min_by_key(|(_, sequence)| **sequence) {
+            emptied.retain(|id| id != oldest);
+        }
     }
 
     /// Clean up protected snapshots that were fully emptied by file-based retention.

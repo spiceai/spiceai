@@ -42711,6 +42711,17 @@ impl CayenneTableProvider {
             // `write_lock` this arm already holds for the whole rewrite.
             self.drain_mem_tier_before_rewrite_scan().await?;
             if self.cached_inlined_row_count() > 0 {
+                // A write staged before this pass took `write_lock` may hold an
+                // unpublished tombstone for an inline row, which would not reach
+                // the row's copy in a file.
+                if self.pending_inline_tombstones() > 0 {
+                    maintenance_metrics::track_compaction(
+                        table_name,
+                        CompactionKind::Full,
+                        CompactionOutcome::DeclinedStagingInflight,
+                    );
+                    return Ok(false);
+                }
                 self.checkpoint_inlined_data().await?;
             }
             let folded_before = self.protected_snapshot_ids();
