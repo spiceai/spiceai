@@ -1,0 +1,62 @@
+name: otlp-ingest-wal-update
+duration: 12s
+description: >
+  An UPDATE drains exports already acknowledged at the ingest log before it
+  takes the table's write lock. It changes an acknowledged row exactly once,
+  and a later export still succeeds.
+sources:
+  disk: { kind: sqlite }
+variants:
+  log:
+    env:
+      SPICE_TEST_STAGED_INGEST_HOOK: enabled
+      SPICE_TEST_STAGED_BATCH_PAUSE: 'before_publish:1:10'
+      SPICE_TEST_CAYENNE_UPDATE_HOOK: enabled
+      SPICE_TEST_CAYENNE_UPDATE_PAUSE: 'after_gate:5000'
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-ingest-wal-update
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${instance.dir}/state/' }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - start: {}
+  - background: { id: pending, otlp-logs: { exports: 1, records: 2 } }
+  - stop-background: pending
+  - assert-log: { contains: "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish" }
+    eventually: 5s
+  - background: { id: last, otlp-logs: { exports: 1, records: 2 } }
+  - stop-background: last
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['log/last/1/0'], ['log/last/1/1'], ['log/pending/1/0'], ['log/pending/1/1']] }
+  - http:
+      path: /v1/sql
+      method: POST
+      body: "UPDATE otel_logs SET body = 'replaced' WHERE body = 'log/pending/1/0'"
+      background: update
+    expect: { status: 200 }
+  - assert-log: { contains: 'Holding UPDATE at after_gate for 5000ms for a test' }
+    eventually: 5s
+  - background: { id: during, otlp-logs: { exports: 1, records: 1 } }
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/probe-otlp-ack-gate.py '${sources.disk.path}' '${instance.http_port}'"
+  - source-query: { disk: SELECT outcome FROM gate_probe }
+    expect: { rows: [['timeout']] }
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['log/last/1/0'], ['log/last/1/1'], ['log/pending/1/0'], ['log/pending/1/1']] }
+  - stop-background: update
+  - stop-background: during
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['log/during/1/0'], ['log/last/1/0'], ['log/last/1/1'], ['log/pending/1/1'], ['replaced']] }
+  - background: { id: after, otlp-logs: { exports: 1, records: 1 } }
+  - stop-background: after
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['log/after/1/0'], ['log/during/1/0'], ['log/last/1/0'], ['log/last/1/1'], ['log/pending/1/1'], ['replaced']] }
