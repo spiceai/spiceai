@@ -1097,6 +1097,86 @@ async fn predicates_on_other_columns_are_rejected() {
 }
 
 #[tokio::test]
+async fn regex_scans_match_the_source_across_blocks_and_cached_lookups() {
+    // More than eight pages triggers an uncached scan. The common prefixes include
+    // multibyte characters, complete terms and branches after a dead transition.
+    let rows = (0..4_000)
+        .flat_map(|id| {
+            [
+                "connect",
+                "connection",
+                "connections",
+                "connector",
+                "transaction",
+            ]
+            .map(|word| format!("café{id:04}{word}"))
+        })
+        .collect::<Vec<_>>();
+    let texts = rows.iter().map(String::as_str).collect::<Vec<_>>();
+    let bytes = build_run(&[("a", &texts)]);
+    let header = RunHeader::decode(&bytes, bytes.len() as u64).expect("decode run");
+    assert!(header.dictionary.page_count() > 8);
+    let store = InMemory::new();
+    let runs = [upload(&store, "run", bytes).await];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: rows.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: rows.iter().map(|text| text.len() as u64).sum(),
+    };
+    let cache = headers();
+    let check = async |query: &str, accepts: fn(&str) -> bool| {
+        let mut request = SearchRequest::new(query, "Body", usize::MAX);
+        request.allow_regexes();
+        let actual = matches(
+            &store,
+            &cache,
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &TextSearchConfig::default(),
+        )
+        .await
+        .expect("match regex")
+        .into_iter()
+        .flat_map(|file| file.rows.into_iter().map(u64::from))
+        .collect::<Vec<_>>();
+        let expected = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(id, text)| accepts(text).then_some(id as u64))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{query}");
+    };
+    tokio::join!(
+        check("Body:/.*tion/", |text| text.ends_with("tion")),
+        check("Body:/.*nnec.*/", |text| text.contains("nnec")),
+    );
+    // 'connection' and 'connections' fail on the same byte. 'connector' must
+    // resume from the live state before that byte.
+    check("Body:/café[0-9]{4}connector/", |text| {
+        text.ends_with("connector")
+    })
+    .await;
+    check("Body:/.*absent/", |_| false).await;
+    // Two literal prefixes share a cached block but select different entries.
+    check("Body:/café0000conn.*/", |text| {
+        text.starts_with("café0000conn")
+    })
+    .await;
+    check("Body:/café0000tran.*/", |text| {
+        text.starts_with("café0000tran")
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn regexes_are_bare_words_unless_allowed() {
     let store = InMemory::new();
     let rows = ["red fox jumps", "blue fox", "j"];

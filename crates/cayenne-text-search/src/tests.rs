@@ -205,6 +205,31 @@ fn header_decodes_from_an_object_store_prefix() {
 }
 
 #[test]
+fn dictionary_filter_validates_skipped_entries() {
+    // In the documented fixture, "red" is skipped and "reds" shares its prefix.
+    for (index, value, reason) in [
+        (78, 0, "unknown or out-of-order posting file ID"),
+        (75, 0, "empty posting list"),
+        (82, 4, "invalid shared term prefix"),
+        (70, b'a', "empty or out-of-order term"),
+    ] {
+        let mut bytes = fixture();
+        bytes[index] = value;
+        let header = RunHeader::decode(&bytes, bytes.len() as u64).expect("decode root");
+        let page = header
+            .dictionary
+            .decode_page(0, &bytes[49..90])
+            .expect("decode fixture page");
+        assert_eq!(
+            page.decode_block_matching(0, |_, suffix| suffix == "s")
+                .err(),
+            Some(Error::InvalidRun { reason }),
+            "corrupt byte {index}"
+        );
+    }
+}
+
+#[test]
 fn malformed_headers_fail_before_requesting_body_ranges() {
     let invalid = |reason| Some(Error::InvalidRun { reason });
     let bytes = fixture();

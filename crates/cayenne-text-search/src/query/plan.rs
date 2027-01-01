@@ -16,6 +16,7 @@ limitations under the License.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use snafu::{OptionExt, ensure};
 use tantivy::query_grammar::{
@@ -155,7 +156,7 @@ pub(super) enum Pattern {
     Set(Vec<String>),
     /// Every term the regex matches starts with `prefix`, its literal prefix.
     Regex {
-        regex: Regex,
+        regex: Arc<Regex>,
         prefix: Vec<u8>,
     },
     /// The first `MAX_PREFIX_EXPANSIONS` terms that start with the prefix.
@@ -281,8 +282,30 @@ fn literal_prefix(regex: &Regex) -> Vec<u8> {
     prefix
 }
 
+/// A dictionary block starts with a zero shared prefix. Each later entry can resume
+/// at the state after the shared bytes, even if the previous term failed to match.
+pub(super) fn regex_matcher(regex: &Regex) -> impl FnMut(usize, &str) -> bool {
+    let mut states = vec![regex.start()];
+    move |shared, suffix| {
+        // A dead transition stops the previous suffix early. All terms that share
+        // that transition are dead too, until the prefix shrinks past it.
+        let Some(mut state) = states.get(shared).copied() else {
+            return false;
+        };
+        states.truncate(shared + 1);
+        for &byte in suffix.as_bytes() {
+            state = regex.accept(&state, byte);
+            if !regex.can_match(&state) {
+                return false;
+            }
+            states.push(state);
+        }
+        regex.is_match(&state)
+    }
+}
+
 // Tantivy runs the regex automaton over the whole term, so it is anchored.
-fn regex_matches(regex: &Regex, term: &str) -> bool {
+pub(super) fn regex_matches(regex: &Regex, term: &str) -> bool {
     let mut state = regex.start();
     for &byte in term.as_bytes() {
         state = regex.accept(&state, byte);
@@ -589,7 +612,10 @@ impl<'a> Planner<'a> {
                 match Regex::new(&pattern) {
                     Ok(regex) => {
                         let prefix = literal_prefix(&regex);
-                        Ok(Some(self.expansion(Pattern::Regex { regex, prefix })))
+                        Ok(Some(self.expansion(Pattern::Regex {
+                            regex: Arc::new(regex),
+                            prefix,
+                        })))
                     }
                     Err(_) => Ok(self.reject()),
                 }

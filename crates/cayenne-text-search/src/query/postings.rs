@@ -31,7 +31,7 @@ use roaring::RoaringBitmap;
 use snafu::{OptionExt, ResultExt, ensure};
 
 use super::headers::{LoadedBlocks, RunHeaderCache, RunIndex, RunTerm};
-use super::plan::Plan;
+use super::plan::{Pattern, Plan};
 use super::row_sets::{LeafRows, Universe};
 use super::{
     CancelledSnafu, FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, Result,
@@ -104,9 +104,8 @@ struct TermUses {
 }
 
 impl TermUses {
-    fn new(plan: &Plan, scoring: Scoring) -> Self {
+    fn new(plan: &Plan, scoring: Scoring, positions: &BTreeSet<usize>) -> Self {
         let leaves = plan.leaf_terms();
-        let positions = phrase_terms(plan);
         let uses = (0..plan.terms.len())
             .map(|term| {
                 if positions.contains(&term) || (scoring == Scoring::Scored && leaves[term]) {
@@ -359,10 +358,20 @@ pub(super) async fn plan_reads(
         .iter()
         .flat_map(|expansion| expansion.pattern.term_ranges())
         .collect::<Vec<_>>();
+    // A single regex can select its terms during decoding. Mixed queries need all
+    // entries in the requested blocks for their other terms and expansions.
+    let regex = if terms.is_empty()
+        && let [expansion] = plan.expansions.as_slice()
+        && let Pattern::Regex { regex, .. } = &expansion.pattern
+    {
+        Some(regex)
+    } else {
+        None
+    };
     let reads = headers
         .iter()
         .map(|(run_id, header, _)| {
-            cache.read_blocks(store, &runs[*run_id], header, &terms, &ranges)
+            cache.read_blocks(store, &runs[*run_id], header, &terms, &ranges, regex)
         })
         .collect::<Vec<_>>();
     let mut blocks: Vec<LoadedBlocks> = futures::stream::iter(reads)
@@ -373,7 +382,6 @@ pub(super) async fn plan_reads(
     if !plan.expansions.is_empty() {
         let mut selected = vec![BTreeSet::new(); plan.expansions.len()];
         for ((_, _, file_ids), blocks) in headers.iter().zip(&blocks) {
-            let loaded = blocks.terms();
             // Count only terms that occur in a file this run owns.
             let owned_term = |entry: &RunTerm| {
                 entry
@@ -381,6 +389,17 @@ pub(super) async fn plan_reads(
                     .iter()
                     .any(|list| file_ids.binary_search(&list.file_id).is_ok())
             };
+            if regex.is_some() {
+                tokio::task::consume_budget().await;
+                selected[0].extend(
+                    blocks
+                        .terms()
+                        .filter(|entry| owned_term(entry))
+                        .map(|entry| entry.term.to_string()),
+                );
+                continue;
+            }
+            let loaded = blocks.terms().collect::<Vec<_>>();
             for (expansion, terms) in plan.expansions.iter().zip(&mut selected) {
                 tokio::task::consume_budget().await;
                 let limit = expansion.pattern.limit();
@@ -404,7 +423,7 @@ pub(super) async fn plan_reads(
             if !needed.is_empty() {
                 blocks.extend(
                     cache
-                        .read_blocks(store, &runs[*run_id], header, &needed, &[])
+                        .read_blocks(store, &runs[*run_id], header, &needed, &[], None)
                         .await?,
                 );
             }
@@ -413,7 +432,8 @@ pub(super) async fn plan_reads(
 
     // Terms with phrases read positions. A listing whose POSITIONS slice is small is read
     // whole with its ROWS slice; others read only the blocks that hold candidates.
-    let uses = TermUses::new(plan, scoring);
+    let phrase_terms = phrase_terms(plan);
+    let uses = TermUses::new(plan, scoring, &phrase_terms);
     let eager_positions_bytes = config.eager_positions_bytes.get() as u64;
     // An unscored search uses the terms that every match has to skip files and blocks. A
     // scored search reads every listing whole, because BM25 needs each term's full count.
@@ -444,7 +464,7 @@ pub(super) async fn plan_reads(
                     let lists = &entry.as_ref()?.listings;
                     let list = &lists[lists.binary_search_by_key(&id, |list| list.file_id).ok()?];
                     let positions = &list.positions_bytes;
-                    let eager = uses.uses[term] == TermUse::Postings
+                    let eager = phrase_terms.contains(&term)
                         && positions.end - positions.start <= eager_positions_bytes;
                     Some(ListingRead {
                         term,
