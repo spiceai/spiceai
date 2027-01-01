@@ -435,6 +435,74 @@ impl Domain {
             .collect()
     }
 
+    /// List `feature` in the dataset's head, or stop listing it, in a commit of its own, which
+    /// is durable when this returns outside a deferred scope. A build that does not know a
+    /// listed feature refuses the dataset, so a feature is listed before the state it guards
+    /// exists and unlisted once that state is gone. The commit moves the counter
+    /// [`HEAD_FEATURE_CHANGES`] under `key`, which every build stores. A head that is as asked
+    /// already is left as it is, without a commit.
+    pub(super) async fn set_head_feature(
+        &self,
+        key: &str,
+        feature: &'static str,
+        listed: bool,
+    ) -> CatalogResult<()> {
+        let mut inner = self.inner.take().await;
+        if !matches!(inner.head, Head::Writer(_) | Head::Lent) {
+            return Err(replica_error(&inner.dataset));
+        }
+        if feature == object_store_occ::headlog::NEWEST_PAYLOAD
+            || !object_store_occ::headlog::KNOWN_FEATURES.contains(&feature)
+        {
+            return Err(invalid(format!(
+                "Failed to change dataset '{}' head feature '{feature}': not a feature the application sets",
+                inner.dataset
+            )));
+        }
+        inner.head_features.retain(|(name, _)| *name != feature);
+        inner.head_features.push((feature, listed));
+        // A lent writer may be committing a head prepared before this was asked, so only a
+        // writer at rest shows what the next head holds.
+        if let Head::Writer(writer) = &inner.head
+            && writer
+                .state()
+                .head
+                .features
+                .iter()
+                .any(|name| name == feature)
+                == listed
+        {
+            return Ok(());
+        }
+        let changes = inner
+            .reader
+            .state
+            .positions
+            .get(&(key.to_string(), HEAD_FEATURE_CHANGES.to_string()))
+            .map(|value| counter_value(key, HEAD_FEATURE_CHANGES, value))
+            .transpose()?
+            .unwrap_or(0);
+        let actions = counter_actions(
+            &inner.reader.state,
+            key,
+            &[(HEAD_FEATURE_CHANGES.to_string(), changes.saturating_add(1))],
+        )?;
+        inner.commit(actions).await
+    }
+
+    /// The features the dataset's committed head lists, as this instance last read or wrote it.
+    pub(super) async fn head_features(&self) -> CatalogResult<Vec<String>> {
+        let inner = self.inner.take().await;
+        match &inner.head {
+            Head::Writer(writer) => Ok(writer.state().head.features.clone()),
+            Head::Replica(reader) => Ok(reader.state().head.features.clone()),
+            // A replicated copy follows committed files at another location;
+            // the source's local ingest log is not present in this location.
+            Head::ReplicatedCopy => Ok(Vec::new()),
+            Head::Lent => Err(lent_error(&inner.dataset)),
+        }
+    }
+
     /// Commit `actions` as a change made by a catalog method.
     pub(super) async fn commit_actions(&self, actions: Vec<Action>) -> CatalogResult<()> {
         if actions.is_empty() {
@@ -3344,6 +3412,7 @@ impl Inner {
                         .with_retired_changes(retired_changed),
                 ),
                 head,
+                head_features: Vec::new(),
                 revision: 0,
                 followed_revisions: std::collections::VecDeque::new(),
                 timed_followed_revision: None,
@@ -3381,6 +3450,24 @@ impl Inner {
             .anchor
             .as_deref()
             .map_or_else(|| self.reader.prefix.to_string(), str::to_string)
+    }
+
+    /// Tell the writer which head features were asked to be listed or not
+    /// ([`Domain::set_head_feature`]), before a commit is prepared with it.
+    pub(super) fn follow_head_features(&mut self) -> CatalogResult<()> {
+        if let Head::Writer(writer) = &mut self.head {
+            for (feature, listed) in &self.head_features {
+                writer.set_feature(feature, *listed).map_err(|error| {
+                    CatalogError::InvalidOperationNoSource {
+                        message: format!(
+                            "Failed to change dataset '{}' head feature '{feature}': {error}",
+                            self.dataset
+                        ),
+                    }
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// The head writer, which only the instance that writes the log has.
@@ -3618,6 +3705,9 @@ fn replica_error(dataset: &str) -> CatalogError {
         message: replica_change_message(dataset),
     }
 }
+
+/// The counter a change of the head's features moves ([`Domain::set_head_feature`]).
+const HEAD_FEATURE_CHANGES: &str = "head_feature_changes";
 
 /// The count that the counter `name` under `key` stores as `value`.
 fn counter_value(key: &str, name: &str, value: &[u8]) -> CatalogResult<i64> {
