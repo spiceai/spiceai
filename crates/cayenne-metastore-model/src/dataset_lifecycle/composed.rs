@@ -46,6 +46,23 @@ pub(crate) struct State {
     query_while_prepared: bool,
     collected_pages: usize,
 }
+impl State {
+    /// No action reads a witness flag, so a flag lasts only for the state whose
+    /// step set it instead of doubling every state after it. A flag that a
+    /// property joins with a fact from another step must not be cleared here, so
+    /// `higher_pending` and `expired_completion` stay.
+    pub(crate) fn without_witnesses(&self) -> Self {
+        let mut n = self.clone();
+        n.gc_while_prepared = false;
+        n.missing_read_error = false;
+        n.deleted_pending = false;
+        n.store.byte_pressure = false;
+        n.store.count_pressure = false;
+        n.store.byte_cut = false;
+        n.store.count_cut = false;
+        n
+    }
+}
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("State")
@@ -86,6 +103,21 @@ impl Protocol {
             mode: mode.into(),
             bound,
         }
+    }
+    /// Joins states that differ only in facts no later step or property reads:
+    /// a finished query's progress, and all of the captured head but its window.
+    pub(crate) fn representative(s: &State) -> State {
+        let mut n = s.clone();
+        n.captured = n.captured.map(|head| Store {
+            first: head.first,
+            window: head.window,
+            ..Store::default()
+        });
+        if n.result.is_some() {
+            n.cursor = 0;
+            n.rows.clear();
+        }
+        n
     }
     fn has(&self, s: &str) -> bool {
         self.mode.contains(s)
@@ -396,7 +428,8 @@ impl Model for Protocol {
             if d.head.floor > 0 && d.selected.is_none() {
                 actions.push(Action::SelectRows);
             }
-            if s.clock < 2 {
+            // The clock only expires a running query.
+            if !d.queries.is_empty() && s.clock < s.expires {
                 actions.push(Action::Tick);
             }
             if !d.queries.is_empty() && s.result.is_none() && s.pending.is_none() {
@@ -429,7 +462,7 @@ impl Model for Protocol {
         crate::prune_for_simulation(self, s, actions);
     }
     fn next_state(&self, s: &State, action: Action) -> Option<State> {
-        let mut n = s.clone();
+        let mut n = s.without_witnesses();
         match action {
             Action::RebaseBuffer => {
                 for t in 0..2 {
@@ -591,14 +624,18 @@ impl Model for Protocol {
                 if !self.retained(s) && !self.has("no-delete-selection") {
                     observed.query = None;
                 }
-                n.dataset.selected = Some(
-                    observed
-                        .removed
-                        .iter()
-                        .filter(|&&id| !Local::referenced(&observed, id))
-                        .copied()
-                        .collect(),
-                );
+                let ids: Vec<_> = observed
+                    .removed
+                    .iter()
+                    .filter(|&&id| !Local::referenced(&observed, id))
+                    .copied()
+                    .collect();
+                // Deleting an empty selection does nothing, unless the delete
+                // selects again.
+                if ids.is_empty() && !self.has("no-delete-selection") {
+                    return None;
+                }
+                n.dataset.selected = Some(ids);
             }
             Action::Tick => {
                 n.clock += 1;

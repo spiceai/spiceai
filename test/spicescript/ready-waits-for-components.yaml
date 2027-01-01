@@ -1,0 +1,58 @@
+name: ready-waits-for-components
+duration: 12s
+description: >
+  /v1/ready does not answer ready before the Spicepod's dataset and
+  runtime.task_history can be queried, while /health answers from the start.
+  The secret store takes 5 s to answer the lookup of the secret the dataset
+  names, which spiced makes before it lists its datasets.
+
+sources:
+  lake: { kind: files }
+  aws: { kind: mock-http }
+
+variants:
+  default:
+    env:
+      AWS_ENDPOINT_URL_STS: '${sources.aws.url}/sts'
+      AWS_ENDPOINT_URL_SECRETS_MANAGER: '${sources.aws.url}/sm'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: ready-waits-for-components
+  secrets:
+    - from: aws_secrets_manager:app
+      name: aws
+      params: { region: us-east-1, key: test, secret: test }
+  datasets:
+    - from: 'file://${sources.lake.path}/t/'
+      name: t
+      params: { file_format: '${aws:format}' }
+
+steps:
+  - generate: { lake: { table: t, rows: 10, seed: 1, columns: [{ name: id, sequence: 1 }] } }
+  - source-exec:
+      aws:
+        - |
+          path: /sts/
+          method: POST
+          headers: { content-type: text/xml }
+          body: '<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::000000000000:user/test</Arn><UserId>test</UserId><Account>000000000000</Account></GetCallerIdentityResult><ResponseMetadata><RequestId>1</RequestId></ResponseMetadata></GetCallerIdentityResponse>'
+        - |
+          path: /sm/
+          method: POST
+          delay-ms: 5000
+          headers: { content-type: application/x-amz-json-1.1 }
+          body: '{"ARN":"arn:aws:secretsmanager:us-east-1:000000000000:secret:app","Name":"app","SecretString":"{\"format\":\"parquet\"}","VersionId":"00000000-0000-0000-0000-000000000000"}'
+  - start: { ready: false }
+  - http: { path: /health }
+    expect: { status: 200 }
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['10']] }
+  - query: SELECT count(*) >= 0 AS ok FROM runtime.task_history
+    expect: { rows: [['true']] }

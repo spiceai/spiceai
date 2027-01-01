@@ -11,6 +11,7 @@ use super::write_observer::VortexWriteObserver;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use datafusion_common::DataFusionError;
 use datafusion_common::Result as DFResult;
 use datafusion_common::ScalarValue;
 use datafusion_common::arrow::array::Array;
@@ -61,6 +62,7 @@ use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+use vortex::aggregates::stat_aggregate_fn;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::ByteBuffer;
@@ -543,8 +545,7 @@ impl CompressionEstimate {
 struct ActiveFileWriter {
     path: Path,
     sender: futures::channel::mpsc::Sender<RecordBatch>,
-    bytes_written: Arc<std::sync::atomic::AtomicU64>,
-    buffered_bytes: vortex::layout::BufferedBytesTracker,
+    backpressure: vortex::io::Backpressure,
     task: JoinHandle<DFResult<StagedFile>>,
     /// Fires once the file is encoded, before its last upload step; dropped
     /// unfired when the task ends without encoding it.
@@ -553,9 +554,17 @@ struct ActiveFileWriter {
 
 impl ActiveFileWriter {
     fn observed_compressed_bytes(&self) -> u64 {
-        self.bytes_written
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .saturating_add(self.buffered_bytes.buffered_bytes())
+        self.backpressure
+            .written_bytes()
+            .saturating_add(self.backpressure.buffered_bytes())
+    }
+
+    fn rotation_bytes(&self, input_bytes: u64) -> u64 {
+        // A segment stays buffered until its last buffer is written. During that handoff,
+        // don't estimate more than the input unless the output itself has already exceeded it.
+        self.observed_compressed_bytes()
+            .min(input_bytes)
+            .max(self.backpressure.written_bytes())
     }
 }
 
@@ -566,6 +575,44 @@ struct StagedFile {
     write: StagedObjectWrite,
     /// The XXH3-128 digest of the file's bytes, hashed as they were written.
     digest: Option<u128>,
+}
+
+/// A failed upload of a Vortex file. It keeps the store's error as its source,
+/// so the refresh can tell a store that throttled or dropped the connection,
+/// which a later attempt gets past, from one that refused the request.
+#[derive(Debug)]
+struct UploadError {
+    action: &'static str,
+    path: Path,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Failed to {} '{}': {}",
+            self.action, self.path, self.source
+        )
+    }
+}
+
+impl std::error::Error for UploadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn upload_error(
+    action: &'static str,
+    path: &Path,
+    source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> DataFusionError {
+    DataFusionError::External(Box::new(UploadError {
+        action,
+        path: path.clone(),
+        source: source.into(),
+    }))
 }
 
 /// Abort every staged upload so a failed write publishes nothing, at most
@@ -691,10 +738,7 @@ async fn publish_concurrently(
             }
             Err(e) => {
                 if first_err.is_none() {
-                    first_err = Some(exec_datafusion_err!(
-                        "Failed to publish Vortex file '{}': {e}",
-                        file.path
-                    ));
+                    first_err = Some(upload_error("publish Vortex file", &file.path, e));
                 }
                 if clean_failed {
                     failed.push(file);
@@ -741,7 +785,7 @@ impl FileWriterConfig {
         let options = self
             .session
             .write_options()
-            .with_additional_file_statistics(Stat::Sum.aggregate_fn().into_iter().collect());
+            .with_additional_file_statistics(stat_aggregate_fn(Stat::Sum).into_iter().collect());
         let options = match &self.strategy {
             Some(strategy) => options.with_strategy(Arc::clone(strategy)),
             None => options,
@@ -2104,7 +2148,7 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
                 .ok_or_else(|| exec_datafusion_err!("Missing the open file of a partition key"))?;
             return Err(failed_send_error(failed.writer).await);
         }
-        let observed_compressed_bytes = file.writer.observed_compressed_bytes();
+        let observed_compressed_bytes = file.writer.rotation_bytes(file.uncompressed_bytes);
         if let Some(target) = self.write.target
             && self.compression_estimate.should_rotate(
                 observed_compressed_bytes,
@@ -2694,9 +2738,9 @@ async fn run_shard_writer(
                     })?;
 
                 if let Some(target) = target {
-                    let observed_compressed_bytes = active_writer
-                        .as_ref()
-                        .map_or(0, ActiveFileWriter::observed_compressed_bytes);
+                    let observed_compressed_bytes = active_writer.as_ref().map_or(0, |writer| {
+                        writer.rotation_bytes(uncompressed_bytes_in_file)
+                    });
                     if compression_estimate.should_rotate(
                         observed_compressed_bytes,
                         uncompressed_bytes_in_file,
@@ -2787,10 +2831,8 @@ fn start_file_writer(
     let writer = writer.clone();
     let path_for_task = path.clone();
     let (encoded_tx, encoded) = futures::channel::oneshot::channel::<()>();
-    let bytes_written = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let bytes_written_for_task = Arc::clone(&bytes_written);
     let write_options = writer.write_options();
-    let buffered_bytes = write_options.buffered_bytes_tracker();
+    let backpressure = write_options.backpressure();
 
     let task = tokio::spawn(async move {
         // Bound first, so it is dropped last: after the encoder and the upload,
@@ -2799,11 +2841,8 @@ fn start_file_writer(
         let mut object_writer =
             StagedObjectWrite::new(object_store, path_for_task.clone(), writer.upload)
                 .await
-                .map_err(|e| {
-                    exec_datafusion_err!("Failed to start the upload for '{}': {e}", path_for_task)
-                })?
-                .with_staging_budget(writer.staging_budget.clone())
-                .with_bytes_written(bytes_written_for_task);
+                .map_err(|e| upload_error("start the upload for", &path_for_task, e))?
+                .with_staging_budget(writer.staging_budget.clone());
 
         let array_session = writer.session.clone();
         // A sorted write checks this file's rows as they pass to the encoder;
@@ -2822,6 +2861,16 @@ fn start_file_writer(
                 verifier.check(&rb).map_err(|e| vortex_err!("{e}"))?;
             }
             let schema = rb.schema();
+            // Vortex fills nulls in required columns with zero. Dictionary values can be
+            // null even when all their keys are valid.
+            for (field, column) in schema.fields().iter().zip(rb.columns()) {
+                if !field.is_nullable() && column.logical_null_count() != 0 {
+                    return Err(vortex_err!(
+                        "Column '{}' is declared as non-nullable but contains null values",
+                        field.name()
+                    ));
+                }
+            }
             array_session.arrow().from_arrow_record_batch(rb, &schema)
         });
         let stream_adapter = ArrayStreamAdapter::new(dtype, stream);
@@ -2829,9 +2878,7 @@ fn start_file_writer(
         let summary = write_options
             .write(&mut object_writer, stream_adapter)
             .await
-            .map_err(|e| {
-                exec_datafusion_err!("Failed to write Vortex file '{}': {e}", path_for_task)
-            })?;
+            .map_err(|e| upload_error("write Vortex file", &path_for_task, e))?;
         // Encoded: what is left is the upload's last step (the one PUT of a
         // small file, or a multipart upload's remaining parts and completion).
         // The receiver may be gone; the write is then not waiting on it.
@@ -2841,9 +2888,7 @@ fn start_file_writer(
         // write succeeds (see `publish_staged_files`).
         VortexWrite::shutdown(&mut object_writer)
             .await
-            .map_err(|e| {
-                exec_datafusion_err!("Failed to stage Vortex file '{}': {e}", path_for_task)
-            })?;
+            .map_err(|e| upload_error("stage Vortex file", &path_for_task, e))?;
         let digest = object_writer.digest(summary.size());
         if let Some(observer) = &observer {
             observer.file_staged(&path_for_task, summary.footer());
@@ -2859,8 +2904,7 @@ fn start_file_writer(
     ActiveFileWriter {
         path,
         sender,
-        bytes_written,
-        buffered_bytes,
+        backpressure,
         task,
         encoded,
     }
@@ -3677,8 +3721,7 @@ mod tests {
         let writer = ActiveFileWriter {
             path: object_store::path::Path::from("table/pending.vortex"),
             sender,
-            bytes_written: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            buffered_bytes: vortex::layout::BufferedBytesTracker::default(),
+            backpressure: vortex::io::Backpressure::default(),
             task: tokio::spawn(async move {
                 let _ = gate_rx.await;
                 Err(exec_datafusion_err!(
@@ -6064,6 +6107,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_a_null_dictionary_value_in_a_required_column() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{Array, DictionaryArray};
+        use datafusion::arrow::datatypes::Int8Type;
+
+        let column = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![0, 1]),
+            Arc::new(Int64Array::from(vec![Some(42), None])),
+        )?;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "OrderId",
+            column.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(column)])?;
+        let ctx = TestSessionContext::default();
+        let err = run_sharded_write(
+            ctx.store.clone(),
+            Arc::clone(&schema),
+            batches_to_stream(schema, vec![batch]),
+            None,
+            ShardSpec::RoundRobin(1),
+        )
+        .await
+        .err()
+        .expect("a null in a required column must fail the write");
+        assert!(
+            err.to_string()
+                .contains("Column 'OrderId' is declared as non-nullable but contains null values"),
+            "{err}"
+        );
+        let files = ctx.store.list(None).try_collect::<Vec<_>>().await?;
+        assert_eq!(files.len(), 0, "a refused write left files: {files:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_sharded_write_cleans_up_all_files_on_stream_error() -> anyhow::Result<()> {
         let ctx = TestSessionContext::default();
         let schema = one_col_schema();
@@ -7612,7 +7691,7 @@ mod tests {
         use futures::StreamExt;
         use object_store::ObjectStoreExt as _;
         use vortex::array::VortexSessionExecute;
-        use vortex::arrow::ArrowSessionExt;
+        use vortex::arrow::ExecuteArrowExt;
         use vortex::file::OpenOptionsSessionExt;
         let bytes = store.get(path).await?.bytes().await?;
         let session = VortexSession::default();
@@ -7622,10 +7701,7 @@ mod tests {
         let mut values = Vec::new();
         while let Some(chunk) = stream.next().await {
             let mut ctx = session.create_execution_ctx();
-            let arrow_session = ctx.session().clone();
-            let arrow = arrow_session
-                .arrow()
-                .execute_arrow(chunk?, None, &mut ctx)?;
+            let arrow = chunk?.execute_arrow(None, &mut ctx)?;
             let batch = RecordBatch::from(arrow.as_struct().clone());
             let column = batch
                 .column_by_name("v")
