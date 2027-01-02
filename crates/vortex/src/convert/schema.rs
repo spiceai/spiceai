@@ -345,7 +345,17 @@ pub(crate) fn differ_only_in_metadata(left: &DataType, right: &DataType) -> bool
                     .all(|(left, right)| fields_match(left, right))
         }
         (DataType::List(left), DataType::List(right))
-        | (DataType::LargeList(left), DataType::LargeList(right)) => fields_match(left, right),
+        | (DataType::LargeList(left), DataType::LargeList(right))
+        | (DataType::ListView(left), DataType::ListView(right))
+        | (DataType::LargeListView(left), DataType::LargeListView(right)) => {
+            fields_match(left, right)
+        }
+        (DataType::FixedSizeList(left, left_size), DataType::FixedSizeList(right, right_size)) => {
+            left_size == right_size && fields_match(left, right)
+        }
+        (DataType::Map(left, left_sorted), DataType::Map(right, right_sorted)) => {
+            left_sorted == right_sorted && fields_match(left, right)
+        }
         _ => left == right,
     }
 }

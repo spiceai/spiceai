@@ -19,7 +19,11 @@ limitations under the License.
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
-use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, StructArray};
+use datafusion::arrow::array::{
+    ArrayRef, FixedSizeListArray, Int64Array, LargeListArray, ListArray, MapArray, RecordBatch,
+    StringArray, StructArray,
+};
+use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::{cast, concat_batches};
 use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
@@ -334,6 +338,70 @@ async fn a_binary_file_column_reads_as_labelled_text(
         batch(label(Field::new("Doc", data_type, true)))?,
         pushdown,
         &queries,
+    )
+    .await
+}
+
+/// A file stores plain text inside a list or a map whose text the table labels. Every row reads
+/// as its text, with the table's label.
+#[rstest::rstest]
+#[tokio::test]
+async fn labelled_text_inside_lists_and_maps_reads_as_its_text(
+    #[values(ProjectionPushdown::Off, ProjectionPushdown::On)] pushdown: ProjectionPushdown,
+    #[values("list", "large list", "fixed-size list", "map")] container: &str,
+) -> anyhow::Result<()> {
+    let batch = |labelled: bool| -> anyhow::Result<RecordBatch> {
+        let mut doc = Field::new("value", DataType::Utf8, true);
+        if labelled {
+            doc = label(doc);
+        }
+        let fields = Fields::from(vec![Field::new("key", DataType::Utf8, false), doc]);
+        let keys = Arc::new(StringArray::from(vec!["a", "b", "c", "d"]));
+        let docs = Arc::new(StringArray::from(vec![
+            Some(r#"{"a":1}"#),
+            None,
+            Some("not-json"),
+            Some(""),
+        ]));
+        let entries = StructArray::new(fields.clone(), vec![keys, docs], None);
+        let item = |name: &str| Arc::new(Field::new(name, DataType::Struct(fields.clone()), false));
+        let values = Arc::new(entries.clone()) as ArrayRef;
+        let docs: ArrayRef = match container {
+            "list" => Arc::new(ListArray::new(
+                item("item"),
+                OffsetBuffer::from_lengths([2, 2]),
+                values,
+                None,
+            )),
+            "large list" => Arc::new(LargeListArray::new(
+                item("item"),
+                OffsetBuffer::from_lengths([2, 2]),
+                values,
+                None,
+            )),
+            "fixed-size list" => Arc::new(FixedSizeListArray::new(item("item"), 2, values, None)),
+            _ => Arc::new(MapArray::new(
+                item("entries"),
+                OffsetBuffer::from_lengths([2, 2]),
+                entries,
+                None,
+                false,
+            )),
+        };
+        let field = Field::new("Docs", docs.data_type().clone(), true);
+        Ok(RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field])),
+            vec![docs],
+        )?)
+    };
+    reads_as(
+        batch(false)?,
+        batch(true)?,
+        pushdown,
+        &[
+            r#"SELECT "Docs" FROM t"#,
+            r#"SELECT count(*) AS n FROM t WHERE "Docs" IS NOT NULL"#,
+        ],
     )
     .await
 }
