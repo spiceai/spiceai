@@ -91,7 +91,7 @@ limitations under the License.
 //! and carries the working limits; stage 2 only engages once a member's sink has
 //! stopped draining, so its bounds
 //! ([`DEFAULT_MAX_BACKPRESSURE_ROWS_PER_ENVELOPE`],
-//! [`DEFAULT_MAX_MAILBOX_BYTES`]) ship low — enough to blunt a transient stall
+//! [`member_mailbox_max_bytes`]) ship low — enough to blunt a transient stall
 //! without letting buffered memory drift far above what stage 1 already implies.
 //! Once the mailbox can neither merge nor admit, `deliver_commit` backpressures
 //! the pump, which stops it calling `client.recv()` and lets events pile up in
@@ -134,6 +134,7 @@ limitations under the License.
 //!   the table later is rebuilt from the source, since the slot has acknowledged
 //!   past anything it recorded.
 
+use crate::postgres_mailbox_limit::{env_usize_in_range, member_mailbox_max_bytes};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
@@ -277,21 +278,6 @@ const MAX_MAX_ROWS_PER_ENVELOPE: usize = 1_048_576;
 /// — that counter, not a guess, is the signal to raise it.
 const DEFAULT_MAX_BACKPRESSURE_ROWS_PER_ENVELOPE: usize = 2_048;
 
-/// Ceiling on the estimated Arrow bytes one member's mailbox may hold across
-/// every buffered envelope (see [`MemberMailbox::buffered_bytes`]).
-///
-/// Two effects make an item count alone a poor memory bound. The eager hold
-/// already puts tens of transactions in each queued envelope, so `max_items`
-/// envelopes is tens of times more data than the one-transaction-per-envelope
-/// shape it was sized for; and tail folding only ever targets the newest
-/// unclaimed envelope, so a stalled sink fills each of `max_items` envelopes to
-/// the row limit in turn. This budget bounds both, and is set to the same order
-/// as the eager stage's natural footprint at measured transaction shapes rather
-/// than to the accelerator's much larger `max_coalesced_bytes`. Raise it only
-/// against evidence from `member_mailbox_coalesce_limited_total`.
-const DEFAULT_MAX_MAILBOX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_MAX_MAILBOX_BYTES: usize = 8 * 1024 * 1024 * 1024;
-
 #[derive(Clone, Copy)]
 struct CoalescingLimits {
     max_envelope_age: std::time::Duration,
@@ -334,11 +320,7 @@ static COALESCING_LIMITS: LazyLock<CoalescingLimits> = LazyLock::new(|| Coalesci
         DEFAULT_MAX_BACKPRESSURE_ROWS_PER_ENVELOPE,
         MAX_MAX_ROWS_PER_ENVELOPE,
     ),
-    max_mailbox_bytes: env_usize_in_range(
-        "SPICE_POSTGRES_CDC_MAX_MAILBOX_BYTES",
-        DEFAULT_MAX_MAILBOX_BYTES,
-        MAX_MAX_MAILBOX_BYTES,
-    ),
+    max_mailbox_bytes: member_mailbox_max_bytes(),
 });
 
 fn env_u64_in_range(name: &'static str, default: u64, max: u64) -> u64 {
@@ -347,25 +329,6 @@ fn env_u64_in_range(name: &'static str, default: u64, max: u64) -> u64 {
     };
     match raw.parse::<u64>() {
         Ok(value) if value <= max => value,
-        _ => {
-            tracing::warn!(
-                environment_variable = name,
-                value = %raw,
-                default,
-                max,
-                "invalid shared Postgres CDC mailbox setting; using default"
-            );
-            default
-        }
-    }
-}
-
-fn env_usize_in_range(name: &'static str, default: usize, max: usize) -> usize {
-    let Ok(raw) = std::env::var(name) else {
-        return default;
-    };
-    match raw.parse::<usize>() {
-        Ok(value) if value > 0 && value <= max => value,
         _ => {
             tracing::warn!(
                 environment_variable = name,
@@ -1478,7 +1441,7 @@ struct MemberMailbox {
     buffered_items: AtomicUsize,
     /// Estimated Arrow bytes buffered across the same two vectors, tracked
     /// alongside `buffered_items` so tail merging cannot grow memory without
-    /// bound (see [`DEFAULT_MAX_MAILBOX_BYTES`]). Incremented by whatever a
+    /// bound (see [`member_mailbox_max_bytes`]). Incremented by whatever a
     /// publish contributes — a fresh envelope's `encoded_len`, or just the merged
     /// operand's — and decremented on `pop` by the item's final `encoded_len`, so
     /// the two always agree.

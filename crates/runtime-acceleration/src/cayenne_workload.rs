@@ -34,8 +34,10 @@ pub struct CayenneWorkload {
     /// tier. Gates the coordinated host-memory partition — the reduced query-pool
     /// default and the global mem-tier byte budget — which exists solely to leave
     /// room for that tier. A pod without one cannot fill it
-    /// (`cdc_durability` is forced to `file` off the small-write profile), so
-    /// fencing ~20% of host for it would shrink the query pool for nothing.
+    /// (`cdc_durability` is forced to `file` off the small-write profile, and for
+    /// every table in `runtime.state.location`), so fencing ~20% of host for it
+    /// would shrink the query pool for nothing. A catalog keeps the tier wherever
+    /// its tables are, since startup cannot count the tables it discovers.
     ///
     /// Deliberately NOT narrowed to a file acceleration mode, unlike
     /// `needs_compaction`: a `mode: memory` table holds its whole dataset in that

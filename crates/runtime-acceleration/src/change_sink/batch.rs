@@ -32,7 +32,7 @@ use data_components::pk_filter_expr::balanced_binary;
 use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
-use super::batching::{AppendIngress, CdcIngress};
+use super::batching::{AppendIngress, BufferCharge, CdcIngress};
 use datafusion::{
     common::{Column, ScalarValue},
     error::{DataFusionError, Result},
@@ -156,9 +156,15 @@ impl ScopedInput {
 pub struct CdcRows {
     rows: cdc::LazyChangeBatch,
     ingress: Option<Arc<CdcIngress>>,
+    /// These rows' charge against their lane's buffer budget.
+    charge: BufferCharge,
 }
 
 impl CdcRows {
+    pub(crate) fn take_buffer_charge(&mut self) -> BufferCharge {
+        std::mem::take(&mut self.charge)
+    }
+
     #[must_use]
     pub fn as_built(&self) -> Option<&cdc::ChangeBatch> {
         self.rows.as_built()
@@ -560,14 +566,34 @@ impl ChangeBatch {
     }
 
     /// Transfer row ownership without building Arrow arrays on the source task.
+    ///
+    /// `charge` is the rows' charge against `ingress`'s buffer budget, from
+    /// [`CdcIngress::reserve_buffer`]; the owner releases it once the rows are
+    /// published.
     #[must_use]
-    pub fn cdc_rows(rows: cdc::LazyChangeBatch, ingress: Arc<CdcIngress>) -> Self {
-        Self::cdc_with_ingress(rows, Some(ingress))
+    pub fn cdc_rows(
+        rows: cdc::LazyChangeBatch,
+        ingress: Arc<CdcIngress>,
+        charge: BufferCharge,
+    ) -> Self {
+        Self::Cdc(CdcRows {
+            rows,
+            ingress: Some(ingress),
+            charge,
+        })
     }
 
+    /// Rows already admitted and charged, such as a prepared burst's group.
     #[must_use]
-    pub fn cdc_with_ingress(rows: cdc::LazyChangeBatch, ingress: Option<Arc<CdcIngress>>) -> Self {
-        Self::Cdc(CdcRows { rows, ingress })
+    pub(crate) fn cdc_with_ingress(
+        rows: cdc::LazyChangeBatch,
+        ingress: Option<Arc<CdcIngress>>,
+    ) -> Self {
+        Self::Cdc(CdcRows {
+            rows,
+            ingress,
+            charge: BufferCharge::default(),
+        })
     }
 
     /// Append flat rows without a lane. See `ChangeBatch::Append`.

@@ -34,7 +34,10 @@ use datafusion::execution::context::SessionContext;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::batching::{AppendBurst, ApplyingGuard, CdcBurst, CdcIngress, CoalescingBurst};
+use super::batching::{
+    AppendBurst, ApplyingGuard, BufferCharge, CdcBufferBudget, CdcBurst, CdcIngress,
+    CoalescingBurst,
+};
 use super::source_policy::SchemaDecision;
 use super::{
     BackendWrite, CdcRows, ChangeBatch, ChangeCapabilities, ChangeSinkBackend, ChangeWrite,
@@ -207,6 +210,9 @@ struct Inner {
     stop_linger: watch::Sender<bool>,
     backend: Arc<dyn ChangeSinkBackend>,
     runtime: Handle,
+    /// The bytes of CDC input this table may hold until published, shared by
+    /// every lane that feeds it ([`ChangeSink::buffer_budget`]).
+    buffer_budget: std::sync::OnceLock<CdcBufferBudget>,
 }
 
 /// Reserved queue capacity. No input has been transferred yet. Dropping a
@@ -332,6 +338,7 @@ impl ChangeSink {
                 stop_linger,
                 backend,
                 runtime: runtime.clone(),
+                buffer_budget: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -340,6 +347,19 @@ impl ChangeSink {
     #[must_use]
     pub fn capabilities(&self) -> ChangeCapabilities {
         self.inner.backend.capabilities()
+    }
+
+    /// The byte budget every CDC lane feeding this sink shares, sized to `bytes`
+    /// by the first lane that asks. Lanes into one sink resolve the same dataset
+    /// configuration, so later sizes match; a changes stream that restarts while
+    /// its predecessor's bursts publish waits for their room instead of taking a
+    /// second budget.
+    #[must_use]
+    pub fn buffer_budget(&self, bytes: usize) -> CdcBufferBudget {
+        self.inner
+            .buffer_budget
+            .get_or_init(|| CdcBufferBudget::new(bytes))
+            .clone()
     }
 
     /// Register the source that receives `Deferred` durability fences.
@@ -893,6 +913,10 @@ impl Owner {
         let start = Instant::now();
         self.previous_cycle = Some(start);
         let _timer = BurstTimer { ingress, start };
+        // Held until this burst is published (`release_after_publication`),
+        // since until then its input stays in memory; a refused burst drops
+        // them on its way out.
+        let buffer_charges = burst.take_buffer_charges();
         let capabilities = self.backend.capabilities();
         let prepared = match burst.prepare(self.backend.schema(), capabilities).await {
             Ok(prepared) => prepared,
@@ -980,6 +1004,26 @@ impl Owner {
             {
                 ingress.record_applied(group.rows);
             }
+        }
+        self.release_after_publication(buffer_charges);
+    }
+
+    /// Release a burst's buffer charges once its last write is published.
+    /// Publications land in order, so the latest pending one covers the burst.
+    fn release_after_publication(&self, charges: Vec<BufferCharge>) {
+        if charges.iter().all(BufferCharge::is_empty) {
+            return;
+        }
+        match self.pending.clone() {
+            Some(publication) if !publication.is_ready() => {
+                tokio::spawn(async move {
+                    // A failed publication fails the sink; its input is
+                    // released either way.
+                    let _ = publication.wait().await;
+                    drop(charges);
+                });
+            }
+            _ => drop(charges),
         }
     }
 

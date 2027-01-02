@@ -1311,9 +1311,11 @@ pub(super) fn executors_share(source: &dyn AccelerationSource) -> bool {
 /// cluster reaches as one store. A `file://` location names a path on each
 /// node's own filesystem, which need not be one disk.
 pub(super) fn state_location_is_object_store(app: &app::App) -> bool {
-    effective_state_location(app).is_ok_and(|state| {
-        url::Url::parse(&state.location).is_ok_and(|location| location.scheme() != "file")
-    })
+    effective_state_location(app).is_ok_and(|state| is_object_store_location(&state.location))
+}
+
+pub(super) fn is_object_store_location(location: &str) -> bool {
+    url::Url::parse(location).is_ok_and(|location| location.scheme() != "file")
 }
 
 /// Refuses a file-mode acceleration the object-native metastore cannot hold

@@ -169,6 +169,13 @@ mod test {
 
         let app = Arc::new(AppBuilder::new("write-profile-agreement").build());
         let rt = Arc::new(crate::Runtime::builder().build().await);
+        let params = std::collections::HashMap::new();
+        let config = data_accelerator_api::EngineConfig {
+            runtime_params: &params,
+            state: None,
+            cluster_role: None,
+            scan_cache_budget_bytes: 0,
+        };
 
         let both_agree = |from: &str, refresh_mode: Option<SpicepodRefreshMode>| {
             // Pre-init: the Spicepod acceleration, classified through the capability the
@@ -184,6 +191,7 @@ mod test {
                 &spicepod_accel,
                 unset,
                 Some(crate::builder::spicepod_dataset_source(from)),
+                &config,
             )
             .expect("the cayenne engine is linked in this test binary");
 
@@ -214,6 +222,7 @@ mod test {
                     runtime_acceleration::acceleration_source::AccelerationSource::connector_name(
                         &dataset,
                     ),
+                    &config,
                 )
                 .expect("the cayenne engine classifies its own acceleration");
 

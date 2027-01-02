@@ -83,6 +83,7 @@ pub mod mysql_replication;
 pub mod oracle;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+pub mod postgres_mailbox_limit;
 #[cfg(feature = "postgres")]
 pub mod postgres_replication;
 pub mod refresh_skip;

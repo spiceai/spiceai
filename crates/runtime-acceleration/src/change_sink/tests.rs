@@ -39,7 +39,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 
 use super::batching::{
     AppendBurst, AppendIngress, ApplyingGuard, CdcBurst, CdcIngress, CoalescingBurst,
-    CoalescingLimits,
+    CoalescingLimits, cdc_buffer_budget_bytes,
 };
 use super::provider::{ProviderChangeSinkBackend, refusal::is_before_mutation};
 use super::source_policy::{CdcPolicy, SchemaDecision};
@@ -231,6 +231,7 @@ fn cdc_burst_returns_unconsumed_input_at_capacity() {
         ChangeBatch::cdc_rows(
             data_components::cdc::LazyChangeBatch::ready(rows),
             Arc::clone(&ingress),
+            crate::change_sink::batching::BufferCharge::default(),
         )
     };
     let ChangeBatch::Cdc(first) = input(vec![1, 2]) else {
@@ -611,6 +612,9 @@ struct GatedBackend {
     coalesces_while_publishing: bool,
     /// Rows of each write the backend applied, in order.
     applied_rows: parking_lot::Mutex<Vec<usize>>,
+    /// When set, each write takes a permit before it returns, so a test can hold
+    /// the write itself rather than only its publication.
+    apply_gate: Option<Arc<Semaphore>>,
 }
 
 #[async_trait]
@@ -636,6 +640,12 @@ impl ChangeSinkBackend for GatedBackend {
         _context: &SessionContext,
         _positions: Vec<super::PositionWrite>,
     ) -> Result<BackendWrite> {
+        if let Some(gate) = &self.apply_gate {
+            gate.acquire()
+                .await
+                .map_err(|error| DataFusionError::Execution(error.to_string()))?
+                .forget();
+        }
         self.applied_rows.lock().push(match &write {
             ChangeWrite::Rows(rows) => rows.num_rows(),
             ChangeWrite::Cdc(_) => 0,
@@ -688,6 +698,7 @@ fn gated_sink_coalescing(
         flushed: AtomicUsize::new(0),
         coalesces_while_publishing,
         applied_rows: parking_lot::Mutex::new(Vec::new()),
+        apply_gate: None,
     });
     let selected: Arc<dyn ChangeSinkBackend> = Arc::<GatedBackend>::clone(&backend);
     let sink = ChangeSink::new(
@@ -819,6 +830,181 @@ async fn writes_arriving_while_a_publication_is_in_flight_join_one_burst() {
         "the writes that arrived during the first publication apply as one burst"
     );
     assert_eq!(backend.finalized.load(Ordering::SeqCst), 2);
+}
+
+/// A CDC lane with a buffer budget holds the source back once the bytes it holds
+/// before they are published fill the budget, and counts a burst until it is
+/// published: while one write is held, four inputs fill the budget and a fifth
+/// waits; it still waits once the writes return but their publications are held,
+/// and is admitted once they publish. An input larger than the whole budget is
+/// charged all of it, so it waits for everything before it.
+#[tokio::test]
+async fn a_full_cdc_buffer_budget_holds_the_source_back_until_publication() {
+    let input = |value: i64| {
+        let (_, rows) = zero_changes(Arc::new(Int64Array::from(vec![value, value + 1])));
+        data_components::cdc::LazyChangeBatch::ready(rows)
+    };
+    let input_bytes = input(0).encoded_len();
+    assert!(input_bytes > 0, "inputs must have a size to charge");
+    // Two inputs per burst, so the budget holds four.
+    let burst_bytes = 2 * input_bytes;
+    let budget = cdc_buffer_budget_bytes(burst_bytes);
+    assert_eq!(budget, 4 * input_bytes);
+
+    let (backend, sink, _) = gated_sink_coalescing(true, 16);
+    let gate = Arc::new(Semaphore::new(0));
+    let backend = Arc::new(GatedBackend {
+        apply_gate: Some(Arc::clone(&gate)),
+        started: Arc::clone(&backend.started),
+        release: Arc::clone(&backend.release),
+        finalized: Arc::clone(&backend.finalized),
+        flushed: AtomicUsize::new(0),
+        coalesces_while_publishing: true,
+        applied_rows: parking_lot::Mutex::new(Vec::new()),
+    });
+    drop(sink);
+    let sink = ChangeSink::new(
+        Arc::<GatedBackend>::clone(&backend) as Arc<dyn ChangeSinkBackend>,
+        SessionContext::new(),
+        &Handle::current(),
+        16,
+    );
+    let ingress = Arc::new(
+        CdcIngress::new(
+            &TableReference::bare("budgeted"),
+            Arc::new(UnchangedSchema),
+            CoalescingLimits {
+                max_inputs: 64,
+                max_bytes: burst_bytes,
+                max_age: Duration::ZERO,
+            },
+        )
+        .with_buffer_budget(Some(sink.buffer_budget(budget))),
+    );
+    let submit = |value: i64, charge| {
+        let sink = &sink;
+        let rows = input(value);
+        let ingress = Arc::clone(&ingress);
+        async move {
+            sink.reserve()
+                .await
+                .expect("reserve")
+                .submit(
+                    ChangeBatch::cdc_rows(rows, ingress, charge),
+                    WriteOptions::default(),
+                )
+                .expect("submit")
+        }
+    };
+
+    // The first write is held inside the backend; three more fill the budget
+    // behind it.
+    let mut submissions = Vec::new();
+    for value in [0, 10, 20, 30] {
+        let charge = tokio::time::timeout(WAIT, ingress.reserve_buffer(input_bytes))
+            .await
+            .expect("room in the budget")
+            .expect("charge");
+        assert_eq!(charge.bytes(), input_bytes);
+        submissions.push(submit(value, charge).await);
+    }
+    // Let the owner take the queued inputs; none of the held write's room returns.
+    tokio::task::yield_now().await;
+    let fifth = ingress.reserve_buffer(input_bytes);
+    tokio::pin!(fifth);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut fifth)
+            .await
+            .is_err(),
+        "a fifth input must wait while four inputs' bytes are held before their write"
+    );
+    // A changes stream that restarts on the same sink gets a new lane but the
+    // same budget, so it also waits for the earlier stream's held bytes.
+    let restarted = CdcIngress::new(
+        &TableReference::bare("budgeted"),
+        Arc::new(UnchangedSchema),
+        two_input_limits(),
+    )
+    .with_buffer_budget(Some(sink.buffer_budget(budget)));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            restarted.reserve_buffer(input_bytes)
+        )
+        .await
+        .is_err(),
+        "a restarted lane must wait for the bytes its predecessor still holds"
+    );
+    // An input of no bytes holds nothing, even on a full budget.
+    let empty = tokio::time::timeout(WAIT, ingress.reserve_buffer(0))
+        .await
+        .expect("an empty input never waits")
+        .expect("charge");
+    assert!(empty.is_empty() && empty.bytes() == 0);
+
+    // Return the writes but hold their publications: the input stays in memory
+    // until it commits, so the fifth still waits.
+    gate.add_permits(16);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut fifth)
+            .await
+            .is_err(),
+        "a fifth input must wait while the written inputs are not yet published"
+    );
+
+    // Publish them: the fifth is admitted.
+    backend.release.add_permits(16);
+    let fifth = tokio::time::timeout(WAIT, fifth)
+        .await
+        .expect("the fifth input is admitted once the held writes publish")
+        .expect("charge");
+    assert_eq!(fifth.bytes(), input_bytes);
+    for mut submission in submissions {
+        let receipt = tokio::time::timeout(WAIT, submission.wait())
+            .await
+            .expect("write must be received")
+            .expect("write must be accepted");
+        tokio::time::timeout(WAIT, receipt.published())
+            .await
+            .expect("write must publish in time")
+            .expect("write must publish");
+    }
+    drop(fifth);
+
+    // An input larger than the budget takes all of it, so a later small one waits
+    // until it is released.
+    let oversized = tokio::time::timeout(WAIT, ingress.reserve_buffer(10 * budget))
+        .await
+        .expect("an empty budget admits an oversized input")
+        .expect("charge");
+    assert_eq!(oversized.bytes(), budget);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), ingress.reserve_buffer(1))
+            .await
+            .is_err(),
+        "nothing fits beside an input charged the whole budget"
+    );
+    drop(oversized);
+    tokio::time::timeout(WAIT, ingress.reserve_buffer(1))
+        .await
+        .expect("room returns once the oversized input is released")
+        .expect("charge");
+
+    // A lane without a budget never waits.
+    let unbounded = CdcIngress::new(
+        &TableReference::bare("unbounded"),
+        Arc::new(UnchangedSchema),
+        two_input_limits(),
+    );
+    assert_eq!(unbounded.buffer_budget(), None);
+    assert_eq!(
+        unbounded
+            .reserve_buffer(usize::MAX)
+            .await
+            .expect("charge")
+            .bytes(),
+        0
+    );
 }
 
 fn scoped_lane(max_age: Duration) -> Arc<AppendIngress> {

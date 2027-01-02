@@ -13,6 +13,12 @@
 # Every key is updated at most once (37 and 41 are coprime with the table
 # sizes, and the run is far shorter than either), so each row has at most two
 # legal versions, which the source's final row determines.
+#
+# While the store is paused no burst publishes, so `orders` must also stop
+# reading its source once the changes it holds reach its buffer budget, twice
+# its `cdc_max_coalesced_bytes` (#18071). Unread changes then fill its 256 KiB
+# mailbox and stall the slot's reader. Without the budget it reads all twelve
+# transactions, which its queues have room for, and nothing stalls.
 name: object-native-cdc-long-outage-rejoins
 duration: 152s
 description: >
@@ -29,7 +35,7 @@ sources:
   lake: { kind: rustfs, latency: 1ms }
 
 variants:
-  a: {}
+  a: { env: { SPICE_POSTGRES_CDC_MAX_MAILBOX_BYTES: '262144', SPICED_LOG: 'info,runtime_table::accelerated::refresh_task::changes::snapshot=debug' } }
 
 spicepod:
   version: v1
@@ -47,7 +53,7 @@ spicepod:
         s3_secret: ${sources.lake.secret}
         allow_http: 'true'
   datasets:
-    # Defaults only, as a user writes it.
+    # A small burst limit, so a few transactions fill the buffer budget.
     - from: postgres:public.orders
       name: orders
       params: ${sources.src.params}
@@ -57,6 +63,8 @@ spicepod:
         mode: file
         refresh_mode: changes
         primary_key: id
+        params: { cdc_max_coalesced_bytes: '262144' }
+    # Defaults only, as a user writes it.
     - from: postgres:public.lines
       name: lines
       params: ${sources.src.params}
@@ -88,6 +96,8 @@ steps:
   - query: SELECT count(*) AS n, sum(qty) AS q FROM lines
     expect: { oracle: src }
     eventually: 90s
+  # The initial rows took the snapshot path, with the buffer budget in place.
+  - assert-log: { contains: ['Finished CDC snapshot bulk append dataset=orders', 'Finished CDC snapshot bulk append dataset=lines'] }
 
   # Ten transactions a second: each inserts a row into both tables and
   # updates one loaded row of each, never the same one twice.
@@ -129,8 +139,26 @@ steps:
       expect: { extra_rows: 0, loaded: 50000, illegal_rows: 0 }
   - sleep: 5s
 
-  # The location stops answering for four lease lengths.
+  # The location stops answering for at least four lease lengths.
   - pause-source: lake
+  - mark-metrics: paused
+  # Twelve transactions of 9,000 rows, each larger than what folds into one
+  # envelope, well before the lease lapses.
+  - source-exec:
+      src: |
+        DO $$
+        BEGIN
+          FOR batch IN 0..11 LOOP
+            INSERT INTO orders SELECT 200000 + batch * 9000 + i, i % 97, 'bulk' FROM generate_series(1, 9000) AS i;
+            COMMIT;
+          END LOOP;
+        END $$;
+  - wait-metric:
+      name: dataset_postgres_replication_member_send_stalled_seconds_total
+      labels: { name: orders }
+      increases: true
+      since: paused
+      timeout: 20s
   - sleep: 120s
   # The path under test ran: the lease lapsed and the writer stopped the
   # change streams.
@@ -191,6 +219,10 @@ steps:
   - query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)
     expect: { rows: [[true]] }
     eventually: 60s
+  # The changes held back at the source were applied once it was read again.
+  - query: SELECT count(*) AS bulk, count(DISTINCT id) AS keys FROM orders WHERE status = 'bulk'
+    expect: { rows: [[108000, 108000]] }
+    eventually: 30s
   # No loaded key is lost (#17520), and one row per key (#17341).
   - query: SELECT count(DISTINCT id) AS loaded FROM orders WHERE id <= 20000
     expect: { rows: [[20000]] }
