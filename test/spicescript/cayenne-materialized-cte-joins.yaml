@@ -4,8 +4,8 @@ description: >
   Two CTEs that are each read twice, so `cte_materialization: auto` runs each
   one once, are joined on a key that a third table also joins on. The outer,
   anti and semi joins between them plan and return the same aggregates as
-  DuckDB. The CTE inside `EXISTS` has only the key column, so both CTEs are
-  materialized on every run.
+  DuckDB. The queries leave one column of the CTE inside `EXISTS` unread, and
+  both CTEs are still materialized on every run.
 
 sources:
   ref: { kind: duckdb }
@@ -48,18 +48,18 @@ steps:
     contains: ['MaterializedCteExec: name=x', 'MaterializedCteExec: name=y', 'mode=Partitioned, join_type=Inner,', 'mode=CollectLeft, join_type=Left,']
   - query: &anti |
       WITH x AS (SELECT "Key", sum(v) AS sv FROM a GROUP BY "Key"),
-           y AS (SELECT DISTINCT "Key" FROM b)
+           y AS (SELECT "Key", sum(w) AS sw FROM b GROUP BY "Key")
       SELECT count(*) AS n, sum(c.z) AS z, sum(sv) AS sv,
-             (SELECT max("Key" + sv) FROM x) AS mx, (SELECT max("Key") FROM y) AS my
+             (SELECT max("Key" + sv) FROM x) AS mx, (SELECT max("Key" + sw) FROM y) AS my
       FROM (SELECT * FROM x WHERE NOT EXISTS (SELECT 1 FROM y WHERE y."Key" = x."Key")) q
       JOIN c ON q."Key" = c."Key"
   - explain: *anti
     contains: ['MaterializedCteExec: name=x', 'MaterializedCteExec: name=y', 'mode=Partitioned, join_type=Inner,', 'mode=CollectLeft, join_type=LeftAnti,']
   - query: &semi |
-      WITH x AS (SELECT DISTINCT "Key" FROM a),
+      WITH x AS (SELECT "Key", sum(v) AS sv FROM a GROUP BY "Key"),
            y AS (SELECT "Key", sum(w) AS sw FROM b GROUP BY "Key")
       SELECT count(*) AS n, sum(c.z) AS z, sum(sw) AS sw,
-             (SELECT max("Key") FROM x) AS mx, (SELECT max("Key" + sw) FROM y) AS my
+             (SELECT max("Key" + sv) FROM x) AS mx, (SELECT max("Key" + sw) FROM y) AS my
       FROM (SELECT * FROM y WHERE EXISTS (SELECT 1 FROM x WHERE x."Key" = y."Key")) q
       JOIN c ON q."Key" = c."Key"
   - explain: *semi

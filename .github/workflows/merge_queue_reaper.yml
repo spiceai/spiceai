@@ -12,9 +12,17 @@ on:
         description: 'Report what would be cancelled without cancelling it'
         type: boolean
         default: false
+  # The queue replaces batches when it forms a new one, so a new batch is when to look.
+  # `workflow_run` loads this file from the default branch, and this workflow starts for every
+  # merge group and for few other events; the job below skips those.
+  workflow_run:
+    workflows: ['Workflow Environment Check']
+    types:
+      - requested
   schedule:
-    # Off the hour, where scheduled runs are most likely to be delayed.
-    - cron: '7,22,37,52 * * * *'
+    # For what no new batch announces, and for a `workflow_run` that did not arrive. Off the
+    # hour, where scheduled runs are most likely to be delayed.
+    - cron: '7,17,27,37,47,57 * * * *'
   pull_request:
     branches:
       - trunk
@@ -32,9 +40,16 @@ on:
       - '.github/scripts/test_reap_superseded_merge_queue_runs.py'
       - '.github/workflows/merge_queue_reaper.yml'
 
+# Passes run one at a time, whatever started them, and the latest waits: together they spend one
+# request allowance. A run that the jobs below skip, and a dry run, have groups of their own, so
+# neither takes the place of a pass that is waiting. Only tests are cancelled, by newer tests.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref_name }}
-  cancel-in-progress: true
+  group: >-
+    ${{ github.workflow }}-${{ (github.event_name == 'schedule'
+    || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+    || github.event.workflow_run.event == 'merge_group') && 'pass'
+    || format('{0}-{1}', github.event_name, github.ref_name) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions: {}
 
@@ -63,13 +78,18 @@ jobs:
   reap:
     environment: secret-free
     name: Cancel superseded merge-queue runs
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'merge_group')
     # A GitHub-hosted runner on purpose: the pool this reclaims capacity in is
     # the self-hosted one.
     runs-on: ubuntu-latest
+    # A pass waits two minutes for the youngest run, and a second before each cancel.
+    timeout-minutes: 20
     permissions:
       actions: write
       contents: read
+      pull-requests: read  # a batch whose pull request is closed
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,5 +100,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+          PYTHONUNBUFFERED: '1'
         run: |
-          python .github/scripts/reap_superseded_merge_queue_runs.py ${DRY_RUN}
+          python .github/scripts/reap_superseded_merge_queue_runs.py --wait ${DRY_RUN}

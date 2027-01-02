@@ -238,8 +238,8 @@ assert_target_exists() {
   echo "  ok: $name"
 }
 
-# $4 is the exit status preflight_make_targets should return: 0 to proceed, 71
-# to stop.
+# $4 is the exit status preflight_make_targets should return: 0 to proceed
+# (including when some targets are skipped), 71 to stop because none remain.
 assert_preflight_targets() {
   local name="$1" dir="$2" want_rc="$3" want_output="${4:-}"
   shift 4
@@ -312,59 +312,146 @@ assert_target_exists "treats a runner with no make as target present" \
   "$complete_dir" verify-cli 0 PATH="$no_make_path"
 
 assert_preflight_targets "proceeds when every target resolves" "$complete_dir" 0 ""
-assert_preflight_targets "stops a branch whose Makefile predates a target" "$predates_dir" 71 "verify-cli"
-assert_preflight_targets "says the branch was not evaluated" "$predates_dir" 71 "not evaluated"
-assert_preflight_targets "names the remedy rather than only the symptom" "$predates_dir" 71 "Merge trunk into the branch"
-# Unlike the disk floor, this is fatal locally too: it is not a threshold a
-# developer may reasonably run under, it is a step certain to fail.
-assert_preflight_targets "stops a local run as well as a remote one" "$predates_dir" 71 "no rule for"
-assert_preflight_targets "annotates a remote stop for the run page" "$predates_dir" 71 \
-  "::error title=Sign-off cannot run on this branch::" SIGNOFF_REMOTE_RUN=1
-# Reporting only the first would send the author round the loop once per target.
+assert_preflight_targets "skips a target the Makefile does not define" "$predates_dir" 0 "verify-cli"
+assert_preflight_targets "says the missing target is skipped" "$predates_dir" 0 "Skipping make target 'verify-cli'"
+assert_preflight_targets "names the branch in the skip" "$predates_dir" 0 "on branch"
+assert_preflight_targets "says remaining gate targets still run" "$predates_dir" 0 "Remaining gate targets still run"
+# A skip is never silent, locally or remotely.
+assert_preflight_targets "announces a skip on a local run as well as a remote one" "$predates_dir" 0 "no rule for"
+assert_preflight_targets "annotates a remote skip for the run page" "$predates_dir" 0 \
+  "::warning title=Sign-off skipped a missing Makefile target::Skipping make target 'verify-cli'" SIGNOFF_REMOTE_RUN=1
+# Reporting only the first would hide the rest of the skip list.
 several_dir="$fixture_dir/predates-several"
 mkdir -p "$several_dir"
 write_makefile "$several_dir" lint-rust
-assert_preflight_targets "lists every missing target, not just the first" "$several_dir" 71 \
-  "nextest verify-cli nextest-packages"
+assert_preflight_targets "lists every missing target, not just the first" "$several_dir" 0 \
+  "Skipping make target 'nextest'"
+assert_preflight_targets "also names verify-cli when several targets are missing" "$several_dir" 0 \
+  "verify-cli"
+assert_preflight_targets "also names nextest-packages when several targets are missing" "$several_dir" 0 \
+  "nextest-packages"
 
-# Requiring a target the run will not invoke refuses a branch that could have
-# completed every step selected for it. `nextest-packages` is reached only
-# through run_targeted_tests, and remote sign-off turns targeted work off by
-# default — so on that run the target is never invoked and must not be probed.
+# A Makefile that defines none of the gate targets cannot evaluate the branch.
+none_dir="$fixture_dir/no-gate-targets"
+mkdir -p "$none_dir"
+write_makefile "$none_dir" unrelated-target
+assert_preflight_targets "stops a branch whose Makefile defines none of the gate targets" \
+  "$none_dir" 71 "verify-cli"
+# nextest-packages is a fail-fast precheck, not the gate. A Makefile that
+# defines only that target must not attest success after skipping every
+# unconditional gate target.
+packages_only_dir="$fixture_dir/nextest-packages-only"
+mkdir -p "$packages_only_dir"
+write_makefile "$packages_only_dir" nextest-packages
+assert_preflight_targets "stops when only nextest-packages remains" \
+  "$packages_only_dir" 71 "lint-rust"
+assert_preflight_targets "says a branch with no gate targets was not evaluated" \
+  "$none_dir" 71 "not evaluated"
+assert_preflight_targets "annotates a remote stop when no gate target remains" \
+  "$none_dir" 71 "::error title=Sign-off cannot run on this branch::" SIGNOFF_REMOTE_RUN=1
+
+# Named branch in the skip: a fixture that is a git checkout on `release-fixture`.
+named_dir="$fixture_dir/named-branch"
+mkdir -p "$named_dir"
+write_makefile "$named_dir" lint-rust nextest-packages nextest
+git -C "$named_dir" init -q -b release-fixture
+git -C "$named_dir" config user.email signoff@example.invalid
+git -C "$named_dir" config user.name signoff-test
+git -C "$named_dir" config commit.gpgsign false
+git -C "$named_dir" add Makefile
+git -C "$named_dir" -c core.hooksPath=/dev/null commit -q -m fixture
+assert_preflight_targets "names the checked-out branch in the skip" "$named_dir" 0 \
+  "on branch 'release-fixture'"
+# The job summary is a separate channel from the log; a skip that named the
+# branch only in the log would still leave the summary silent about which tree
+# lacked the target.
+tests_run=$((tests_run + 1))
+named_summary="$fixture_dir/named-summary"
+: >"$named_summary"
+named_result="$(call_subject_in "$named_dir" 'preflight_make_targets' \
+  GITHUB_STEP_SUMMARY="$named_summary")"
+if [[ "${named_result%%|*}" -ne 0 ]]; then
+  fail_test "job summary names the skipped target and branch: preflight exit ${named_result}"
+elif ! grep -qF "Branch \`release-fixture\`" "$named_summary"; then
+  fail_test "job summary names the skipped target and branch: branch missing from '$(cat "$named_summary")'"
+elif ! grep -qF 'make verify-cli' "$named_summary"; then
+  fail_test "job summary names the skipped target and branch: target missing from '$(cat "$named_summary")'"
+else
+  echo "  ok: job summary names the skipped target and branch"
+fi
+
+# Probing a target the run will not invoke would warn about a step that was
+# never going to run. `nextest-packages` is reached only through
+# run_targeted_tests, and remote sign-off turns targeted work off by default —
+# so on that run the target is never invoked and must not be probed.
 targeted_off_dir="$fixture_dir/predates-nextest-packages"
 mkdir -p "$targeted_off_dir"
 write_makefile "$targeted_off_dir" lint-rust nextest verify-cli
-assert_preflight_targets "probes nextest-packages when targeted work is on" \
-  "$targeted_off_dir" 71 "nextest-packages"
+assert_preflight_targets "skips nextest-packages when targeted work is on" \
+  "$targeted_off_dir" 0 "nextest-packages"
 assert_preflight_targets "proceeds without nextest-packages when targeted work is off" \
   "$targeted_off_dir" 0 "" SIGNOFF_SKIP_TARGETED_LINT=1 SIGNOFF_SKIP_TARGETED_TESTS=1
 # Either switch alone leaves the targeted path unreachable, so either alone is
 # enough to stop asking for the target.
 assert_preflight_targets "proceeds when only targeted tests are off" \
   "$targeted_off_dir" 0 "" SIGNOFF_SKIP_TARGETED_TESTS=1
-# The unconditional targets stay required whatever the targeted switches say.
-assert_preflight_targets "still stops on an unconditional target with targeted work off" \
-  "$predates_dir" 71 "verify-cli" SIGNOFF_SKIP_TARGETED_LINT=1 SIGNOFF_SKIP_TARGETED_TESTS=1
+# The unconditional targets are still probed whatever the targeted switches say.
+assert_preflight_targets "still skips an unconditional missing target with targeted work off" \
+  "$predates_dir" 0 "verify-cli" SIGNOFF_SKIP_TARGETED_LINT=1 SIGNOFF_SKIP_TARGETED_TESTS=1
 
 # A preflight run_checks never calls is a preflight that does nothing, and no
 # case above would notice — so assert the wiring, not just the function. Called
 # with no revision, run_checks skips the Rust-changes check and reaches the
-# preflight directly, so this needs neither git nor a build. Only the refusing
-# direction is exercised: letting it proceed would run the real gate.
+# preflight directly. The fixture Makefile's remaining targets are no-ops, so
+# this run can finish without a workspace build.
 tests_run=$((tests_run + 1))
 wiring_result="$(call_subject_in "$predates_dir" 'run_checks')"
-if [[ "${wiring_result%%|*}" -ne 71 ]]; then
-  fail_test "run_checks stops on a missing make target before running any step: got ${wiring_result}"
-elif [[ "${wiring_result#*|}" != *"verify-cli"* ]]; then
-  fail_test "run_checks stops on a missing make target before running any step: expected 'verify-cli' in ${wiring_result}"
+if [[ "${wiring_result%%|*}" -ne 0 ]]; then
+  fail_test "run_checks skips a missing make target and runs the rest: got ${wiring_result}"
+elif [[ "${wiring_result#*|}" != *"Skipping make target 'verify-cli'"* ]]; then
+  fail_test "run_checks skips a missing make target and runs the rest: expected skip of verify-cli in ${wiring_result}"
 else
-  echo "  ok: run_checks stops on a missing make target before running any step"
+  echo "  ok: run_checks skips a missing make target and runs the rest"
+fi
+
+# A defined target that fails still fails the gate: skipping verify-cli must
+# not turn a failing nextest into a pass.
+failing_dir="$fixture_dir/failing-nextest"
+mkdir -p "$failing_dir"
+printf '.PHONY: lint-rust nextest-packages nextest\nlint-rust:\n\t@true\nnextest-packages:\n\t@true\nnextest:\n\t@exit 7\n' \
+  >"$failing_dir/Makefile"
+tests_run=$((tests_run + 1))
+failing_result="$(call_subject_in "$failing_dir" 'run_checks')"
+if [[ "${failing_result%%|*}" -eq 0 ]]; then
+  fail_test "run_checks still fails when a defined target fails: got ${failing_result}"
+elif [[ "${failing_result#*|}" != *"Skipping make target 'verify-cli'"* ]]; then
+  fail_test "run_checks still fails when a defined target fails: expected skip of verify-cli in ${failing_result}"
+else
+  echo "  ok: run_checks still fails when a defined target fails"
+fi
+
+# verify-cli still runs when the Makefile defines it.
+marker_dir="$fixture_dir/runs-verify-cli"
+mkdir -p "$marker_dir"
+printf '.PHONY: lint-rust nextest-packages nextest verify-cli\nlint-rust:\n\t@true\nnextest-packages:\n\t@true\nnextest:\n\t@true\nverify-cli:\n\t@touch verify-cli-ran\n' \
+  >"$marker_dir/Makefile"
+tests_run=$((tests_run + 1))
+marker_result="$(call_subject_in "$marker_dir" 'run_checks')"
+if [[ "${marker_result%%|*}" -ne 0 ]]; then
+  fail_test "run_checks still runs verify-cli when the Makefile defines it: got ${marker_result}"
+elif [[ ! -f "$marker_dir/verify-cli-ran" ]]; then
+  fail_test "run_checks still runs verify-cli when the Makefile defines it: marker missing (${marker_result})"
+elif [[ "${marker_result#*|}" == *"Skipping make target 'verify-cli'"* ]]; then
+  fail_test "run_checks still runs verify-cli when the Makefile defines it: skipped anyway (${marker_result})"
+else
+  echo "  ok: run_checks still runs verify-cli when the Makefile defines it"
 fi
 
 # The list is only worth anything if it matches the Makefile the gate actually
 # runs: rename a target in the root Makefile without updating
-# SIGNOFF_MAKE_TARGETS and every sign-off refuses to start. Asserted with
-# targeted work on, so the conditional entry is covered here too.
+# SIGNOFF_MAKE_TARGETS and the probe would skip a target the gate still
+# invokes. Asserted with targeted work on, so the conditional entry is covered
+# here too.
 assert_preflight_targets "every sign-off make target resolves in the repo's own Makefile" \
   "$(cd "$script_dir/.." && pwd)" 0 ""
 

@@ -27,8 +27,8 @@ use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
 use cayenne_text_search::object_path;
 use cayenne_text_search::query::{
-    FileMatches, FileVisibility, MatchPlan, RunHeaderCache, RunObject, SearchRequest, Snapshot,
-    TextSearchConfig, plan_matches, search,
+    FileMatches, FileVisibility, FilterError, MatchPlan, RowFilter, RunHeaderCache, RunObject,
+    SearchRequest, Snapshot, TextSearchConfig, plan_matches, search,
 };
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
@@ -57,9 +57,10 @@ use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
+use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore};
 use roaring::RoaringBitmap;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ExecuteArrowExt;
@@ -141,6 +142,9 @@ struct NativeTextQuery {
     analyzer: Analyzer,
     text: String,
     query: LocalTextQuery,
+    /// The table's schema when the query was planned. A column added later is not part of it.
+    table_schema: SchemaRef,
+    /// `table_schema`, and the score when it is asked for.
     schema: SchemaRef,
     config: NativeTextSearchConfig,
 }
@@ -236,13 +240,13 @@ impl CayenneTableProvider {
                 DataFusionError::Plan("This table has no native text index".to_owned())
             })?;
         let column = index.column();
-        let schema = self.table_schema();
+        let table_schema = self.table_schema();
         let schema = if query.include_score() {
-            let mut fields = schema.fields().to_vec();
+            let mut fields = table_schema.fields().to_vec();
             fields.push(Arc::new(Field::new("_score", DataType::Float64, false)));
             Arc::new(Schema::new(fields))
         } else {
-            schema
+            Arc::clone(&table_schema)
         };
         Ok(Arc::new(NativeTextQuery {
             table: Arc::clone(self),
@@ -251,6 +255,7 @@ impl CayenneTableProvider {
             analyzer,
             text: text.to_owned(),
             query,
+            table_schema,
             schema,
             config: index.search_config(),
         }))
@@ -428,7 +433,7 @@ impl NativeTextQuery {
             });
         // Futures boxed up front: a stream whose closure borrows `table` makes the scan's
         // future fail `Send` inside `async_trait`.
-        let loads: Vec<futures::future::BoxFuture<'_, _>> = pending
+        let loads: Vec<BoxFuture<'_, _>> = pending
             .into_iter()
             .map(|(snapshot_id, file)| {
                 let schema = &schema;
@@ -466,28 +471,27 @@ impl NativeTextQuery {
             .await
     }
 
-    /// `live` without the files whose statistics prove that no row passes `filters`. Such a
-    /// file's rows cannot be in the result, since the filters also apply above this scan,
-    /// so neither its postings nor its rows are read. Keeps files without statistics.
-    fn prune_files(
+    /// The files of `live` whose statistics prove that no row passes `filters`. A file without
+    /// statistics is never one of them.
+    fn files_ruled_out(
         &self,
         state: &dyn Session,
-        mut live: BTreeMap<String, LiveFile>,
+        live: &BTreeMap<String, LiveFile>,
         filters: &[Expr],
-    ) -> BTreeMap<String, LiveFile> {
+    ) -> Vec<String> {
         let Some(predicate) = datafusion::logical_expr::utils::conjunction(
             datafusion::logical_expr::expr_rewriter::unnormalize_cols(filters.iter().cloned()),
         ) else {
-            return live;
+            return Vec::new();
         };
         let schema = self.table.table_schema();
         let Ok(df_schema) = datafusion::common::DFSchema::try_from(schema.as_ref().clone()) else {
-            return live;
+            return Vec::new();
         };
         let Ok(predicate) = state.create_physical_expr(predicate, &df_schema) else {
-            return live;
+            return Vec::new();
         };
-        let pruned = files_failing_statistics(&live, &schema, &predicate);
+        let pruned = files_failing_statistics(live, &schema, &predicate);
         tracing::debug!(
             target: "cayenne::native_fts",
             files = live.len(),
@@ -495,14 +499,66 @@ impl NativeTextQuery {
             pruned = pruned.len(),
             "Pruned native text search files by their statistics"
         );
-        for name in pruned {
-            live.remove(&name);
-        }
-        live
+        pruned
+    }
+
+    /// `filters` as one predicate on the table's columns. They are the filters reported
+    /// `Exact`, so one that cannot be evaluated here is an error.
+    fn predicate(
+        &self,
+        state: &dyn Session,
+        filters: &[Expr],
+    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        let Some(expr) = datafusion::logical_expr::utils::conjunction(
+            datafusion::logical_expr::expr_rewriter::unnormalize_cols(filters.iter().cloned()),
+        ) else {
+            return Ok(None);
+        };
+        let df_schema = datafusion::common::DFSchema::try_from(self.table_schema.as_ref().clone())?;
+        Ok(Some(state.create_physical_expr(expr, &df_schema)?))
+    }
+
+    /// Keeps the matched rows that pass `filters`, so that `text_search` ranks only those.
+    /// `None` without filters.
+    fn row_filter(
+        &self,
+        state: &dyn Session,
+        data: &DataFiles,
+        live: &BTreeMap<String, LiveFile>,
+        filters: &[Expr],
+    ) -> Result<Option<SearchFilter>> {
+        let predicate = self.predicate(state, filters)?;
+        let Some(check) = RowCheck::new(&self.table_schema, predicate.as_ref(), &[])? else {
+            return Ok(None);
+        };
+        let ruled_out: HashSet<String> = self
+            .files_ruled_out(state, live, filters)
+            .into_iter()
+            .collect();
+        let objects: HashMap<String, ObjectMeta> = live
+            .iter()
+            .filter(|(name, _)| !ruled_out.contains(*name))
+            .map(|(name, file)| (name.clone(), file.object.clone()))
+            .collect();
+        Ok(Some(SearchFilter {
+            check,
+            data: data.clone(),
+            objects,
+            reads: Arc::new(tokio::sync::Semaphore::new(
+                self.config.hydrate_concurrency.get(),
+            )),
+        }))
     }
 
     /// The scan view and what a search reads under it: the live files and the index runs.
-    async fn prepare(&self, state: &dyn Session) -> Result<Prepared> {
+    /// Fails when a column of `projection` or `filters` has changed since planning to a type
+    /// that the planned one can't hold.
+    async fn prepare(
+        &self,
+        state: &dyn Session,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+    ) -> Result<Prepared> {
         let table = &self.table;
         if table
             .catalog()
@@ -542,6 +598,35 @@ impl NativeTextQuery {
         data.held =
             held::HeldIndex::prepare(table, input.held, Arc::clone(store), &mut live, &mut runs)
                 .await?;
+        // A hit must not be filtered or returned at less precision than it was written with.
+        let captured = table.table_schema();
+        let filtered: HashSet<&str> = filters
+            .iter()
+            .flat_map(Expr::column_refs)
+            .map(|column| column.name.as_str())
+            .collect();
+        for (index, field) in self.table_schema.fields().iter().enumerate() {
+            if projection.is_some_and(|projection| !projection.contains(&index))
+                && !filtered.contains(field.name().as_str())
+            {
+                continue;
+            }
+            let Ok(current) = captured.field_with_name(field.name()) else {
+                continue;
+            };
+            if !super::reshapes_exactly(current.data_type(), field.data_type())
+                || (current.is_nullable() && !field.is_nullable())
+            {
+                return Err(super::scan_schema_changed(
+                    table,
+                    &self.table_schema,
+                    &captured,
+                    field,
+                    current.data_type(),
+                    current.is_nullable(),
+                ));
+            }
+        }
         Ok(Prepared {
             data,
             live,
@@ -550,21 +635,24 @@ impl NativeTextQuery {
         })
     }
 
-    /// `text_search`: the best hits by score, read back in score order.
+    /// `text_search`: the best hits by score among the rows that pass `filters`, read back in
+    /// score order.
     async fn search_batches(
         &self,
         state: &dyn Session,
         projection: Option<&[usize]>,
+        filters: &[Expr],
     ) -> Result<Vec<RecordBatch>> {
         let Prepared {
             data,
             live,
             runs,
             view,
-        } = self.prepare(state).await?;
+        } = self.prepare(state, projection, filters).await?;
         let table = &self.table;
         let store = data.index_store();
-        // Every live file feeds the BM25 statistics.
+        let row_filter = self.row_filter(state, &data, &live, filters)?;
+        // Every live file feeds the BM25 statistics, so a filter does not change a score.
         let visibility = visibility(&live);
         let run_headers = table.context.full_text_index().run_headers();
         let total_field_bytes = live_field_bytes(
@@ -575,7 +663,10 @@ impl NativeTextQuery {
             &self.config.text_search,
         )
         .await?;
-        let request = self.query.request(&self.text, &self.column);
+        let mut request = self.query.request(&self.text, &self.column);
+        if let Some(filter) = &row_filter {
+            request.filter_rows(filter);
+        }
         let found = search(
             store,
             run_headers,
@@ -617,21 +708,14 @@ impl NativeTextQuery {
             live,
             runs,
             view,
-        } = self.prepare(state).await?;
-        let live = self.prune_files(state, live, filters);
-        let table_schema = self.table.table_schema();
-        // `filters` are the ones reported `Exact`, so one that cannot be evaluated here is an
-        // error.
-        let predicate = match datafusion::logical_expr::utils::conjunction(
-            datafusion::logical_expr::expr_rewriter::unnormalize_cols(filters.iter().cloned()),
-        ) {
-            Some(expr) => {
-                let df_schema =
-                    datafusion::common::DFSchema::try_from(table_schema.as_ref().clone())?;
-                Some(state.create_physical_expr(expr, &df_schema)?)
-            }
-            None => None,
-        };
+        } = self.prepare(state, projection, filters).await?;
+        // The filters also apply to the matched rows, so these files cannot add a row.
+        let mut live = live;
+        for name in self.files_ruled_out(state, &live, filters) {
+            live.remove(&name);
+        }
+        let table_schema = Arc::clone(&self.table_schema);
+        let predicate = self.predicate(state, filters)?;
         let schema = match projection {
             Some(projection) => Arc::new(self.schema.project(projection)?),
             None => self.schema(),
@@ -694,7 +778,7 @@ impl NativeTextQuery {
         hits: &ScoredHits,
         projection: Option<&[usize]>,
     ) -> Result<Vec<RecordBatch>> {
-        let table_fields = self.table.table_schema().fields().clone();
+        let table_fields = self.table_schema.fields().clone();
         let projection: Vec<usize> = projection.map_or_else(
             || (0..self.schema.fields().len()).collect(),
             <[usize]>::to_vec,
@@ -762,6 +846,40 @@ impl NativeTextQuery {
             .into_iter()
             .map(|(batch, range)| assemble(batch.columns().to_vec(), range))
             .collect()
+    }
+}
+
+/// The filters of a `text_search`, applied to matched rows before they are ranked.
+struct SearchFilter {
+    check: RowCheck,
+    data: DataFiles,
+    /// The files whose statistics do not rule out every row.
+    objects: HashMap<String, ObjectMeta>,
+    /// Bounds the files whose filter columns are read at once.
+    reads: Arc<tokio::sync::Semaphore>,
+}
+
+impl RowFilter for SearchFilter {
+    fn may_keep(&self, file: &str) -> bool {
+        self.objects.contains_key(file)
+    }
+
+    fn keep(
+        &self,
+        file: &str,
+        rows: RoaringBitmap,
+    ) -> BoxFuture<'static, std::result::Result<RoaringBitmap, FilterError>> {
+        let Some(object) = self.objects.get(file).cloned() else {
+            return std::future::ready(Ok(RoaringBitmap::new())).boxed();
+        };
+        let data = self.data.clone();
+        let check = self.check.clone();
+        let reads = Arc::clone(&self.reads);
+        async move {
+            let _permit = reads.acquire_owned().await?;
+            Ok(spawned(async move { check.passing(&data, &object, rows).await }).await?)
+        }
+        .boxed()
     }
 }
 
@@ -1183,19 +1301,20 @@ impl TableProvider for NativeTextQuery {
     /// `text_match` applies a filter exactly when it reads only table columns and can be
     /// evaluated row by row (no subquery, no volatile function): `NativeMatchExec` evaluates it
     /// on the hit rows. With every filter exact, `DataFusion` pushes a `LIMIT` into the scan.
-    /// `text_search` applies none: its hits are ranked first.
+    /// `text_search` applies the same filters before it ranks its hits, so its limit counts only
+    /// rows that pass them. A filter on its `_score` stays above the scan.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        let schema = self.table.table_schema();
         Ok(filters
             .iter()
-            .map(|filter| match self.query {
-                LocalTextQuery::Match if row_filter(filter, &schema) => {
+            .map(|filter| {
+                if row_filter(filter, &self.table_schema) {
                     TableProviderFilterPushDown::Exact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
                 }
-                _ => TableProviderFilterPushDown::Unsupported,
             })
             .collect())
     }
@@ -1217,7 +1336,7 @@ impl TableProvider for NativeTextQuery {
             Some(projection) => Arc::new(self.schema.project(projection)?),
             None => self.schema(),
         };
-        let batches = self.search_batches(state, projection).await?;
+        let batches = self.search_batches(state, projection, filters).await?;
         Ok(MemorySourceConfig::try_new_exec(
             &[batches],
             projected,
@@ -1237,6 +1356,8 @@ fn row_filter(filter: &Expr, schema: &Schema) -> bool {
     let _ = filter.apply(|expr| {
         row_only &= match expr {
             Expr::Column(column) => schema.field_with_name(&column.name).is_ok(),
+            // An asynchronous function runs only in a plan of its own, above the scan.
+            Expr::ScalarFunction(function) => function.func.as_async().is_none(),
             Expr::ScalarSubquery(_)
             | Expr::InSubquery(_)
             | Expr::Exists(_)
@@ -1637,6 +1758,29 @@ impl RowCheck {
             predicate,
         }))
     }
+
+    /// The `rows` of the data file `object` that pass.
+    async fn passing(
+        &self,
+        data: &DataFiles,
+        object: &ObjectMeta,
+        rows: RoaringBitmap,
+    ) -> Result<RoaringBitmap> {
+        let batch = read_hit_rows(data, object, &self.fields, &self.schema, &rows).await?;
+        let mask = self
+            .predicate
+            .evaluate(&batch)?
+            .into_array(batch.num_rows())?;
+        let mask = mask
+            .as_boolean_opt()
+            .ok_or_else(|| invalid("Native text filter is not a boolean"))?;
+        Ok(rows
+            .iter()
+            .zip(mask.iter())
+            .filter(|(_, keep)| keep.unwrap_or(false))
+            .map(|(row, _)| row)
+            .collect())
+    }
 }
 
 /// Match, filter and read back the files of one partition, sending each file's rows as soon
@@ -1701,29 +1845,7 @@ async fn read_matched(
     let object = live_object(&inputs.live, &file.file)?;
     let rows = match check {
         None => file.rows,
-        Some(check) => {
-            let batch = read_hit_rows(
-                &inputs.data,
-                &object,
-                &check.fields,
-                &check.schema,
-                &file.rows,
-            )
-            .await?;
-            let mask = check
-                .predicate
-                .evaluate(&batch)?
-                .into_array(batch.num_rows())?;
-            let mask = mask
-                .as_boolean_opt()
-                .ok_or_else(|| invalid("Native text filter is not a boolean"))?;
-            file.rows
-                .iter()
-                .zip(mask.iter())
-                .filter(|(_, keep)| keep.unwrap_or(false))
-                .map(|(row, _)| row)
-                .collect::<RoaringBitmap>()
-        }
+        Some(check) => check.passing(&inputs.data, &object, file.rows).await?,
     };
     let row_count = usize::try_from(rows.len()).unwrap_or(usize::MAX);
     if row_count == 0 {
@@ -1765,16 +1887,26 @@ async fn live_field_bytes(
     files: &BTreeMap<String, FileVisibility<'_>>,
     config: &TextSearchConfig,
 ) -> Result<u64> {
-    let mut counted = std::collections::HashSet::new();
-    let mut sum = 0_u64;
-    for run in runs {
-        // Only the files section is needed: the read stops at the end of the dictionary index.
-        let header = headers.read(store, run, config).await.map_err(external)?;
-        for file in header.files() {
+    let concurrency = config.read_concurrency.get();
+    // Futures are built up front, as in `NativeTextQuery::file_statistics`. Only the files
+    // section is needed: the read stops at the end of the dictionary index.
+    let reads: Vec<_> = runs
+        .iter()
+        .map(|run| headers.read(store, run, config))
+        .collect();
+    let indexes: Vec<_> = futures::stream::iter(reads)
+        .buffered(concurrency)
+        .try_collect()
+        .await
+        .map_err(external)?;
+    let mut counted = HashSet::new();
+    let mut reads = Vec::new();
+    for (run, index) in runs.iter().zip(&indexes) {
+        for file in index.files() {
             let Some(live) = files.get(&*file.name) else {
                 continue;
             };
-            if !counted.insert(file.name.to_string()) {
+            if !counted.insert(&*file.name) {
                 continue;
             }
             if file.row_count != live.row_count {
@@ -1782,18 +1914,7 @@ async fn live_field_bytes(
                     "Native text run row count disagrees with the manifest",
                 ));
             }
-            let lengths = store
-                .get_range(&run.path, file.row_lengths_bytes.clone())
-                .await
-                .map_err(external)?;
-            for (row, word) in (0_u64..).zip(lengths.as_chunks::<8>().0) {
-                if live.deleted_rows.binary_search(&row).is_ok() {
-                    continue;
-                }
-                sum = sum
-                    .checked_add(u64::from_le_bytes(*word))
-                    .ok_or_else(|| invalid("Native text length overflow"))?;
-            }
+            reads.push(file.live_field_bytes(store, &run.path, live.deleted_rows));
         }
     }
     if counted.len() != files.len() {
@@ -1801,11 +1922,56 @@ async fn live_field_bytes(
             "Live Vortex files are missing native text coverage. Run a full refresh.",
         ));
     }
-    Ok(sum)
+    let bytes: Vec<u64> = futures::stream::iter(reads)
+        .buffered(concurrency)
+        .try_collect()
+        .await
+        .map_err(external)?;
+    bytes
+        .into_iter()
+        .try_fold(0_u64, u64::checked_add)
+        .ok_or_else(|| invalid("Native text length overflow"))
+}
+
+/// `batch` with its columns at the types of `fields`, in order. Fails on a value that doesn't
+/// fit.
+fn cast_columns(batch: &RecordBatch, fields: &Fields) -> Result<RecordBatch> {
+    let options = arrow::compute::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(fields)
+        .map(|(column, field)| {
+            arrow::compute::cast_with_options(column, field.data_type(), &options)
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields.clone())),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
+fn holds_time_or_decimal(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| holds_time_or_decimal(field.data_type())),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => holds_time_or_decimal(field.data_type()),
+        data_type => data_type.is_temporal() || data_type.is_decimal(),
+    }
 }
 
 /// The rows `rows` of `fields` of the Vortex file `object`, in row order. Vortex reads only
-/// the segments that hold those rows.
+/// the segments that hold those rows. A column that the file does not hold is NULL.
 async fn read_file_rows(
     data: &DataFiles,
     object: &ObjectMeta,
@@ -1828,15 +1994,52 @@ async fn read_file_rows(
                 "Native text hit points outside its acknowledged batch",
             ));
         }
-        return Ok(vec![arrow::compute::take_record_batch(
-            &projected, &indices,
-        )?]);
+        let taken = arrow::compute::take_record_batch(&projected, &indices)?;
+        return Ok(vec![cast_columns(&taken, fields)?]);
     }
     let session = data.format.session().clone();
     let file = data
         .format
         .open_file(&data.runtime_env, &data.store, &data.url, object)
         .await?;
+    // A file written before a column was added does not hold it: its rows read as NULL.
+    let stored: Fields = fields
+        .iter()
+        .filter(|field| {
+            file.dtype()
+                .as_struct_fields_opt()
+                .is_some_and(|stored| stored.find(field.name()).is_some())
+        })
+        .cloned()
+        .collect();
+    if stored.len() < fields.len() {
+        let schema = Arc::new(Schema::new(fields.clone()));
+        let stored_rows = if stored.is_empty() {
+            let count = usize::try_from(rows.len()).map_err(external)?;
+            vec![RecordBatch::try_new_with_options(
+                Arc::new(Schema::empty()),
+                Vec::new(),
+                &RecordBatchOptions::new().with_row_count(Some(count)),
+            )?]
+        } else {
+            Box::pin(read_file_rows(data, object, &stored, rows)).await?
+        };
+        return stored_rows
+            .into_iter()
+            .map(|batch| {
+                let columns = fields
+                    .iter()
+                    .map(|field| {
+                        batch.column_by_name(field.name()).map_or_else(
+                            || arrow::array::new_null_array(field.data_type(), batch.num_rows()),
+                            Arc::clone,
+                        )
+                    })
+                    .collect();
+                Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+            })
+            .collect();
+    }
     let projection = vortex::expr::pack(
         fields.iter().map(|field| {
             (
@@ -1859,13 +2062,32 @@ async fn read_file_rows(
         .map_err(external)?;
     futures::pin_mut!(stream);
     let target = Field::new("", DataType::Struct(fields.clone()), false);
+    // Vortex exports a time or a decimal only at the precision it is stored with. A column
+    // widened since the file was written is read as stored, then cast.
+    let widened = fields.iter().any(|field| {
+        holds_time_or_decimal(field.data_type())
+            && crate::stats::ARROW_SESSION
+                .from_arrow_field(field)
+                .ok()
+                .zip(
+                    file.dtype()
+                        .as_struct_fields_opt()
+                        .and_then(|stored| stored.field(field.name())),
+                )
+                .is_some_and(|(live, stored)| !live.eq_ignore_nullability(&stored))
+    });
     let mut batches = Vec::new();
     while let Some(chunk) = stream.try_next().await.map_err(external)? {
         let mut execution = session.create_execution_ctx();
         let array = chunk
-            .execute_arrow(Some(&target), &mut execution)
+            .execute_arrow((!widened).then_some(&target), &mut execution)
             .map_err(external)?;
-        batches.push(RecordBatch::from(array.as_struct().clone()));
+        let batch = RecordBatch::from(array.as_struct().clone());
+        batches.push(if widened {
+            cast_columns(&batch, fields)?
+        } else {
+            batch
+        });
     }
     Ok(batches)
 }

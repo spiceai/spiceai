@@ -84,6 +84,9 @@ crates and runs, in order:
 4. `make nextest verify-cli` — all unit tests, then assert the `spice` binary exists.
    The slowest tests are left to `trunk_tests.yml` (see *Trunk Health*); run them
    with `make nextest-post-merge`.
+   A target this checkout's `Makefile` does not define is skipped with a warning
+   that names the target and the branch; the targets it does define still run,
+   and a failure in one of those still fails the gate.
 
 Steps 1-2 exist to fail fast: a lint or test failure in the crate you edited is
 the likeliest outcome, and step 3 is by far the longest, so covering your own
@@ -444,7 +447,9 @@ The Actions workflow:
 2. Skips Rust checks when the branch has no Rust-affecting files. The targeted
    pre-lint and unit tests are off here (`run_targeted_prechecks` turns them on,
    with the GitHub compare API as a fallback when merge-base isn't available)
-3. Runs full `make lint-rust` + `make nextest verify-cli` when Rust is affected
+3. Runs full `make lint-rust` + `make nextest verify-cli` when Rust is affected.
+   A target the checked-out `Makefile` does not define is skipped with a warning
+   naming the target and the branch; remaining targets still run.
 4. Posts pending → success/failure `signoff` statuses (skipping the pending when
    the commit is already signed off), then re-runs **Attestation** if needed
 

@@ -21,7 +21,10 @@ use std::time::Duration;
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
+use key_index::tiered::{Page, PageCache};
 use parking_lot::Mutex as ParkingMutex;
+
+use super::lookup_index::LookupIndexState;
 
 /// The part of a memory pool that secondary indexes may hold: one over this.
 /// An index is resident for the life of its table, and nothing evicts it, so
@@ -39,6 +42,15 @@ const INDEX_BUILD_POOL_SHARE: usize = 4;
 /// The longest a background build waits for the others of its pool.
 const BACKGROUND_TURN_WAIT: Duration = Duration::from_secs(60);
 
+/// The part of the indexes' share that cached pages of paged runs may take: one
+/// over this, and never more than [`MAX_PAGE_CACHE_BYTES`].
+const PAGE_CACHE_SHARE: usize = 4;
+
+const MAX_PAGE_CACHE_BYTES: usize = 1 << 30;
+
+/// The most the page cache's memory grows by at once.
+const PAGE_CACHE_STEP_BYTES: usize = 8 << 20;
+
 /// Bytes every table on one memory pool holds for one purpose, against the most
 /// they may hold together.
 struct Ceiling {
@@ -48,6 +60,9 @@ struct Ceiling {
 
 /// What the secondary indexes of every table on one memory pool may hold.
 struct IndexCeilings {
+    pool: Weak<dyn MemoryPool>,
+    /// The indexes that can page out.
+    pagers: ParkingMutex<Vec<Weak<LookupIndexState>>>,
     /// The indexes themselves.
     resident: Ceiling,
     /// The working memory of building them.
@@ -55,6 +70,25 @@ struct IndexCeilings {
     /// Held by the one background build that is reading files back, so tables
     /// wait for the builds' memory instead of refusing each other.
     background_turn: Arc<tokio::sync::Mutex<()>>,
+    /// The pages of paged runs kept in memory.
+    pages: IndexPages,
+}
+
+/// The page cache of every table on one memory pool. It holds no memory until a
+/// page is kept, and counts toward the indexes' share, which it gives back to
+/// any index that needs it.
+struct IndexPages {
+    cache: PageCache,
+    most: usize,
+    /// What the cache may hold, which is its limit. Locked while either changes,
+    /// so that the cache is never allowed more than is reserved.
+    reserved: ParkingMutex<MemoryReservation>,
+}
+
+impl IndexPages {
+    fn held(&self) -> usize {
+        self.reserved.lock().size()
+    }
 }
 
 /// A memory pool, and the ceilings of the tables on it.
@@ -80,13 +114,85 @@ impl IndexCeilings {
             MemoryLimit::Finite(bytes) => bytes / parts,
             MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
         };
+        let most = (share(INDEX_POOL_SHARE) / PAGE_CACHE_SHARE).min(MAX_PAGE_CACHE_BYTES);
         let ceiling = Arc::new(Self {
+            pool: Arc::downgrade(pool),
+            pages: IndexPages {
+                cache: PageCache::growing(0, most),
+                most,
+                reserved: ParkingMutex::new(
+                    MemoryConsumer::new("cayenne_index_pages").register(pool),
+                ),
+            },
             resident: Ceiling::new(share(INDEX_POOL_SHARE)),
             building: Ceiling::new(share(INDEX_BUILD_POOL_SHARE)),
             background_turn: Arc::default(),
+            pagers: ParkingMutex::new(Vec::new()),
         });
         ceilings.push((Arc::downgrade(pool), Arc::downgrade(&ceiling)));
         ceiling
+    }
+
+    /// Keeps a page that was read, with more memory for the cache when it is
+    /// nearly full and both the pool and the indexes' share have it to give.
+    fn keep_page(&self, page: &Arc<Page>) {
+        let reserved = self.pages.reserved.lock();
+        let held = reserved.size();
+        if self.pages.cache.bytes() >= held / 4 * 3 {
+            let step = PAGE_CACHE_STEP_BYTES.min(self.pages.most - held);
+            if step > 0 && self.resident.try_take(step) {
+                if reserved.try_grow(step).is_ok() {
+                    self.pages.cache.resize(held + step);
+                } else {
+                    self.resident.give_back(step);
+                }
+            }
+        }
+        drop(reserved);
+        self.pages.cache.insert(page);
+    }
+
+    /// Gives back the memory the cache no longer needs for the pages it has.
+    fn release_pages(&self) {
+        let reserved = self.pages.reserved.lock();
+        let held = reserved.size();
+        let wanted = (self.pages.cache.bytes() / 3 * 4).next_multiple_of(PAGE_CACHE_STEP_BYTES);
+        if wanted < held {
+            self.pages.cache.resize(wanted);
+            reserved.shrink(held - wanted);
+            self.resident.give_back(held - wanted);
+        }
+    }
+
+    /// How many bytes the pool, which refused `growth`, lacks for it: as far as
+    /// is known, when it has no limit or keeps some back.
+    fn pool_missing(&self, growth: usize) -> usize {
+        let known = self
+            .pool
+            .upgrade()
+            .and_then(|pool| match pool.memory_limit() {
+                MemoryLimit::Finite(limit) => {
+                    let wanted = pool.reserved().saturating_add(growth);
+                    Some(wanted.saturating_sub(limit)).filter(|missing| *missing > 0)
+                }
+                MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+            });
+        known.unwrap_or_else(|| growth.min(self.pages.held()))
+    }
+
+    /// Takes `bytes` from the page cache for an index that was refused them, and
+    /// returns whether it did: not when the cache has less, since the index would
+    /// then be refused again.
+    fn take_from_pages(&self, bytes: usize) -> bool {
+        let reserved = self.pages.reserved.lock();
+        let held = reserved.size();
+        if bytes == 0 || bytes > held {
+            return false;
+        }
+        self.pages.cache.resize(held - bytes);
+        reserved.shrink(bytes);
+        self.resident.give_back(bytes);
+        true
     }
 }
 
@@ -105,6 +211,11 @@ impl Ceiling {
                 held.checked_add(bytes).filter(|held| *held <= self.limit)
             })
             .is_ok()
+    }
+
+    /// How far past the ceiling `bytes` more would go.
+    fn missing(&self, bytes: usize) -> usize {
+        (self.held.load(Ordering::Acquire).saturating_add(bytes)).saturating_sub(self.limit)
     }
 
     fn give_back(&self, bytes: usize) {
@@ -304,6 +415,61 @@ impl CayenneMemoryAccount {
         })
     }
 
+    /// Whether the secondary indexes of this account's pool hold three quarters
+    /// of their share or more, without the pages cached for them.
+    pub(crate) fn indexes_nearly_full(&self) -> bool {
+        let ceilings = &self.index_ceilings;
+        let pages = ceilings.pages.held();
+        let held = ceilings.resident.held.load(Ordering::Acquire);
+        held.saturating_sub(pages) >= ceilings.resident.limit / 4 * 3
+    }
+
+    /// What the index builds of every table on this account's pool may hold.
+    pub(crate) fn index_build_bytes(&self) -> usize {
+        self.index_ceilings.building.limit
+    }
+
+    /// Adds an index that can page out to those [`Self::page_out_others`] asks.
+    pub(crate) fn pages_out(&self, index: &Arc<LookupIndexState>) {
+        let mut pagers = self.index_ceilings.pagers.lock();
+        pagers.retain(|pager| pager.strong_count() > 0);
+        pagers.push(Arc::downgrade(index));
+    }
+
+    /// Lets every index on this account's pool page out where it is due, after
+    /// one of them had no room: one that is not used does not look by itself.
+    pub(crate) fn page_out_others(&self) {
+        let pagers = self.index_ceilings.pagers.lock().clone();
+        if pagers.is_empty() {
+            return;
+        }
+        // The caller may hold locks of its index.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                for index in pagers.iter().filter_map(Weak::upgrade) {
+                    index.page_out_if_due();
+                }
+            });
+        }
+    }
+
+    /// The cached pages of every table on this account's pool.
+    pub(crate) fn index_pages(&self) -> &PageCache {
+        &self.index_ceilings.pages.cache
+    }
+
+    /// Keeps a page that was read in [`Self::index_pages`], as far as memory
+    /// allows.
+    pub(crate) fn keep_index_page(&self, page: &Arc<Page>) {
+        self.index_ceilings.keep_page(page);
+    }
+
+    /// Gives back the memory that [`Self::index_pages`] holds and does not need,
+    /// after a table's pages were let go of.
+    pub(crate) fn release_index_pages(&self) {
+        self.index_ceilings.release_pages();
+    }
+
     /// Working memory for building a secondary index of `table_name`, charged to
     /// `pool`, this account's pool, and to the builds' share of it
     /// ([`INDEX_BUILD_POOL_SHARE`]). It holds nothing yet.
@@ -385,9 +551,14 @@ impl IndexBuildReservation {
         if !self.ceilings.building.try_take(bytes - held) {
             return false;
         }
-        if self.reservation.try_grow(bytes - held).is_err() {
-            self.ceilings.building.give_back(bytes - held);
-            return false;
+        let growth = bytes - held;
+        if self.reservation.try_grow(growth).is_err() {
+            let missing = self.ceilings.pool_missing(growth);
+            if !self.ceilings.take_from_pages(missing) || self.reservation.try_grow(growth).is_err()
+            {
+                self.ceilings.building.give_back(growth);
+                return false;
+            }
         }
         true
     }
@@ -492,7 +663,37 @@ impl LookupIndexReservation {
         self.try_set(resident, bytes - resident, 0)
     }
 
+    /// Sets the three parts, taking memory back from cached pages when that is
+    /// what they lack.
     fn try_set(&mut self, resident: usize, overlap: usize, scratch: usize) -> bool {
+        if self.try_set_once(resident, overlap, scratch) {
+            return true;
+        }
+        let ceilings = Arc::clone(&self.account.index_ceilings);
+        let growth = resident.saturating_sub(self.resident);
+        let over = ceilings.resident.missing(growth);
+        if over > 0 {
+            if !ceilings.take_from_pages(over) {
+                return false;
+            }
+            if self.try_set_once(resident, overlap, scratch) {
+                return true;
+            }
+        }
+        if ceilings
+            .building
+            .missing(overlap.saturating_sub(self.overlap))
+            > 0
+        {
+            return false;
+        }
+        // Within both shares, so it is the pool that has no room.
+        let bytes = resident.saturating_add(overlap).saturating_add(scratch);
+        let missing = ceilings.pool_missing(bytes.saturating_sub(self.bytes));
+        ceilings.take_from_pages(missing) && self.try_set_once(resident, overlap, scratch)
+    }
+
+    fn try_set_once(&mut self, resident: usize, overlap: usize, scratch: usize) -> bool {
         let Some(scratch) = overlap.checked_add(scratch) else {
             return false;
         };
@@ -690,6 +891,75 @@ mod tests {
         fn reserved(&self) -> usize {
             self.0.reserved()
         }
+    }
+
+    fn page(at: i64) -> Arc<Page> {
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow_schema::DataType;
+        use key_index::{KeyEncoder, KeyField, tiered::PageId, tiered::RunBuilder};
+
+        let field = KeyField::new(DataType::Int64, false);
+        let encoder = KeyEncoder::new(vec![field]).expect("encoder");
+        let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(at..at + 512));
+        let mut builder = RunBuilder::new(encoder);
+        builder.add_batch("f", 0, &[keys]).expect("add");
+        let run = builder.finish().expect("finish");
+        let (paged, file) = run.write_paged(1, Vec::new()).expect("write");
+        let bytes = paged.page_bytes(PageId::Keys(0)).expect("a page");
+        let at = |offset| usize::try_from(offset).expect("fits");
+        let bytes = &file[at(bytes.start)..at(bytes.end)];
+        Arc::new(paged.decode_page(PageId::Keys(0), bytes).expect("intact"))
+    }
+
+    /// Two tables on one pool share its cached pages, which count toward the
+    /// indexes' share and give way to an index of either table.
+    #[test]
+    fn cached_pages_give_way_to_indexes() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let a = Arc::new(CayenneMemoryAccount::new("a", &pool));
+        let b = Arc::new(CayenneMemoryAccount::new("b", &pool));
+        assert_eq!(pool.reserved(), 0, "nothing until a page is kept");
+        for at in 0..200 {
+            a.keep_index_page(&page(at));
+            assert!(b.index_pages().bytes() <= pool.reserved());
+        }
+        let most = (1 << 19) / PAGE_CACHE_SHARE;
+        assert_eq!(pool.reserved(), most, "a pool smaller than one step");
+        assert!(a.index_pages().bytes() > most / 2);
+
+        let held = b.try_reserve_lookup_index((1 << 19) - most / 2);
+        assert!(held.is_some(), "half of the pages' memory is enough");
+        assert_eq!(pool.reserved(), 1 << 19);
+        assert!(a.index_pages().bytes() <= most / 2);
+        assert!(a.try_reserve_lookup_index(1 << 19).is_none());
+        assert_eq!(
+            pool.reserved(),
+            1 << 19,
+            "the rest is kept: it is not enough"
+        );
+    }
+
+    /// Memory that queries took is made up for by cached pages too, and a full
+    /// pool keeps none.
+    #[test]
+    fn cached_pages_give_way_when_the_pool_is_full() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let account = Arc::new(CayenneMemoryAccount::new("a", &pool));
+        let queries = MemoryConsumer::new("queries").register(&pool);
+        queries.grow(1 << 20);
+        account.keep_index_page(&page(0));
+        assert_eq!(account.index_pages().bytes(), 0);
+        queries.shrink(1 << 18);
+        account.keep_index_page(&page(0));
+        assert!(account.index_pages().bytes() > 0);
+        queries.grow((1 << 20) - pool.reserved());
+
+        let index = account.try_reserve_lookup_index(1 << 10);
+        assert!(index.is_some());
+        assert_eq!(pool.reserved(), 1 << 20);
+        drop(index);
+        drop(account);
+        assert_eq!(pool.reserved(), queries.size(), "all of it given back");
     }
 
     /// Tables on one pool share the ceiling, whichever of them holds the bytes;
