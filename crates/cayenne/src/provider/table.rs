@@ -20319,6 +20319,10 @@ impl CayenneTableProvider {
         };
         let table = super::lookup_index::PersistedTable {
             catalog: Arc::clone(&self.catalog),
+            store_url: self.dataset_storage.as_ref().map_or_else(
+                || url.object_store().as_str().trim_end_matches('/').into(),
+                |storage| storage.recorded_authority().trim_end_matches('/').into(),
+            ),
             table_id: self.table_metadata.table_id.clone(),
             in_flight: Arc::clone(&self.uncommitted_files),
             writes: self.table_writes.clone(),

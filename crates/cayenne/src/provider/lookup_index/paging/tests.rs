@@ -21,6 +21,7 @@ use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use futures::{FutureExt, TryStreamExt};
 use object_store::local::LocalFileSystem;
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use vortex_datafusion::VortexWriteObserver;
 
 use super::super::{FileSetVersion, KeySpec, PersistedTable};
@@ -132,7 +133,14 @@ impl Fixture {
         )
         .expect("indexable")
         .expect("state");
+        let in_store = location.split_inclusive('/').take(3).collect::<String>();
+        let store_url = if location.starts_with("cayenne://") {
+            "file:"
+        } else {
+            in_store.trim_end_matches('/')
+        };
         let table = PersistedTable {
+            store_url: store_url.into(),
             catalog: Arc::clone(catalog) as Arc<dyn MetadataCatalog>,
             table_id: table_id.to_string(),
             in_flight: Arc::default(),
@@ -272,6 +280,20 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the syncs did not finish");
+    }
+
+    /// Waits for the background merging and paging, and for the syncs after it.
+    async fn settled(&self) {
+        let idle = |fixture: &Self| !fixture.state.merging.load(Ordering::Acquire);
+        assert!(self.until(idle).await);
+        self.synced().await;
+    }
+
+    /// The name of each registered run.
+    async fn names(&self) -> HashSet<String> {
+        let registered = self.catalog.list_index_runs(&self.table_id).await;
+        let registered = registered.expect("list");
+        registered.into_iter().map(|run| run.run_name).collect()
     }
 
     /// The extension of each registered run, and of each stored one.
@@ -834,4 +856,105 @@ async fn a_run_refused_at_open_goes_with_its_files() {
         registered = fixture.runs().await.0;
     }
     panic!("runs of files that are gone stay registered: {registered:?}");
+}
+
+/// A run that memory was refused to at open goes with its files even when no
+/// other run leaves with them and nothing else is left to sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_run_that_leaves_alone_is_unregistered() {
+    let name = "refused_alone";
+    let mut fixture = Fixture::large(name, 4).await;
+    let run = fixture.state.run_bytes() / fixture.large_runs();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL));
+    let account = Arc::new(CayenneMemoryAccount::new("others", &pool));
+    let mut others = account.try_reserve_lookup_index(0).expect("nothing");
+    while others.try_resize(others.bytes() + (64 << 10)) {}
+    assert!(others.try_resize(others.bytes() - run * 3 / 2));
+    let (files, catalog) = (&fixture.files, &fixture.catalog);
+    fixture.state = Fixture::open(name, files, &pool, catalog, &fixture.table_id).await;
+    fixture.reconcile(1, &FILES);
+    fixture.settled().await;
+    let (names, refused): (HashSet<String>, HashSet<String>) =
+        (fixture.persisted().refused.lock().iter())
+            .map(|((_, name), files)| (name.clone(), files.iter().cloned()))
+            .fold(Default::default(), |(mut names, mut all), (name, files)| {
+                names.insert(name);
+                all.extend(files);
+                (names, all)
+            });
+    let live: Vec<&str> = (FILES.iter().copied())
+        .filter(|file| !refused.contains(super::file_name(file)))
+        .collect();
+    assert!(!refused.is_empty() && !live.is_empty());
+    let mut kept = fixture.names().await;
+    assert!(names.is_subset(&kept));
+    kept.retain(|name| !names.contains(name));
+    fixture.reconcile(2, &live);
+    fixture.settled().await;
+    assert_eq!(fixture.names().await, kept);
+    assert_eq!(fixture.runs().await.1.len(), kept.len());
+}
+
+/// A file stays for a reader of it when a provider that reaches the same store
+/// under another URL removes its run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_removed_through_another_url_stays_for_its_reader() {
+    let name = "another_url";
+    let fixture = Fixture::paged(name).await;
+    let location = format!("cayenne://table{}/", fixture.files.display());
+    let store = Arc::new(LocalFileSystem::new());
+    let (pool, catalog, id) = (&fixture.pool, &fixture.catalog, &fixture.table_id);
+    let other = Fixture::open_at(name, &location, store, pool, catalog, id).await;
+    let persisted = other.persisted_runs.get().expect("persisted");
+    let dir = paged_dir(&other.shapes.load()[0].persisted_dir());
+    let view = fixture.state.published();
+    let files: Vec<_> = (fixture.paged_runs().iter())
+        .map(|run| PagedRunFile::of(run).expect("a file").name().to_string())
+        .collect();
+    for file in &files {
+        persisted.remove(&dir, file).await.expect("remove");
+    }
+    assert!(fixture.names().await.is_empty());
+    assert_eq!(fixture.lookup_in(&view, "s1").await, (vec![1], true));
+}
+
+/// A writer that fails keeps what it reserved until the parts it handed on are
+/// stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_writer_stays_charged_for_parts_still_being_stored() {
+    let fixture = Fixture::new("failed_writer").await;
+    let store = Arc::new(ThrottledStore::new(
+        object_store::memory::InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let location = format!("s3://bucket{}/", fixture.files.display());
+    let (pool, catalog) = (&fixture.pool, &fixture.catalog);
+    let slow = Arc::clone(&store) as Arc<dyn ObjectStore>;
+    let state = Fixture::open_at("slow", &location, slow, pool, catalog, "slow").await;
+    let persisted = Arc::clone(state.persisted_runs.get().expect("persisted"));
+    store.config_mut(|config| config.wait_put_per_call = Duration::from_secs(600));
+    let shape = Arc::clone(&state.shapes.load()[0]);
+    let before = pool.reserved();
+    let (failed, writer_failed) = tokio::sync::oneshot::channel();
+    let writing = state.write_paged_run(&persisted, &shape, 64 << 10, 0, move |mut out| {
+        let part = out.part;
+        out.write_all(&vec![0; part]).expect("hands on a part");
+        drop(out);
+        let _ = failed.send(part);
+        Err("the source cannot be read".to_string())
+    });
+    let charged = async {
+        let part = writer_failed.await.expect("the writer ran");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (part, pool.reserved())
+    };
+    let (part, during) = tokio::select! {
+        _ = writing => panic!("the part is still being stored"),
+        charged = charged => charged,
+    };
+    assert!(
+        during >= before + part,
+        "{during} bytes were reserved, {before} before"
+    );
+    assert_eq!(pool.reserved(), before);
 }

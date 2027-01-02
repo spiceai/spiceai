@@ -493,24 +493,26 @@ impl LookupIndexState {
         let name = format!("{:032x}.prun", uuid::Uuid::now_v7().as_u128());
         let path = persisted.path(&paged_dir(&shape.persisted_dir()), &name);
         let (parts, received) = tokio::sync::mpsc::channel(1);
+        // Held here until the last parts are stored, and by the writer for as
+        // long as it writes, even when the caller is gone.
+        let working = Arc::new(working);
+        let writer_working = Arc::clone(&working);
         let writing = tokio::task::spawn_blocking(move || {
-            // Held for as long as this writes, even when the caller is gone,
-            // and until the last parts are stored.
-            let working = working;
+            let _working = writer_working;
             let (run, out) = write(PartWriter {
                 parts,
                 part,
                 filling: Vec::with_capacity(part),
             })?;
             out.finish().map_err(|error| error.to_string())?;
-            Ok::<_, String>((run, working))
+            Ok::<_, String>(run)
         });
         let stored = store_parts(persisted.store.as_ref(), &path, received).await;
         let written = writing.await.map_err(|error| error.to_string());
+        drop(working);
         let opened = async {
             let size = stored.map_err(|error| format!("write {path}: {error}"))?;
-            let (written, working) = written??;
-            drop(working);
+            let written = written??;
             let (mut run, held) = persisted
                 .open_paged(&path, size, shape.persisted_key(), &self.account, true)
                 .await
@@ -527,7 +529,7 @@ impl LookupIndexState {
         }
         .await;
         if opened.is_err() {
-            PagedRunFile::delete(&persisted.store, &path).await;
+            PagedRunFile::delete(&persisted.store, &persisted.store_url, &path).await;
         }
         opened
     }
@@ -596,7 +598,7 @@ impl LookupIndexState {
         }
         .await;
         if !matches!(swapped, Ok(true)) {
-            PagedRunFile::delete(&persisted.store, &path).await;
+            PagedRunFile::delete(&persisted.store, &persisted.store_url, &path).await;
         }
         swapped
     }
@@ -845,13 +847,16 @@ async fn store_parts(
 
 impl PersistedRuns {
     /// Leaves the files that are not in `live` out of what the runs that memory
-    /// was refused to are kept for.
-    pub(super) fn forget_refused_files(&self, live: impl Fn(&str) -> bool) {
+    /// was refused to are kept for. Returns whether there were any.
+    pub(super) fn forget_refused_files(&self, live: impl Fn(&str) -> bool) -> bool {
+        let mut left = false;
         for files in self.refused.lock().values_mut() {
             if !files.iter().all(|file| live(file)) {
                 *files = files.iter().filter(|file| live(file)).cloned().collect();
+                left = true;
             }
         }
+        left
     }
 
     /// Removes what an upload that a stopped process did not finish left in the
@@ -937,7 +942,7 @@ impl PersistedRuns {
         if !reserve(&mut held, run.heap_bytes() + run.files().len() * 2, 0) {
             return Err(PersistedReadError::BudgetRefused);
         }
-        let file = PagedRunFile::open(&self.store, path, run.id(), account);
+        let file = PagedRunFile::open(&self.store, &self.store_url, path, run.id(), account);
         Ok((run.with_attached(file), held))
     }
 

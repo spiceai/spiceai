@@ -75,27 +75,31 @@ struct OpenFile {
     unwanted: AtomicBool,
 }
 
-type OpenFiles = Mutex<HashMap<Path, Weak<OpenFile>>>;
+/// The URL of a store and a path in it.
+type Location = (Arc<str>, Path);
 
-/// The files open in this process, by path. A paged run's name is never used
-/// twice, so one path is one file whichever store object it is reached by.
+type OpenFiles = Mutex<HashMap<Location, Weak<OpenFile>>>;
+
+/// The files open in this process, by location: one file, whichever store
+/// object it is reached by.
 fn open_files() -> &'static OpenFiles {
     static OPEN: OnceLock<OpenFiles> = OnceLock::new();
     OPEN.get_or_init(Mutex::default)
 }
 
 impl PagedRunFile {
-    /// The file at `path`, to attach to the run with id `run` opened from it,
-    /// whose pages are cached through `account`.
+    /// The file at `path` of `store`, whose URL is `url`, to attach to the run
+    /// with id `run` opened from it, whose pages are cached through `account`.
     pub(crate) fn open(
         store: &Arc<dyn ObjectStore>,
+        url: &Arc<str>,
         path: &Path,
         run: u64,
         account: &Arc<CayenneMemoryAccount>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store: Arc::clone(store),
-            open: OpenFile::share(store, path),
+            open: OpenFile::share(store, url, path),
             run,
             account: Arc::clone(account),
         })
@@ -130,12 +134,13 @@ impl PagedRunFile {
         self.path().filename().unwrap_or_default()
     }
 
-    /// Deletes the file at `path`, whose run is not registered, now or when its
-    /// last reader in this process is done.
-    pub(crate) async fn delete(store: &Arc<dyn ObjectStore>, path: &Path) {
+    /// Deletes the file at `path` of `store`, whose URL is `url` and whose run is
+    /// not registered, now or when its last reader in this process is done.
+    pub(crate) async fn delete(store: &Arc<dyn ObjectStore>, url: &Arc<str>, path: &Path) {
         let open = {
             let open = open_files().lock();
-            let file = open.get(path).and_then(Weak::upgrade);
+            let location = (Arc::clone(url), path.clone());
+            let file = open.get(&location).and_then(Weak::upgrade);
             if let Some(file) = &file {
                 file.unwanted.store(true, Ordering::Release);
             }
@@ -149,9 +154,10 @@ impl PagedRunFile {
 }
 
 impl OpenFile {
-    fn share(store: &Arc<dyn ObjectStore>, path: &Path) -> Arc<Self> {
+    fn share(store: &Arc<dyn ObjectStore>, url: &Arc<str>, path: &Path) -> Arc<Self> {
+        let location = (Arc::clone(url), path.clone());
         let mut open = open_files().lock();
-        if let Some(file) = open.get(path).and_then(Weak::upgrade) {
+        if let Some(file) = open.get(&location).and_then(Weak::upgrade) {
             // Registered again, by a snapshot restored over it.
             file.unwanted.store(false, Ordering::Release);
             return file;
@@ -162,7 +168,7 @@ impl OpenFile {
             path: path.clone(),
             unwanted: AtomicBool::new(false),
         });
-        open.insert(path.clone(), Arc::downgrade(&file));
+        open.insert(location, Arc::downgrade(&file));
         file
     }
 }
@@ -222,7 +228,10 @@ pub(crate) async fn load_pages(
         let needed;
         (needed, pages) = {
             let (view, keys) = (view.clone(), Arc::clone(keys));
+            let charged = Arc::clone(held);
             off_workers(keys.len() > INLINE_KEYS, move || {
+                // Kept until this is done, even when the lookup is cancelled.
+                let _charged = charged;
                 let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
                 (view.needed_pages(&keys, &pages), pages)
             })
@@ -367,6 +376,10 @@ mod tests {
 
     const INDEX: u128 = 7;
 
+    fn url(bucket: &str) -> Arc<str> {
+        format!("s3://{bucket}/").into()
+    }
+
     fn encoder() -> KeyEncoder {
         KeyEncoder::new(vec![KeyField::new(DataType::Int64, false)]).expect("encoder")
     }
@@ -405,7 +418,7 @@ mod tests {
             store.put(&path, bytes.into()).await.expect("put");
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
             let account = Arc::new(CayenneMemoryAccount::new(name, &pool));
-            let file = PagedRunFile::open(&store, &path, paged.id(), &account);
+            let file = PagedRunFile::open(&store, &url("fixture"), &path, paged.id(), &account);
             let paged = paged.with_attached(file);
             let index = TieredIndex::new(encoder());
             index.publish_paged(vec![paged], &HashSet::from(["f"]));
@@ -541,9 +554,15 @@ mod tests {
     #[tokio::test]
     async fn a_deleted_file_stays_until_its_last_reader_is_done() {
         let fixture = Fixture::new("shared.prun").await;
-        let reopened = PagedRunFile::open(&fixture.store, &fixture.path, 0, &fixture.account);
+        let reopened = PagedRunFile::open(
+            &fixture.store,
+            &url("fixture"),
+            &fixture.path,
+            0,
+            &fixture.account,
+        );
         let view = fixture.index.view();
-        PagedRunFile::delete(&fixture.store, &fixture.path).await;
+        PagedRunFile::delete(&fixture.store, &url("fixture"), &fixture.path).await;
         fixture.index.reconcile(&HashSet::new());
         drop(reopened);
         assert!(fixture.stored().await);
@@ -559,7 +578,72 @@ mod tests {
         let fixture = Fixture::new("kept.prun").await;
         fixture.index.reconcile(&HashSet::new());
         assert!(fixture.stored().await);
-        PagedRunFile::delete(&fixture.store, &fixture.path).await;
+        PagedRunFile::delete(&fixture.store, &url("fixture"), &fixture.path).await;
         assert!(!fixture.stored().await);
+    }
+
+    /// Deleting a file leaves the one at the same path of another store alone.
+    #[tokio::test]
+    async fn a_file_is_deleted_from_its_own_store_only() {
+        let kept = Fixture::new("same_path.prun").await;
+        let other: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        other.put(&kept.path, "run".into()).await.expect("put");
+        PagedRunFile::delete(&other, &url("other"), &kept.path).await;
+        kept.index.reconcile(&HashSet::new());
+        assert!(kept.stored().await);
+        other.head(&kept.path).await.expect_err("deleted");
+    }
+
+    /// A lookup cancelled while the key pages of many keys are being found stays
+    /// charged for the filter pages until that is done.
+    #[test]
+    fn a_cancelled_lookup_stays_charged_while_its_pages_are_found() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let fixture = Fixture::new("cancelled").await;
+            let keys = Arc::new((0..=64).map(encoded).collect::<Vec<_>>());
+            assert!(keys.len() > INLINE_KEYS);
+            let held = Arc::new(MemoryConsumer::new("lookup").register(&fixture.pool));
+            let charged = Arc::downgrade(&held);
+            let view = fixture.index.view();
+            let mut load = Box::pin(load_pages(
+                &fixture.account,
+                &view,
+                &keys,
+                &held,
+                usize::MAX,
+            ));
+            // The only thread runs, in this order: a wait, the search for the
+            // filter pages, another wait, the search for the key pages.
+            let wait = || {
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let blocking = tokio::task::spawn_blocking(move || released.recv());
+                (release, blocking)
+            };
+            let (first, _) = wait();
+            assert!(futures::poll!(load.as_mut()).is_pending());
+            let (release, blocking) = wait();
+            first.send(()).expect("release");
+            let searching = || held.size() > 0 && Arc::strong_count(&held) == 2;
+            for _ in 0..1000 {
+                if searching() {
+                    break;
+                }
+                let waited = tokio::time::timeout(std::time::Duration::from_millis(10), &mut load);
+                waited.await.expect_err("waits for the thread");
+            }
+            assert!(searching());
+            drop(load);
+            drop(held);
+            assert!(charged.upgrade().is_some_and(|held| held.size() > 0));
+            release.send(()).expect("release");
+            let _ = blocking.await.expect("join");
+            tokio::task::spawn_blocking(|| ()).await.expect("join");
+            assert!(charged.upgrade().is_none());
+        });
     }
 }
