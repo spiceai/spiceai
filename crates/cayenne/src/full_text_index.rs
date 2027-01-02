@@ -706,9 +706,17 @@ impl EarlyRuns {
 /// publication can encode them again.
 pub(crate) fn encode_observed(
     files: &[(String, Arc<ObservedFile>)],
-    pool: &Arc<dyn MemoryPool>,
+    memory: MemoryReservation,
 ) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
-    let builders = files
+    let builders = observed_builders(files)?;
+    let run = cayenne_text_search::encode_files(builders).map_err(|error| error.to_string())?;
+    Ok((run, memory))
+}
+
+fn observed_builders(
+    files: &[(String, Arc<ObservedFile>)],
+) -> Result<Vec<(&str, &FileBuilder)>, FullTextError> {
+    files
         .iter()
         .map(|(name, file)| match &file.content {
             ObservedContent::Rows { builder, .. } => Ok((name.as_str(), builder)),
@@ -716,8 +724,35 @@ pub(crate) fn encode_observed(
                 "Full-text rows of '{name}' are in their own run already"
             )),
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    encode_builders(builders, pool)
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(Into::into)
+}
+
+/// Reserve the encoded form of a group while its analyzed rows still occupy the pool.
+/// The reservation moves through encoding and is released only after upload.
+pub(crate) fn reserve_observed(
+    files: &[(String, Arc<ObservedFile>)],
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<MemoryReservation, FullTextError> {
+    let builders = observed_builders(files)?;
+    let bytes = estimated_run_bytes(builders.iter().map(|(_, builder)| *builder))?;
+    let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
+    memory
+        .try_grow(bytes)
+        .map_err(|error| FullTextError::from_reservation(&error))?;
+    Ok(memory)
+}
+
+fn estimated_run_bytes<'a>(
+    builders: impl IntoIterator<Item = &'a FileBuilder>,
+) -> Result<usize, FullTextError> {
+    builders.into_iter().try_fold(0_usize, |bytes, builder| {
+        bytes.checked_add(builder.approx_bytes()).ok_or_else(|| {
+            FullTextError::OutOfMemory(
+                "Full-text run memory estimate exceeds addressable memory".to_owned(),
+            )
+        })
+    })
 }
 
 /// Analyze and encode unpublished batches with the writer's analyzer
@@ -750,13 +785,9 @@ fn encode_builders<'a>(
     let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
     // The encoded run is about the size of its builders.
     memory
-        .try_grow(
-            files
-                .clone()
-                .into_iter()
-                .map(|(_, builder)| builder.approx_bytes())
-                .sum(),
-        )
+        .try_grow(estimated_run_bytes(
+            files.clone().into_iter().map(|(_, builder)| builder),
+        )?)
         .map_err(|error| FullTextError::from_reservation(&error))?;
     let run = cayenne_text_search::encode_files(files).map_err(|error| error.to_string())?;
     Ok((run, memory))
@@ -846,6 +877,29 @@ pub fn object_path(table_root: &Path, record: &IndexRunRecord) -> Path {
 /// Whether a metastore row belongs to the reserved full-text index namespace.
 pub(crate) fn owns_index_key(key: &str) -> bool {
     key.starts_with("fts-")
+}
+
+#[cfg(test)]
+pub(crate) fn observed_rows_for_test(
+    config: &FullTextWrite,
+    pool: &Arc<dyn MemoryPool>,
+    rows: &[&str],
+) -> Result<(Arc<ObservedFile>, usize), FullTextError> {
+    let mut pending = PendingFile::new(pool);
+    let column: ArrayRef = Arc::new(StringArray::from(rows.to_vec()));
+    pending.analyze(config, &column)?;
+    let bytes = pending.builder.approx_bytes();
+    let rows = pending.builder.row_count();
+    Ok((
+        Arc::new(ObservedFile {
+            rows,
+            content: ObservedContent::Rows {
+                builder: pending.builder,
+                _memory: pending.memory,
+            },
+        }),
+        bytes,
+    ))
 }
 
 #[cfg(test)]

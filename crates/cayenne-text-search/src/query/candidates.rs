@@ -63,17 +63,32 @@ pub(super) fn possible_prefix_phrase(
     has_all(file, row, &prefix.terms) && file.in_expansion(row, prefix.suffixes)
 }
 
-// Note the positions block that holds one term's posting for this row.
-fn need_positions(
-    needed: &mut BTreeSet<(usize, usize)>,
+/// Calls `visit` with each term whose positions decide or count a phrase in `row`.
+fn for_each_phrase_term(
     file: &FilePostings,
+    plan: &Plan,
     row: u64,
-    term: usize,
+    mut visit: impl FnMut(usize) -> Result<()>,
 ) -> Result<()> {
-    let posting = file.posting(row, term).context(InvalidSnapshotSnafu {
-        reason: "missing candidate posting",
-    })?;
-    needed.insert((term, posting.positions.block()));
+    for phrase in &plan.phrases {
+        if possible_phrase(file, row, phrase) {
+            for &(term, _) in &phrase.terms {
+                visit(term)?;
+            }
+        }
+    }
+    for (id, prefix) in plan.prefix_phrases.iter().enumerate() {
+        if possible_prefix_phrase(file, row, plan, id) {
+            for &(term, _) in &prefix.terms {
+                visit(term)?;
+            }
+            for &term in &plan.expansions[prefix.suffixes].terms {
+                if file.posting(row, term).is_some() {
+                    visit(term)?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -85,9 +100,6 @@ pub(super) enum PhraseCounts {
     /// Only whether there is one, which matching needs: the check stops at the first.
     First,
 }
-
-// Bound the number of candidate rows held while reading positions and lengths.
-pub(super) const ROW_BATCH_SIZE: usize = 128;
 
 pub(super) async fn find_candidates(
     store: &dyn ObjectStore,
@@ -134,34 +146,23 @@ pub(super) async fn find_candidates(
                 cutoff = None;
             }
         }
-        for phrase in &plan.phrases {
-            if possible_phrase(file, row, phrase) {
-                for &(term, _) in &phrase.terms {
-                    need_positions(&mut needed, file, row, term)?;
-                }
-            }
-        }
-        for (id, prefix) in plan.prefix_phrases.iter().enumerate() {
-            if possible_prefix_phrase(file, row, plan, id) {
-                for &(term, _) in &prefix.terms {
-                    need_positions(&mut needed, file, row, term)?;
-                }
-                for &term in &plan.expansions[prefix.suffixes].terms {
-                    if file.posting(row, term).is_some() {
-                        need_positions(&mut needed, file, row, term)?;
-                    }
-                }
-            }
-        }
+        for_each_phrase_term(file, plan, row, |term| {
+            let posting = file.posting(row, term).context(InvalidSnapshotSnafu {
+                reason: "missing candidate posting",
+            })?;
+            needed.insert((term, posting.positions.block()));
+            Ok(())
+        })?;
         hits.push(hit);
     }
     if plan.phrases.is_empty() && plan.prefix_phrases.is_empty() {
         return Ok(hits);
     }
-    let positions = file.positions(store, path, &needed).await?;
+    let mut positions = file.positions(store, path, &needed).await?;
     let mut matched = Vec::new();
     for mut hit in hits {
         tokio::task::consume_budget().await;
+        for_each_phrase_term(file, plan, hit.row, |term| positions.decode(hit.row, term))?;
         for phrase in &plan.phrases {
             hit.phrases
                 .push(phrase_count(file, hit.row, phrase, &positions, counts).await?);

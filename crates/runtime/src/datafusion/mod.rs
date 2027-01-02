@@ -2510,9 +2510,12 @@ impl DataFusion {
                             false,
                         )
                         .await?;
+                    // A file acceleration is only swapped for a prepared table that reopens the
+                    // same committed state, as after a change of writer.
                     if let Some(recovery) = &recovery {
-                        ready_after_replay =
-                            self.replay_ingest_log(&dataset_table_ref, recovery).await?;
+                        ready_after_replay = self
+                            .replay_ingest_log(&dataset_table_ref, recovery, true)
+                            .await?;
                     }
                     notifier
                 } else if let Some(sink) = source.as_any().downcast_ref::<SinkConnector>()
@@ -2573,8 +2576,9 @@ impl DataFusion {
                         )
                         .await?;
                     if let Some(recovery) = &recovery {
-                        ready_after_replay =
-                            self.replay_ingest_log(&dataset_table_ref, recovery).await?;
+                        ready_after_replay = self
+                            .replay_ingest_log(&dataset_table_ref, recovery, false)
+                            .await?;
                     }
                     notifier
                 }
@@ -2805,6 +2809,7 @@ impl DataFusion {
         &self,
         table: &TableReference,
         recovery: &status::DatasetRecovery<'_>,
+        writer_changed: bool,
     ) -> Result<bool> {
         // A planner may have copied the old provider before publication
         // and still be preparing its cache entry. Advance the generation
@@ -2821,7 +2826,7 @@ impl DataFusion {
                     "Cannot replay the ingest log of dataset '{table}' without its runtime"
                 )),
             })?;
-        let replay = crate::otlp_staging::replay_ingest_log(&df, table)
+        let replay = crate::otlp_staging::replay_ingest_log(&df, table, writer_changed)
             .await
             .map_err(|cause| Error::UnableToRegisterTableToDataFusion {
                 source: DataFusionError::Execution(cause),
@@ -3811,8 +3816,8 @@ impl DataFusion {
             );
         }
 
-        let sink_connector =
-            Arc::new(SinkConnector::new(schema).storing(stores)) as Arc<dyn DataConnector>;
+        let sink_connector = Arc::new(SinkConnector::from_first_write(schema).storing(stores))
+            as Arc<dyn DataConnector>;
         let context = RuntimeConnectorContext::for_dataset(&dataset);
         let read_provider = sink_connector
             .read_provider(&context, &dataset)
@@ -6040,6 +6045,13 @@ impl DataFusion {
         {
             accelerated_table_builder.disable_federation();
         }
+
+        accelerated_table_builder.schema_from_write(
+            source
+                .as_any()
+                .downcast_ref::<SinkConnector>()
+                .is_some_and(SinkConnector::is_from_first_write),
+        );
 
         if let Some(semaphore) = &self.acceleration_refresh_semaphore {
             accelerated_table_builder.refresh_semaphore(Arc::clone(semaphore));

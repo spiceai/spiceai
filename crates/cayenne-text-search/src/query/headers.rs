@@ -27,10 +27,11 @@ use std::sync::Arc;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use snafu::{OptionExt, ResultExt};
+use tokio::sync::OnceCell;
 
 use super::{
-    FormatSnafu, OverflowSnafu, Result, RunObject, TextSearchConfig, read_prefix, read_range,
-    read_ranges,
+    FormatSnafu, OverflowSnafu, Result, RunObject, TextSearchConfig, invalid_payload, read_prefix,
+    read_range, read_ranges, row_length_ranges,
 };
 use crate::{DictionaryIndex, Header, PREFIX_BYTES, PostingList, RunHeader};
 
@@ -204,6 +205,7 @@ impl RunIndex {
                 name: file.name.into(),
                 row_count: file.row_count,
                 row_lengths_bytes: file.row_lengths_bytes,
+                field_bytes: OnceCell::new(),
             })
             .collect::<Vec<_>>();
         let memory_bytes = size_of::<Self>()
@@ -226,6 +228,10 @@ impl RunIndex {
     }
 }
 
+/// Up to this many separate ranges, the lengths of deleted rows are read on their own. Past it,
+/// one read of every length is cheaper.
+const MAX_DELETED_RANGES: usize = 1_024;
+
 /// One physical file that a run indexes.
 pub struct RunFile {
     /// Table-relative data file path.
@@ -234,6 +240,74 @@ pub struct RunFile {
     pub row_count: u64,
     /// Byte range of the file's row lengths in the run object.
     pub row_lengths_bytes: Range<u64>,
+    /// Sum of the file's row lengths, kept once read.
+    field_bytes: OnceCell<u64>,
+}
+
+impl RunFile {
+    /// The UTF-8 bytes of the indexed column over the file's rows, without `deleted_rows`.
+    /// `path` is the run's object.
+    ///
+    /// Reads every row length the first time, once for all concurrent callers. Otherwise it reads
+    /// only the lengths of the deleted rows, unless these are too scattered.
+    ///
+    /// # Errors
+    /// Returns an error if the store read fails, a deleted row is outside the file, or the
+    /// lengths overflow.
+    pub async fn live_field_bytes(
+        &self,
+        store: &dyn ObjectStore,
+        path: &Path,
+        deleted_rows: &[u64],
+    ) -> Result<u64> {
+        if deleted_rows
+            .last()
+            .is_some_and(|&row| row >= self.row_count)
+        {
+            return Err(invalid_payload("deleted row outside its file"));
+        }
+        let total = *self
+            .field_bytes
+            .get_or_try_init(async || {
+                sum_lengths(&read_range(store, path, self.row_lengths_bytes.clone()).await?)
+            })
+            .await?;
+        let scattered = deleted_rows
+            .windows(2)
+            .filter(|pair| pair[1] != pair[0] + 1)
+            .nth(MAX_DELETED_RANGES - 1)
+            .is_some();
+        let deleted = if scattered {
+            let bytes = read_range(store, path, self.row_lengths_bytes.clone()).await?;
+            let lengths = bytes.as_chunks::<{ size_of::<u64>() }>().0;
+            deleted_rows.iter().try_fold(0_u64, |sum, &row| {
+                let length = lengths.get(usize::try_from(row).ok()?)?;
+                sum.checked_add(u64::from_le_bytes(*length))
+            })
+        } else {
+            let ranges =
+                row_length_ranges(self.row_lengths_bytes.start, deleted_rows.iter().copied());
+            let mut sum = Some(0_u64);
+            for lengths in read_ranges(store, path, &ranges).await? {
+                let lengths = sum_lengths(&lengths)?;
+                sum = sum.and_then(|sum| sum.checked_add(lengths));
+            }
+            sum
+        }
+        .context(OverflowSnafu)?;
+        total.checked_sub(deleted).context(OverflowSnafu)
+    }
+}
+
+fn sum_lengths(bytes: &[u8]) -> Result<u64> {
+    bytes
+        .as_chunks::<{ size_of::<u64>() }>()
+        .0
+        .iter()
+        .try_fold(0_u64, |sum, word| {
+            sum.checked_add(u64::from_le_bytes(*word))
+        })
+        .context(OverflowSnafu)
 }
 
 pub(super) struct RunTerm {
