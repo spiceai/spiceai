@@ -21,7 +21,8 @@ use crate::chat::{
 use crate::streaming_utils::create_stream_response_with_timestamp;
 
 use super::{
-    Chat, Error as ChatError, FailedToRunModelSnafu, Result, TokenLimits, nsql::SqlGeneration,
+    ApiErrorKind, Chat, Error as ChatError, FailedToRunModelSnafu, Result, TokenLimits,
+    nsql::SqlGeneration,
 };
 use async_openai::{
     error::{ApiError, OpenAIError},
@@ -1004,7 +1005,8 @@ impl MistralLlama {
                 param: None,
                 code: None,
             })),
-            MistralResponse::InternalError(e) | MistralResponse::ValidationError(e) => {
+            MistralResponse::ValidationError(e) => Err(refused(&e.to_string())),
+            MistralResponse::InternalError(e) => {
                 tracing::error!("Internal mistral.rs error: {e}",);
                 Err(OpenAIError::ApiError(ApiError {
                     message: e.to_string(),
@@ -1159,6 +1161,37 @@ impl Chat for MistralLlama {
     }
 }
 
+/// How mistral.rs starts its refusal of a prompt longer than the model's context.
+const PROMPT_TOO_LONG: &str = "Prompt sequence length is greater than ";
+
+/// How mistral.rs starts its refusal of every request to a model that cannot chat.
+const CANNOT_CHAT: [&str; 2] = [
+    "Received messages for a model which does not have a chat template",
+    "Received a request incompatible for this model's category",
+];
+
+/// The error of a request mistral.rs refuses: an invalid request, unless the model refuses every
+/// request. Its advice for a prompt that is too long names a setting Spice does not have.
+fn refused(message: &str) -> OpenAIError {
+    let request_at_fault = !CANNOT_CHAT.iter().any(|start| message.starts_with(start));
+    let limit = message
+        .strip_prefix(PROMPT_TOO_LONG)
+        .and_then(|rest| rest.split(',').next());
+    OpenAIError::ApiError(ApiError {
+        message: limit.map_or_else(
+            || message.to_string(),
+            |limit| {
+                format!(
+                    "the prompt is longer than the {limit} tokens the model's context holds. Shorten the conversation, or use a model with a longer context."
+                )
+            },
+        ),
+        r#type: request_at_fault.then(|| ApiErrorKind::InvalidRequest.error_type().to_string()),
+        param: None,
+        code: None,
+    })
+}
+
 fn stream_from_response(
     mut rcv: Receiver<MistralResponse>,
 ) -> Pin<Box<dyn Stream<Item = Result<CreateChatCompletionStreamResponse, OpenAIError>> + Send>> {
@@ -1177,7 +1210,10 @@ fn stream_from_response(
                         code: None,
                     }));
                 },
-                MistralResponse::InternalError(err_msg) | MistralResponse::ValidationError(err_msg) => {
+                MistralResponse::ValidationError(err_msg) => {
+                    yield Err(refused(&err_msg.to_string()));
+                },
+                MistralResponse::InternalError(err_msg) => {
                     yield Err(OpenAIError::ApiError(ApiError {
                         message: err_msg.to_string(),
                         r#type: None,

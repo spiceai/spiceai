@@ -10,6 +10,7 @@ description: >
   and tool run to its request's `ai_chat` task. A first start downloads the
   model, at a pinned revision, into a Hugging Face cache in the instance's
   directory; the second loads the downloaded file by its path. The model runs at temperature 0 with reasoning off.
+  A prompt longer than the model's context is refused with HTTP 400.
 
 sources:
   lake: { kind: files }
@@ -53,6 +54,9 @@ steps:
             - from: file:${instance.dir}/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf
               name: qwen3
               params: { tools: auto }
+            - from: file:${instance.dir}/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf
+              name: short
+              params: { context_length: 256 }
   - http: { path: /v1/models }
     expect: { status: 200, body-matches: '"id":"qwen3"[^{]*"owned_by":"file:' }
 
@@ -97,3 +101,21 @@ steps:
         - [ai_completion, 2, 0]
         - ['tool_use::sql', 2, 0]
     eventually: 30s
+
+  # Each digit is a token, so the prompt is over the 256 tokens of `context_length`.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "short", "messages": [{"role": "user", "content": "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"}], "temperature": 0, "reasoning_effort": "none", "max_tokens": 8}'
+    expect:
+      status: 400
+      json:
+        - { pointer: /type, equals: invalid_request_error }
+        - { pointer: /message, matches: "the model's context holds 256\\. Shorten the conversation, or raise `context_length`\\.$" }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "short", "messages": [{"role": "user", "content": "Hello"}], "temperature": 0, "reasoning_effort": "none", "max_tokens": 8}'
+    expect: { status: 200 }

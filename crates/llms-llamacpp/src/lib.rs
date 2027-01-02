@@ -84,7 +84,7 @@ use llms::chat::mistral::{
     ReasoningControls, ReasoningSupport, convert_tool, reasoning_controls, request_tool_choice,
 };
 use llms::chat::{
-    Chat, ContentSupport, EarlierReasoning, Error as ChatError, LocalModelOptions,
+    ApiErrorKind, Chat, ContentSupport, EarlierReasoning, Error as ChatError, LocalModelOptions,
     PagedAttentionMode, Result, chosen_template, gguf_files, message_to_mistral,
     nsql::SqlGeneration,
 };
@@ -367,6 +367,8 @@ enum Event {
     /// Complete tool calls, after which generation stops.
     ToolCalls(Vec<ToolCallResponse>),
     Done(Outcome),
+    /// The request can't be served as sent, such as a prompt longer than the context.
+    Refused(String),
     Failed(String),
 }
 
@@ -956,6 +958,10 @@ impl Chat for LlamaCpp {
                                 usage,
                             ));
                         }
+                        Some(Event::Refused(message)) => {
+                            state.done = true;
+                            break Err(refusal(&message));
+                        }
                         Some(Event::Failed(message)) => {
                             state.done = true;
                             break Err(api_error(&message));
@@ -994,6 +1000,7 @@ impl Chat for LlamaCpp {
                         tool_calls.extend(calls.iter().map(tool_call));
                     }
                     Some(Event::Done(outcome)) => break outcome,
+                    Some(Event::Refused(message)) => return Err(refusal(&message)),
                     Some(Event::Failed(message)) => return Err(api_error(&message)),
                     None => {
                         return Err(api_error(DECODE_STOPPED));
@@ -2155,6 +2162,28 @@ struct PromptRead {
     decoded: usize,
 }
 
+/// Why a prompt was not read.
+enum Unread {
+    /// It does not fit the model's context, or is empty.
+    Refused(String),
+    Failed(String),
+}
+
+impl From<String> for Unread {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<Unread> for Event {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::Refused(message) => Self::Refused(message),
+            Unread::Failed(message) => Self::Failed(message),
+        }
+    }
+}
+
 /// Tokenizes the prompt and decodes the part of it the cache does not already hold, but for an
 /// end of at most `defer` tokens that [`read_tokens`] may leave to the caller.
 fn read_prompt<'m>(
@@ -2164,10 +2193,10 @@ fn read_prompt<'m>(
     (prompt, namespace): (&Prompt, &CacheNamespace),
     output: &Output,
     defer: usize,
-) -> std::result::Result<PromptRead, String> {
+) -> std::result::Result<PromptRead, Unread> {
     let tokens = prompt.tokenize(model.vocab()).map_err(|e| e.to_string())?;
     if tokens.is_empty() {
-        return Err("the rendered prompt is empty".to_string());
+        return Err(Unread::Refused("the rendered prompt is empty".to_string()));
     }
     let (batch, cached, decoded) = read_tokens(target, cache, (&tokens, namespace), output, defer)?;
     Ok(PromptRead {
@@ -2191,13 +2220,13 @@ fn read_tokens<'m>(
     (tokens, namespace): (&[Token], &CacheNamespace),
     output: &Output,
     defer: usize,
-) -> std::result::Result<(Batch, usize, usize), String> {
+) -> std::result::Result<(Batch, usize, usize), Unread> {
     let n_ctx = usize::try_from(target.context().n_ctx()).unwrap_or(usize::MAX);
     if tokens.len() >= n_ctx {
-        return Err(format!(
+        return Err(Unread::Refused(format!(
             "the prompt is {} tokens, and the model's context holds {n_ctx}. Shorten the conversation, or raise `context_length`.",
             tokens.len()
-        ));
+        )));
     }
     let start = cache.reuse(target, tokens, namespace);
     let mut batch = Batch::new(PROMPT_BATCH);
@@ -3628,6 +3657,16 @@ async fn caller() -> CacheNamespace {
     RequestContext::current(AsyncMarker::new().await).caller_namespace()
 }
 
+/// The error of a request the model can't serve as sent, which a retry does not change.
+fn refusal(message: &str) -> OpenAIError {
+    OpenAIError::ApiError(ApiError {
+        message: message.to_string(),
+        r#type: Some(ApiErrorKind::InvalidRequest.error_type().to_string()),
+        param: None,
+        code: None,
+    })
+}
+
 fn api_error(message: &str) -> OpenAIError {
     OpenAIError::ApiError(ApiError {
         message: message.to_string(),
@@ -3844,7 +3883,7 @@ mod tests {
                         .iter()
                         .map(|c| format!("t:{}({})", c.function.name, c.function.arguments)),
                 ),
-                Event::Done(_) | Event::Failed(_) => {}
+                Event::Done(_) | Event::Refused(_) | Event::Failed(_) => {}
             }
         }
         out
@@ -3933,7 +3972,7 @@ mod tests {
                                 .expect("a call's arguments are JSON"),
                             })
                         })),
-                        Event::Done(_) | Event::Failed(_) => {}
+                        Event::Done(_) | Event::Refused(_) | Event::Failed(_) => {}
                     }
                 }
                 let finish = if calls.is_empty() {
@@ -5868,7 +5907,7 @@ mod tests {
                         .collect::<Vec<_>>()
                         .join(" ")
                 ),
-                Event::Done(_) | Event::Failed(_) => continue,
+                Event::Done(_) | Event::Refused(_) | Event::Failed(_) => continue,
             });
         }
         joined(out)
