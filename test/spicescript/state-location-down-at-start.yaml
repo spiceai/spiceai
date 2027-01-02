@@ -164,24 +164,30 @@ steps:
   - query: SELECT count(*) AS n FROM items
     oracle-sql: SELECT count(*) AS n FROM items WHERE id <= 10
     eventually: 180s
-  # Change the definition before startup has dispatched the fourth load.
-  # The store is frozen, not stopped: a refused connection fails at once, and
-  # the store client can use up its retries before the edit arrives. Assert
-  # that the initialization window is still open.
+  # Change the definition before startup has dispatched the fourth load. The
+  # store is frozen, not stopped: it refuses a connection at once when stopped,
+  # and the store client can use up its retries before the edit arrives.
+  # Startup holds the edit back until the store answers, so the deprecated
+  # `memory_limit` is there for its warning, which says the edit was read.
   - kill-spiced: {}
   - pause-source: lake
   - start: { wait: false }
   - assert-status: { dataset: items, status: Initializing }
     eventually: 10s
-  - assert-log: { count: { 'Loading datasets: 1 tasks dispatched': 3 } }
+  - assert-log: { count: { 'Loading datasets: 1 tasks dispatched': 3 }, lacks: ['`runtime\.memory_limit` is deprecated'] }
   - edit-spicepod:
-      spicepod: { name: changed-during-initialization }
+      spicepod:
+        name: changed-during-initialization
+        runtime: { memory_limit: 4GiB }
       datasets:
         items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id <= 5' } }
+  - assert-log: { contains: ['`runtime\.memory_limit` is deprecated'] }
+    eventually: 60s
+  - assert-log: { count: { 'Loading datasets: 1 tasks dispatched': 3 } }
+  - unpause-source: lake
   - http: { path: /v1/spicepods }
     expect: { status: 200, body-contains: changed-during-initialization }
     eventually: 60s
-  - unpause-source: lake
   - query: SELECT * FROM items
     oracle-sql: SELECT * FROM items WHERE id <= 5
     eventually: 180s
