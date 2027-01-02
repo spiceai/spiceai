@@ -874,7 +874,12 @@ impl Runtime {
     fn report_connector_failure(&self, ds: &Dataset, err: Error) -> Error {
         let spaced_tracer = Arc::clone(&self.spaced_tracer);
         let ds_name = &ds.name;
-        let message = load_failure_status(ds, &err.to_string());
+        // A table that is still registered goes on serving.
+        let message = if self.df.table_exists(ds_name) {
+            err.to_string()
+        } else {
+            load_failure_status(ds, &err.to_string())
+        };
         let permanent = is_permanent_dataset_failure(&err);
         if permanent {
             self.refuse_dataset(ds, message);
@@ -904,6 +909,31 @@ impl Runtime {
             ds_name.table()
         );
         crate::Error::UnableToInitializeDataConnector { source: err.into() }
+    }
+
+    /// Refuses an edit that sets `unsupported_type_action` on a serving dataset whose
+    /// connector does not take it, before the accelerator is initialized: that drains
+    /// the serving acceleration, and deletes its files with `mode: file_create`.
+    async fn refuse_unsupported_type_action(&self, ds: &Dataset) -> Result<()> {
+        let Some(err) = dataconnector::unsupported_type_action_refusal(ds).await else {
+            return Ok(());
+        };
+        // First use publishes the table before removing its pending entry.
+        let serves = self.df.awaits_first_use(&ds.name).await || self.df.table_exists(&ds.name);
+        // A stored replica is served without its connector.
+        if !serves
+            || matches!(
+                self.stored_replica_table(ds).await,
+                Ok(data_accelerator_api::StoredReplicaTable::Present { .. }
+                    | data_accelerator_api::StoredReplicaTable::NotArrived { .. })
+            )
+        {
+            return Ok(());
+        }
+        Err(self.report_connector_failure(
+            ds,
+            Error::UnableToInitializeDataConnector { source: err.into() },
+        ))
     }
 
     /// Registers the component metrics `data_connector` offers for `ds`.
@@ -4250,7 +4280,17 @@ impl Runtime {
         // the edits before walking dependencies: a refused parent must not
         // recreate a child's `file_create` acceleration, and a refused child
         // may still have to follow a parent replaced by this same apply.
-        let mut init_results = self.initialize_datasets_accelerators(&edits).await;
+        let mut init_results = HashMap::with_capacity(edits.len());
+        let mut accepted = Vec::with_capacity(edits.len());
+        for ds in &edits {
+            match self.refuse_unsupported_type_action(ds).await {
+                Ok(()) => accepted.push(Arc::clone(ds)),
+                Err(err) => {
+                    init_results.insert(ds.name.clone(), Err(err));
+                }
+            }
+        }
+        init_results.extend(self.initialize_datasets_accelerators(&accepted).await);
         let changed_embeddings = crate::init::embedding::changed_embeddings(current_app, new_app);
         let mut changed_datasets = Vec::new();
         let mut dependents = Vec::with_capacity(new_app.datasets.len());
