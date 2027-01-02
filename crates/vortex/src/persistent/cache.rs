@@ -306,7 +306,8 @@ impl StoreFooters {
         let Some(to) = to else {
             return;
         };
-        if self.own_footer(&entry).is_none() {
+        // A move keeps the size, so another size is an older file's footer.
+        if entry.meta.size != to.size || self.own_footer(&entry).is_none() {
             return;
         }
         let location = to.location.clone();

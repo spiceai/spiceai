@@ -291,6 +291,34 @@ async fn moving_a_staged_file_drops_another_stores_footer() {
     let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
     assert!(cache.get(&staged).is_none(), "nothing at the staging path");
     assert!(cache.get(&moved).is_none(), "nothing at the destination");
+
+    let own = ctx
+        .runtime_env()
+        .object_store(datafusion_execution::object_store::ObjectStoreUrl::local_filesystem())
+        .expect("the store the table reads through");
+    // Neither check hides the other: another store's footer of the moved file's size, then the
+    // table's own footer of an older file, which had another size.
+    for (store, source, size) in [
+        (&other, &staged_meta, staged_meta.size),
+        (&own, &file, file.size + 1),
+    ] {
+        cache_footer(&provider, &ctx, store, source).await;
+        let to = ObjectMeta {
+            size,
+            ..moved_meta.clone()
+        };
+        provider.rekey_moved_footer_cache_entries(vec![(source.location.clone(), Some(to))]);
+        assert!(cache.get(&source.location).is_none(), "nothing at {size}");
+        assert!(cache.get(&moved).is_none(), "nothing moved at {size}");
+    }
+    // The table's own footer of the moved file itself moves along.
+    cache_footer(&provider, &ctx, &own, &file).await;
+    let to = ObjectMeta {
+        size: file.size,
+        ..moved_meta
+    };
+    provider.rekey_moved_footer_cache_entries(vec![(file.location.clone(), Some(to))]);
+    assert!(cache.get(&moved).is_some(), "the moved file's footer");
 }
 
 /// `provider`'s table opened again in `ctx`, whose first scan takes its statistics
