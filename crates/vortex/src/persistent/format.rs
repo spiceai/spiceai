@@ -12,6 +12,7 @@ use arrow_schema::DataType;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use cayenne_bloom_filter::FilteredTable;
 use datafusion_catalog::Session;
 use datafusion_common::ColumnStatistics;
 use datafusion_common::DataFusionError;
@@ -72,9 +73,7 @@ use vortex::file::MAX_POSTSCRIPT_SIZE;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::file::VortexFile;
-use vortex::file::WriteStrategyBuilder;
 use vortex::io::InstrumentedReadAt;
-use vortex::layout::LayoutStrategy;
 use vortex::metrics::{DefaultMetricsRegistry, Label, MetricsRegistry};
 use vortex::scalar::Scalar;
 use vortex::scalar::ScalarValue as VortexScalarValue;
@@ -355,7 +354,7 @@ pub struct VortexFormat {
     segment_cache: Option<Arc<SharedSegmentCache>>,
     write_shard: Option<WriteShardConfig>,
     sorted_files: Option<SortedFileOrder>,
-    write_strategy: Option<Arc<dyn LayoutStrategy>>,
+    write_strategy: Option<FilteredTable>,
     file_upload: FileUpload,
     encode_lease: Option<EncodeLease>,
 }
@@ -934,12 +933,12 @@ impl VortexFormat {
     }
 
     /// Returns a format whose writes use `strategy` in place of the writer's default layout
-    /// strategy: how columns are compressed and how data blocks are sized. Scans are
-    /// unaffected.
+    /// strategy: how columns are compressed, how data blocks are sized and which columns
+    /// get Bloom filters. Scans are unaffected.
     #[must_use]
-    pub fn with_write_strategy(&self, strategy: WriteStrategyBuilder) -> Self {
+    pub fn with_write_strategy(&self, strategy: FilteredTable) -> Self {
         Self {
-            write_strategy: Some(strategy.build()),
+            write_strategy: Some(strategy),
             ..self.clone()
         }
     }
