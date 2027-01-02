@@ -776,7 +776,7 @@ where
         retries += 1;
         tracing::warn!(
             "Dataset '{dataset_name}' failed to {step} of its DynamoDB Stream, so it is not ready yet; retrying in {} (retry {retries} of {STREAM_START_MAX_RETRIES}). Cause: {error}",
-            humantime::format_duration(Duration::from_millis(
+            util::humantime::format_duration(Duration::from_millis(
                 u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
             )),
         );
@@ -817,7 +817,7 @@ async fn create_bootstrap_stream(
 ) -> Option<ChangesStream> {
     tracing::info!(
         dataset = %dataset_name,
-        ready_lag = %humantime::format_duration(acceptable_lag),
+        ready_lag = %util::humantime::format_duration(acceptable_lag),
         "No existing checkpoint found for DynamoDB Streams table, starting initialization. Table will be marked as Ready once lag threshold is reached"
     );
 
@@ -990,7 +990,7 @@ fn resume_from_checkpoint_stream(
                     // Resume reading from lag normally
                     tracing::info!(
                         dataset = %dataset_name,
-                        ready_lag = %humantime::format_duration(acceptable_lag),
+                        ready_lag = %util::humantime::format_duration(acceptable_lag),
                         "Found existing lag for DynamoDB Streams table, resuming. Table will be marked as Ready once lag threshold is reached"
                     );
                     Some(changes_stream)
@@ -1028,7 +1028,7 @@ fn resume_from_checkpoint_stream(
                         // Propagate the original error so downstream marks dataset as Error
                         tracing::error!(
                             dataset = %dataset_name,
-                            lag_age = %humantime::format_duration(checkpoint_age),
+                            lag_age = %util::humantime::format_duration(checkpoint_age),
                             "DynamoDB table lag references expired shard. Configured behavior is 'error'"
                         );
                         Some(
@@ -1044,7 +1044,7 @@ fn resume_from_checkpoint_stream(
                         // `restart` - re-bootstrap from a fresh scan
                         tracing::info!(
                             dataset = %dataset_name,
-                            lag_age = %humantime::format_duration(checkpoint_age),
+                            lag_age = %util::humantime::format_duration(checkpoint_age),
                             "DynamoDB table lag references expired shard. Initiating table re-initialization"
                         );
                         rebootstrap_table(
@@ -1136,8 +1136,8 @@ async fn changes_stream_from_checkpoint(
 
                 tracing::debug!(
                     dataset = %dataset_name,
-                    watermark = watermark.map_or_else(|| "-".to_string(), |w| humantime::format_rfc3339(w).to_string()),
-                    lag = lag.map_or_else(|| "-".to_string(), |l| humantime::format_duration(l).to_string()),
+                    watermark = watermark.map_or_else(|| "-".to_string(), util::humantime::format_rfc3339),
+                    lag = lag.map_or_else(|| "-".to_string(), |l| util::humantime::format_duration(l).to_string()),
                     shards = checkpoint.shards.len(),
                     records = change_batch.record.num_rows(),
                     "Processing DynamoDB Streams batch"

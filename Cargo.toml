@@ -303,7 +303,7 @@ clap = { version = "4.5.60", features = ["derive", "env"] }
 crash-handler = "0.8"
 crc-fast = "1.10.0"
 ctor = "1.0.13"
-clickhouse-rs = { git = "https://github.com/spiceai/clickhouse-rs.git", rev = "9637abb68a4b492f2a8a3d78301b5e97cddc3943", features = [
+clickhouse-rs = { git = "https://github.com/spiceai/clickhouse-rs.git", rev = "65c86dd3ca9fe5c9c15bd65fcb3ba6348f781f75", features = [
     "tokio_io",
     "tls",
 ] } # branch: async-await
@@ -358,7 +358,6 @@ hashbrown = "0.17.1"
 hex = "0.4.3"
 http = "1.3.1"
 httpdate = "1.0"
-humantime = "2.1.0"
 iceberg = "=0.11.0"
 iceberg-catalog-glue = "=0.11.0"
 iceberg-catalog-rest = "=0.11.0"
@@ -377,7 +376,7 @@ logos = "0.16.1"
 # tests; compiled only under `RUSTFLAGS="--cfg cayenne_loom"` (a cfg-gated
 # dev-dependency), so it never enters normal builds.
 loom = "0.7"
-lru = "0.16.4"
+lru = "0.18.5"
 mailparse = "0.16.1"
 moka = { version = "0.12", features = ["future"] }
 mongodb = { version = "3.5.2", features = ["openssl-tls"] }
@@ -683,6 +682,18 @@ sqlparser = { path = "vendor/sqlparser" }
 # so a few bytes of input allocated gigabytes. Used by CDC Avro ingest and by
 # Iceberg manifest reads. See vendor/apache-avro/README.md before dropping it.
 apache-avro = { path = "vendor/apache-avro" }
+
+# Fork of `sideway` 0.4.3 that lists `tabled` as a dev-dependency only. The
+# library does not use it, and it pulled the unmaintained `proc-macro-error2`
+# into the build through the `ring` feature of `mistralrs-quant`. Remove when a
+# `sideway` release has the same change (0.5.0 or later).
+sideway = { git = "https://github.com/spiceai/sideway.git", rev = "b8f905453fb3ca49ab3a6f177f3f7824a83f139a" } # branch: spiceai
+
+# Fork of `substrait` 0.63.0 that uses the maintained `yaml_serde` instead of the
+# deprecated `serde_yaml` (and its `unsafe-libyaml`). `serde_yaml` is a build
+# dependency of `substrait`, so no feature setting can drop it. Remove when
+# `datafusion-substrait` uses a `substrait` release without `serde_yaml`.
+substrait = { git = "https://github.com/spiceai/substrait-rs.git", rev = "663d3dbccea39407df60ff16c2a04abb6f3ea18c" } # branch: spiceai
 
 # Local vendored fork of `futures-util` 0.3.32 (path: crates/vendor/futures-util) whose
 # `Shared` also wakes the clones that start to wait while another clone polls. Upstream,

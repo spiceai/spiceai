@@ -1,6 +1,6 @@
 # Fork patches and their guards
 
-Spice builds against forks of 29 upstream crates. Some of those forks carry Spice
+Spice builds against forks of 31 upstream crates. Some of those forks carry Spice
 patches; the rest are pinned for a version or dependency reason and carry no
 behaviour of ours at all.
 
@@ -120,7 +120,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-index-select-cu](#candle-and-its-kernel-crates) | `75fc0b689b33a327907d36dd479f7d242640ca71` | `master` |
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
-| [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
+| [clickhouse-rs](#clickhouse-rs) | `65c86dd3ca9fe5c9c15bd65fcb3ba6348f781f75` | `async-await` |
 | [datafusion](#datafusion) | `35ec36f2a3d8c46c2aca90418cdb39e1c5479e92` | `spiceai-56` |
 | [datafusion-ballista](#datafusion-ballista) | `c53301730e73817108c4520e137100795149b9cb` | `spiceai-56` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `f1e0272ca9dd032dc2f2d4b43430afa4d5691832` | `spiceai-56` |
@@ -135,8 +135,10 @@ own section below — a count here would be one more thing to keep true by hand.
 | [reqwest-eventsource](#dependency-only-forks) | `eb11e695128ce264bf05e4220ce2311c25992c73` | `spiceai` |
 | [rusqlite](#rusqlite-and-tokio-rusqlite) | `e39c9c46dea1f0983cd8d87dabb69b41c9efe1fd` | `master` |
 | [sea-query](#sea-query) | `ae75baef819513fb8d19af014972dcfa324e201a` | `spiceai` |
+| [sideway](#dependency-only-forks) | `b8f905453fb3ca49ab3a6f177f3f7824a83f139a` | `spiceai` |
 | [snowflake-rs](#snowflake-rs) | `1e84c6c04dc43dfa6e321f226399ccc983060ad7` | `spiceai-60` |
 | [spark-connect-rs](#spark-connect-rs) | `07b1ba564d735e1b9716e653559781dae2833767` | `spiceai-60` |
+| [substrait-rs](#dependency-only-forks) | `663d3dbccea39407df60ff16c2a04abb6f3ea18c` | `spiceai` |
 | [text-embeddings-inference](#mistralrs-and-text-embeddings-inference) | `ac4e457936bc11c9b4fee453f2be33133d3146d8` | `spiceai` |
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
@@ -1303,6 +1305,8 @@ patch is a build failure, so no behaviour guard applies.
 | Fork | Why it is forked |
 |---|---|
 | `reqwest-eventsource` | `reqwest` 0.13 bound |
+| `sideway` | Lists `tabled` as a dev-dependency only, dropping the unmaintained `proc-macro-error2` (RUSTSEC-2026-0173) from the build |
+| `substrait-rs` | Replaces `serde_yaml` with `yaml_serde`, dropping the unmaintained `unsafe-libyaml` (RUSTSEC-2024-0449). `build.rs` also falls back to a pinned Substrait version when the submodule has no tags, as in a cargo git checkout; a build failure shows if it is lost |
 | `tokio-rusqlite` | `rusqlite` 0.40 bound |
 | `candle-cublaslt`, `candle-layer-norm`, `candle-rotary` | Windows/MSVC CUDA build fixes and `cudarc`/`candle` version bounds |
 

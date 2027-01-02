@@ -164,7 +164,7 @@ pub struct Args {
     /// as `20s`: for scripts expected to fail, which otherwise wait out every
     /// limit in full. Readiness after start, restart and upgrade keeps its
     /// own limit (`ready-timeout`, default 3 min).
-    #[arg(long = "max-wait", value_name = "DURATION", value_parser = humantime::parse_duration)]
+    #[arg(long = "max-wait", value_name = "DURATION", value_parser = util::humantime::parse_duration)]
     max_wait: Option<std::time::Duration>,
 
     /// Run only the matrix combinations with this value, as `KEY=VALUE` (a

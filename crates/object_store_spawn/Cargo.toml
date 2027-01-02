@@ -14,11 +14,11 @@ async-trait.workspace = true
 bytes.workspace = true
 http-body = "1.0.1"
 http-egress = { path = "../http-egress" }
-humantime.workspace = true
 object_store.workspace = true
 reqwest.workspace = true
 snafu.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "sync"] }
+util = { workspace = true }
 
 [dev-dependencies]
 axum.workspace = true

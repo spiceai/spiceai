@@ -41,7 +41,6 @@ datafusion.workspace = true
 dynamodb-streams = { path = "../../dynamodb-streams" }
 fundu.workspace = true
 futures.workspace = true
-humantime.workspace = true
 linkme.workspace = true
 opentelemetry.workspace = true
 runtime-component = { path = "../../runtime-component" }

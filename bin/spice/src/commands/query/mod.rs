@@ -59,8 +59,8 @@ pub struct QueryArgs {
     no_wait: bool,
 
     /// Maximum time to wait for query completion (e.g., "30s", "5m")
-    #[arg(long)]
-    timeout: Option<humantime::Duration>,
+    #[arg(long, value_parser = util::humantime::parse_duration)]
+    timeout: Option<std::time::Duration>,
 
     /// Output format (applies to query results when SQL is provided)
     #[arg(long, short = 'o', default_value = "table")]
@@ -165,14 +165,7 @@ pub async fn execute(ctx: &RuntimeContext, args: &QueryArgs) -> Result<()> {
 
     // If SQL argument provided, submit directly
     if let Some(sql) = &args.sql {
-        return submit_and_wait(
-            &client,
-            sql,
-            !args.no_wait,
-            args.timeout.map(Into::into),
-            args.output,
-        )
-        .await;
+        return submit_and_wait(&client, sql, !args.no_wait, args.timeout, args.output).await;
     }
 
     // No argument, start REPL
