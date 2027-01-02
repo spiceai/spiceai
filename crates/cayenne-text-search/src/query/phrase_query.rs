@@ -28,20 +28,18 @@ limitations under the License.
 //! `u64`, so the slop limit holds at any size. Two-term phrases, and phrases
 //! with a slop of 255 or less, count exactly as in Tantivy.
 
-use std::collections::BTreeMap;
-
 use snafu::OptionExt;
 
 use super::candidates::{PhraseCounts, PrefixCount, possible_phrase, possible_prefix_phrase};
 use super::plan::{Phrase, Plan};
-use super::postings::{FilePostings, PositionsKey};
+use super::postings::{FilePostings, Positions};
 use super::{InvalidSnapshotSnafu, OverflowSnafu, Result};
 
 pub(super) async fn phrase_count(
     file: &FilePostings,
     row: u64,
     phrase: &Phrase,
-    positions: &BTreeMap<PositionsKey, Vec<u64>>,
+    positions: &Positions<'_>,
     counts: PhraseCounts,
 ) -> Result<u64> {
     if !possible_phrase(file, row, phrase) {
@@ -51,7 +49,7 @@ pub(super) async fn phrase_count(
     for &(term, offset) in &phrase.terms {
         let tokens = file
             .posting(row, term)
-            .and_then(|posting| positions.get(&posting.positions))
+            .and_then(|posting| positions.get(posting.positions))
             .context(InvalidSnapshotSnafu {
                 reason: "missing phrase positions",
             })?;
@@ -240,7 +238,7 @@ pub(super) fn prefix_phrase_count(
     row: u64,
     plan: &Plan,
     id: usize,
-    positions: &BTreeMap<PositionsKey, Vec<u64>>,
+    positions: &Positions<'_>,
     counts: PhraseCounts,
 ) -> Result<PrefixCount> {
     if !possible_prefix_phrase(file, row, plan, id) {
@@ -249,7 +247,7 @@ pub(super) fn prefix_phrase_count(
     let prefix = &plan.prefix_phrases[id];
     let tokens = |term: usize| {
         file.posting(row, term)
-            .and_then(|posting| positions.get(&posting.positions))
+            .and_then(|posting| positions.get(posting.positions))
             .context(InvalidSnapshotSnafu {
                 reason: "missing phrase positions",
             })

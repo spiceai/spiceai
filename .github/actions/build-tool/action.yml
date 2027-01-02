@@ -14,6 +14,12 @@ inputs:
     description: 'Cargo profile: release or dev'
     required: false
     default: 'release'
+  minio_endpoint:
+    description: >-
+      CI object store endpoint for the compiler cache, used when the tool is built, in a job with
+      `id-token: write`. Empty builds without the cache.
+    required: false
+    default: ''
 
 outputs:
   path:
@@ -77,6 +83,29 @@ runs:
       if: steps.download.outputs.found != 'true' && runner.os == 'Linux'
       uses: $/.github/actions/setup-cc
 
+    # Not with the full CI roles or on trunk, which take nothing from a cache other refs can write,
+    # and not in a job that already compiles through one. The cache server runs beside the build, so
+    # it gets credentials for the compiler cache alone; without them the build compiles uncached.
+    - name: Get RustFS credentials for the compiler cache
+      id: compiler-cache
+      if: steps.download.outputs.found != 'true' && inputs.minio_endpoint != '' && env.CI_ROLE_FULL != 'true' && github.ref != 'refs/heads/trunk' && env.SCCACHE_SETUP != 'true'
+      continue-on-error: true
+      uses: $/.github/actions/rustfs-credentials
+      with:
+        endpoint: ${{ inputs.minio_endpoint }}
+        session-policy: compiler-cache
+        export-env: 'false'
+
+    - name: Set up sccache
+      id: sccache
+      if: steps.compiler-cache.outputs.session-token != ''
+      uses: $/.github/actions/setup-sccache
+      with:
+        minio_endpoint: ${{ inputs.minio_endpoint }}
+        minio_access_key: ${{ steps.compiler-cache.outputs.access-key-id }}
+        minio_secret_key: ${{ steps.compiler-cache.outputs.secret-access-key }}
+        minio_session_token: ${{ steps.compiler-cache.outputs.session-token }}
+
     - name: Build
       if: steps.download.outputs.found != 'true'
       shell: bash
@@ -87,8 +116,16 @@ runs:
         INPUT_PACKAGE: ${{ inputs.package }}
         INPUT_PROFILE: ${{ inputs.profile }}
       run: |
+        # Forward neither the job's OIDC request credentials nor the `mc` client's store
+        # credentials (setup-minio) to dependency builds.
+        unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
         features="${INPUT_FEATURES}"
-        cargo build --locked -p "${INPUT_PACKAGE}" --profile "${INPUT_PROFILE}" ${features:+--features "$features"}
+        env -u MC_HOST_spice-minio cargo build --locked -p "${INPUT_PACKAGE}" --profile "${INPUT_PROFILE}" ${features:+--features "$features"}
+
+    - name: Show sccache stats
+      if: always() && steps.sccache.conclusion == 'success' && env.SCCACHE_SETUP == 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../setup-sccache/show_compiler_cache_stats.sh"
 
     - name: Upload to MinIO
       if: steps.download.outputs.found != 'true' && env.CI_STORE_READ_ONLY != 'true'

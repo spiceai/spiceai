@@ -923,6 +923,21 @@ NAS_READ_ONLY_POLICY_JSON = (
     "pch_sf*\",\"arn:aws:s3:::benchmarks/tpcds_sf*\",\"arn:aws:s3:::benchmarks/clickbench/*\"]}]}"
 )
 READ_ONLY_POLICIES = {READ_ONLY_POLICY: READ_ONLY_POLICY_JSON, NAS_READ_ONLY_POLICY: NAS_READ_ONLY_POLICY_JSON}
+# A Linux build job off trunk gives its compiler cache server credentials for the compiler cache's
+# keys of runs off trunk and nothing else, so not trunk's: the build beside that server runs every
+# dependency's build script.
+COMPILER_CACHE_POLICY = "compiler-cache"
+COMPILER_CACHE_POLICY_JSON = (
+    '{"Version":"2012-10-17","Statement":[{"Sid":"CompilerCacheBucket","Effect":"Allow",'
+    '"Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::sccache"]},'
+    '{"Sid":"CompilerCacheReadWrite","Effect":"Allow","Action":["s3:GetObject","s3:PutObject",'
+    '"s3:AbortMultipartUpload","s3:ListMultipartUploadParts"],"Resource":["arn:aws:s3:::sccache/untrusted/*"]}]}'
+)
+# Each pinned policy, and what to keep in step with it.
+SESSION_POLICIES = {
+    **{name: (text, "the store side keeps the same policy, so change both together") for name, text in READ_ONLY_POLICIES.items()},
+    COMPILER_CACHE_POLICY: (COMPILER_CACHE_POLICY_JSON, "it reaches `sccache/untrusted/` alone, so change it here with its reason"),
+}
 STORE_CREDENTIAL_OUTPUTS = ("access-key-id", "secret-access-key", "session-token")
 APP_STORE_CREDENTIALS = {"S3_KEY": "access-key-id", "S3_SECRET": "secret-access-key", "S3_SESSION_TOKEN": "session-token"}
 STEP_OUTPUT = re.compile(r"\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}")
@@ -962,10 +977,10 @@ def check_app_store_credentials(jobs: dict) -> list[str]:
 
 
 def check_store_policies(github_dir: Path) -> list[str]:
-    """Report a read-only session policy file whose content is not the one the store side expects,
-    or that is missing while a workflow names it."""
+    """Report a pinned session policy file whose content is not the pinned one, or that is missing
+    while a workflow names it."""
     problems = []
-    for name, expected in READ_ONLY_POLICIES.items():
+    for name, (expected, keep) in SESSION_POLICIES.items():
         path = github_dir / "store-policies" / f"{name}.json"
         if not path.is_file():
             named = any(
@@ -975,10 +990,7 @@ def check_store_policies(github_dir: Path) -> list[str]:
             if named:
                 problems.append(f"{path}: missing, and a workflow names it as a session policy")
         elif path.read_bytes() != expected.encode() + b"\n":
-            problems.append(
-                f"{path}: is not the {name} session policy, compact on one line; the store side keeps "
-                "the same policy, so change both together"
-            )
+            problems.append(f"{path}: is not the {name} session policy, compact on one line; {keep}")
     return problems
 
 

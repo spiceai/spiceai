@@ -127,7 +127,9 @@ pub(crate) mod resource_starvation;
 /// rather than silently falling back to an ordinary scan.
 pub mod lookup_index {
     pub use crate::provider::IndexPersistence;
-    pub use crate::provider::lookup_index::{LookupIndexCounters, LookupIndexVerification};
+    pub use crate::provider::lookup_index::{
+        IndexPaging, LookupIndexCounters, LookupIndexVerification,
+    };
 }
 
 /// Predicate cache accounting, so a check can prove a scan answered an

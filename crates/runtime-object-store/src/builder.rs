@@ -33,7 +33,7 @@ limitations under the License.
 //! * Apply optional configuration from a `params` map (auth overrides,
 //!   retry/backoff tuning, proxy settings, etc.).
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{collections::HashMap, ffi::OsString, ops::Range, sync::Arc};
 
 use bytes::Bytes;
 use datafusion::error::DataFusionError;
@@ -43,7 +43,7 @@ use object_store::{
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
     RetryConfig,
     azure::{AzureConfigKey, MicrosoftAzureBuilder},
-    gcp::GoogleCloudStorageBuilder,
+    gcp::{GoogleCloudStorageBuilder, GoogleConfigKey},
     path::Path,
 };
 use object_store_spawn::SpawnedReqwestConnector;
@@ -424,7 +424,8 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
 /// Credentials are sourced from:
 /// 1. `params` (explicit overrides).
 /// 2. Environment variables via [`GoogleCloudStorageBuilder::from_env`]
-///    (`GOOGLE_SERVICE_ACCOUNT`, `GOOGLE_APPLICATION_CREDENTIALS`, ...).
+///    (`GOOGLE_SERVICE_ACCOUNT`, `GOOGLE_APPLICATION_CREDENTIALS`, ...), unless
+///    `params` sets a service account.
 ///
 /// When `skip_signature=true` is set, credential loading is disabled
 /// (equivalent to anonymous access).
@@ -456,7 +457,20 @@ pub fn build_gcs_object_store<S: ::std::hash::BuildHasher>(
             .with_bucket_name(bucket_name)
             .with_http_connector(SpawnedReqwestConnector::new(io_runtime))
     } else {
-        GoogleCloudStorageBuilder::from_env()
+        let sets_service_account = [
+            "service_account_path",
+            "service_account",
+            "google_service_account",
+            "service_account_key",
+        ]
+        .iter()
+        .any(|name| params.contains_key(*name));
+        let builder = if sets_service_account {
+            gcs_builder_without_env_credentials(std::env::vars_os())
+        } else {
+            GoogleCloudStorageBuilder::from_env()
+        };
+        builder
             .with_bucket_name(bucket_name)
             .with_http_connector(SpawnedReqwestConnector::new(io_runtime))
     };
@@ -523,6 +537,34 @@ pub fn build_gcs_object_store<S: ::std::hash::BuildHasher>(
         .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
 
     Ok(wrap_redacted(gcs_store, params))
+}
+
+/// The settings of `vars` that [`GoogleCloudStorageBuilder::from_env`] reads, less the
+/// credentials: the builder refuses a service account path from one place and a key from another.
+fn gcs_builder_without_env_credentials(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> GoogleCloudStorageBuilder {
+    vars.into_iter()
+        .filter_map(|(name, value)| {
+            let name = name.to_str()?;
+            if !name.starts_with("GOOGLE_") {
+                return None;
+            }
+            let key = name.to_ascii_lowercase().parse::<GoogleConfigKey>().ok()?;
+            Some((key, value.to_str()?.to_string()))
+        })
+        .filter(|(key, _)| {
+            !matches!(
+                key,
+                GoogleConfigKey::ServiceAccount
+                    | GoogleConfigKey::ServiceAccountKey
+                    | GoogleConfigKey::ApplicationCredentials
+                    | GoogleConfigKey::SkipSignature
+            )
+        })
+        .fold(GoogleCloudStorageBuilder::new(), |builder, (key, value)| {
+            builder.with_config(key, value)
+        })
 }
 
 /// Parse the common retry/backoff params that both Azure and GCS builders
@@ -804,6 +846,31 @@ mod tests {
             format!("{store:?}").contains("RedactedErrors"),
             "GCS store must wrap errors so they are redacted: {store:?}"
         );
+    }
+
+    #[test]
+    fn a_dataset_service_account_replaces_the_credentials_of_the_environment() {
+        let builder = gcs_builder_without_env_credentials(
+            [
+                ("SERVICE_ACCOUNT", "/env.json"),
+                ("GOOGLE_SERVICE_ACCOUNT", "/env.json"),
+                ("GOOGLE_SERVICE_ACCOUNT_KEY", "{}"),
+                ("GOOGLE_APPLICATION_CREDENTIALS", "/adc.json"),
+                ("GOOGLE_SKIP_SIGNATURE", "true"),
+                ("GOOGLE_BASE_URL", "http://127.0.0.1:1"),
+            ]
+            .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+        );
+        for (key, expected) in [
+            (GoogleConfigKey::ServiceAccount, None),
+            (GoogleConfigKey::ServiceAccountKey, None),
+            (GoogleConfigKey::ApplicationCredentials, None),
+            (GoogleConfigKey::SkipSignature, Some("false")),
+            (GoogleConfigKey::BaseUrl, Some("http://127.0.0.1:1")),
+        ] {
+            let value = builder.get_config_value(&key);
+            assert_eq!(value.as_deref(), expected, "{key:?}");
+        }
     }
 
     #[tokio::test]

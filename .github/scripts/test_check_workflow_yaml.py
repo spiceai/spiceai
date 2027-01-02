@@ -1374,8 +1374,34 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 )
                 for step in from_elsewhere:
                     self.assertTrue(check_workflow_yaml._requires(step.get("if", ""), not_full), (name, step.get("name"), step.get("if")))
-        for name in ("build-tool", "setup-spicescript"):
-            self.assertNotIn("setup-sccache", (root / "actions" / name / "action.yml").read_text(), name)
+        # build-tool compiles through the compiler cache only without the full roles and off trunk, with
+        # credentials of its own for that cache alone.
+        steps = yaml.safe_load((root / "actions" / "build-tool" / "action.yml").read_text())["runs"]["steps"]
+        [cache] = [
+            step for step in steps
+            if check_workflow_yaml._local_action(step.get("uses")) in check_workflow_yaml.SHARED_BUILD_CACHES
+        ]
+        [exchange] = [step for step in steps if step.get("uses") == "$/.github/actions/rustfs-credentials"]
+        for required in (not_full, "github.ref != 'refs/heads/trunk'", "env.SCCACHE_SETUP != 'true'"):
+            self.assertTrue(check_workflow_yaml._requires(exchange["if"], required), (required, exchange["if"]))
+        self.assertIs(exchange["continue-on-error"], True)
+        self.assertEqual(exchange["with"], {
+            "endpoint": "${{ inputs.minio_endpoint }}", "session-policy": "compiler-cache", "export-env": "false",
+        })
+        self.assertLess(steps.index(exchange), steps.index(cache))
+        # Nor does the build see the OIDC request variables or the credentials setup-minio exports.
+        [build] = [step for step in steps if step.get("name") == "Build"]
+        self.assertIn("unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL\n", build["run"])
+        self.assertIn("\nenv -u MC_HOST_spice-minio cargo build --locked ", build["run"])
+        self.assertIn("MC_HOST_spice-minio", (root / "actions" / "setup-minio" / "action.yml").read_text())
+        self.assertEqual(cache["if"], "steps.compiler-cache.outputs.session-token != ''")
+        self.assertEqual(cache["with"], {
+            "minio_endpoint": "${{ inputs.minio_endpoint }}",
+            "minio_access_key": "${{ steps.compiler-cache.outputs.access-key-id }}",
+            "minio_secret_key": "${{ steps.compiler-cache.outputs.secret-access-key }}",
+            "minio_session_token": "${{ steps.compiler-cache.outputs.session-token }}",
+        })
+        self.assertNotIn("setup-sccache", (root / "actions" / "setup-spicescript" / "action.yml").read_text())
         # testoperator_run_schema_aws.yml's job has the full roles and a write token on trunk. The rule
         # leaves it alone on that ground alone: without it, its two tool builds are what it reports.
         document = yaml.safe_load((root / "workflows" / "testoperator_run_schema_aws.yml").read_text())
@@ -1592,6 +1618,37 @@ class CheckAppStoreCredentialsTest(unittest.TestCase):
             nas.write_text(check_workflow_yaml.NAS_READ_ONLY_POLICY_JSON.replace('"s3:GetObject"', '"s3:PutObject"') + "\n")
             self.assertIn("is not the nas-bench-read-only session policy",
                           check_workflow_yaml.check_store_policies(github_dir)[-1])
+
+    def test_the_compiler_cache_policy_reaches_the_compiler_cache_alone(self):
+        import json as _json
+
+        policy = _json.loads(check_workflow_yaml.COMPILER_CACHE_POLICY_JSON)
+        # Objects under `untrusted/` alone: not trunk's shared keys, and no other bucket.
+        objects = {"s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"}
+        for statement in policy["Statement"]:
+            self.assertEqual(statement["Effect"], "Allow")
+            if set(statement["Action"]) & objects:
+                self.assertLessEqual(set(statement["Action"]), objects)
+                self.assertEqual(statement["Resource"], ["arn:aws:s3:::sccache/untrusted/*"])
+            else:
+                self.assertEqual(set(statement["Action"]), {"s3:GetBucketLocation", "s3:ListBucket"})
+                self.assertEqual(statement["Resource"], ["arn:aws:s3:::sccache"])
+        actions = {a for s in policy["Statement"] for a in s["Action"]}
+        self.assertLessEqual({"s3:GetObject", "s3:PutObject"}, actions)
+        with tempfile.TemporaryDirectory() as tmp:
+            github_dir = Path(tmp)
+            (github_dir / "workflows").mkdir()
+            (github_dir / "workflows" / "build.yml").write_text(
+                "on: push\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                "      - uses: $/.github/actions/rustfs-credentials\n        with:\n          session-policy: compiler-cache\n")
+            self.assertIn("compiler-cache.json: missing, and a workflow names it",
+                          check_workflow_yaml.check_store_policies(github_dir)[0])
+            (github_dir / "store-policies").mkdir()
+            policy_file = github_dir / "store-policies" / "compiler-cache.json"
+            policy_file.write_text(check_workflow_yaml.COMPILER_CACHE_POLICY_JSON + "\n")
+            self.assertEqual(check_workflow_yaml.check_store_policies(github_dir), [])
+            policy_file.write_text(check_workflow_yaml.COMPILER_CACHE_POLICY_JSON.replace("sccache/untrusted/*", "sccache/*") + "\n")
+            self.assertIn("is not the compiler-cache session policy", check_workflow_yaml.check_store_policies(github_dir)[0])
 
     def test_the_nas_policy_only_reads(self):
         import json as _json
@@ -3044,6 +3101,62 @@ cp "$EXPECTED_KEY" "$4"
             self.assertIn("SHA-256 mismatch for spiced", result.stdout)
             self.assertEqual((root / "build/spiced").read_bytes(), data)
 
+    def test_the_merge_queue_reaper_starts_with_every_merge_group(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        reaper = yaml.safe_load((workflows / "merge_queue_reaper.yml").read_text())
+        # Exactly this: a `branches` filter would match the merge group's own branch.
+        started_by = reaper[True]["workflow_run"]
+        self.assertEqual(started_by, {"workflows": ["Workflow Environment Check"], "types": ["requested"]})
+        # And a schedule, for what no new batch announces.
+        self.assertEqual(reaper[True]["schedule"], [{"cron": "7,17,27,37,47,57 * * * *"}])
+        # The workflow it names starts for every merge group of trunk and of the release branches,
+        # whatever the group changes.
+        [watched] = [w for w in (yaml.safe_load(f.read_text()) for f in sorted(workflows.glob("*.yml")))
+                     if w.get("name") == started_by["workflows"][0]]
+        merge_group = watched[True]["merge_group"] or {}
+        self.assertEqual(set(merge_group) - {"branches", "types"}, set(), merge_group)
+        bases = {"trunk", "release-*", "release/*"}
+        self.assertEqual(bases - set(merge_group.get("branches", bases)), set())
+        self.assertEqual(merge_group.get("types", ["checks_requested"]), ["checks_requested"])
+        for job in watched["jobs"].values():
+            self.assertNotIn("merge_group", str(job.get("if", "")), job.get("name"))
+        # Only a merge group's run starts a pass, passes share one group, and nothing cancels one.
+        reap = reaper["jobs"]["reap"]
+        self.assertEqual(
+            " ".join(reap["if"].split()),
+            "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || "
+            "(github.event_name == 'workflow_run' && github.event.workflow_run.event == 'merge_group')",
+        )
+        self.assertEqual(reaper["concurrency"], {
+            "group": "${{ github.workflow }}-${{ (github.event_name == 'schedule' "
+                     "|| (github.event_name == 'workflow_dispatch' && !inputs.dry_run) "
+                     "|| github.event.workflow_run.event == 'merge_group') && 'pass' "
+                     "|| format('{0}-{1}', github.event_name, github.ref_name) }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request' || github.event_name == 'push' }}",
+        })
+        self.assertEqual(reap["permissions"], {"actions": "write", "contents": "read", "pull-requests": "read"})
+        self.assertEqual(reap["environment"], "secret-free")
+        [step] = [step for step in reap["steps"] if "run" in step]
+        self.assertEqual(
+            step["run"].strip(), "python .github/scripts/reap_superseded_merge_queue_runs.py --wait ${DRY_RUN}"
+        )
+        self.assertEqual(step["env"]["DRY_RUN"], "${{ inputs.dry_run && '--dry-run' || '' }}")
+
+    # Any command of a tool that can compile, whichever one it is.
+    BUILD_COMMAND = re.compile(r"(?:^|[\s;&|(`'\"/])(?:cargo|make|rustc|\$[({]?MAKE[)}]?)(?:[\s;&|)`'\"]|$)")
+
+    def build_lines(self, step):
+        lines = [re.sub(r'\becho\s+"[^"$`]*"', "", line).strip() for line in str(step.get("run", "")).splitlines()]
+        return [i for i, line in enumerate(lines) if not line.startswith("#") and self.BUILD_COMMAND.search(line)]
+
+    def test_build_lines_sees_every_way_to_start_a_compile(self):
+        for line in ("cargo build", "cargo +stable test --no-run", "  env A=1 cargo rustc -p spice", "cargo \\", "make", "make -C . install",
+                     "$(MAKE) install", "$MAKE install", "${MAKE} install", 'echo "x"; cargo check', 'echo "$(cargo build)"',
+                     'echo "$(make)"', 'echo "`make`"', "cd x&&make&&cd ..", '"$HOME/.cargo/bin/cargo" build', "rustc x.rs"):
+            self.assertEqual(self.build_lines({"run": "set -e\n" + line}), [1], line)
+        for line in ("# cargo build", 'echo "run cargo build yourself"', 'cp "$HOME/.cargo/config" x', "makedir x", "cmake-version", "ls target"):
+            self.assertEqual(self.build_lines({"run": line}), [], line)
+
     def test_merge_queue_binary_handoffs(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
         jobs = yaml.safe_load((workflows / "e2e_test_ci.yml").read_text())["jobs"]
@@ -3058,17 +3171,73 @@ cp "$EXPECTED_KEY" "$4"
         def transfers(job):
             return [s for s in job["steps"] if s.get("uses") == "$/.github/actions/queue-binaries"]
 
+        unset = "unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL"
+
+        def unset_before(step):
+            lines = [line.strip() for line in step["run"].splitlines()]
+            self.assertIn(unset, lines, step["name"])
+            self.assertLess(lines.index(unset), self.build_lines(step)[0], step["name"])
+
         for build in ("linux", "linux_cli"):
-            self.assertNotIn("id-token", jobs["build_" + build].get("permissions", {}))
+            push = jobs["build_" + build]
+            self.assertNotIn("id-token", push.get("permissions", {}))
+            self.assertTrue(check_workflow_yaml._requires(push["if"], "github.event_name != 'merge_group'"), push["if"])
             queue = jobs["queue_" + build]
             self.assertEqual(queue["permissions"], {"contents": "read", "id-token": "write"})
-            self.assertIn("github.event_name == 'merge_group'", queue["if"])
+            self.assertEqual(queue["environment"], "secret-free")
+            self.assertTrue(check_workflow_yaml._requires(queue["if"], "github.event_name == 'merge_group'"), queue["if"])
             self.assertEqual(queue["needs"], "check_changes")
             self.assertIn("queue_" + build, jobs["e2e-gate"]["needs"])
-            self.assertEqual(queue["steps"], jobs["build_" + build]["steps"])
+            self.assertEqual(queue["steps"], push["steps"])
             [publish] = transfers(queue)
             self.assertEqual(publish["with"]["operation"], "put")
-            self.assertIn("github.event_name == 'merge_group'", publish["if"])
+            self.assertTrue(check_workflow_yaml._requires(publish["if"], "github.event_name == 'merge_group'"), publish["if"])
+            # The queue copy compiles through the compiler cache, and runs every dependency's build
+            # script: its store credentials reach the compiler cache alone, go to no step, and a
+            # store that does not answer costs the cache and not the merge group. The push copy has
+            # the same steps and no token, and each of these steps requires a merge group.
+            steps = queue["steps"]
+            [exchange] = [s for s in steps if s.get("uses") == "$/.github/actions/rustfs-credentials"]
+            self.assertEqual(exchange["id"], "compiler-cache")
+            self.assertEqual(exchange["if"], "github.event_name == 'merge_group' && vars.TEST_MINIO_ENDPOINT != ''")
+            self.assertIs(exchange["continue-on-error"], True)
+            self.assertEqual(exchange["with"], {
+                "endpoint": "${{ vars.TEST_MINIO_ENDPOINT }}", "duration-seconds": "15600",
+                "session-policy": "compiler-cache", "export-env": "false",
+            })
+            self.assertGreaterEqual(int(exchange["with"]["duration-seconds"]), queue["timeout-minutes"] * 60)
+            # Room for a compile without the cache, cut by the step before the job's own bound.
+            [compile_step] = [s for s in steps if s.get("id") == "build"]
+            self.assertEqual(
+                (compile_step["timeout-minutes"], queue["timeout-minutes"], push["timeout-minutes"]), (210, 260, 260)
+            )
+            [cache] = [s for s in steps if s.get("uses") == "$/.github/actions/setup-sccache"]
+            self.assertEqual(cache["if"], "github.event_name == 'merge_group' && steps.compiler-cache.outcome == 'success'")
+            self.assertEqual(cache["with"], {
+                "minio_endpoint": "${{ vars.TEST_MINIO_ENDPOINT }}",
+                "minio_access_key": "${{ steps.compiler-cache.outputs.access-key-id }}",
+                "minio_secret_key": "${{ steps.compiler-cache.outputs.secret-access-key }}",
+                "minio_session_token": "${{ steps.compiler-cache.outputs.session-token }}",
+            })
+            self.assertLess(steps.index(exchange), steps.index(cache))
+            # Every step that compiles comes after the cache, and drops the token's request
+            # variables before its first compile.
+            compiles = [s for s in steps if self.build_lines(s)]
+            self.assertEqual(len(compiles), 1, [s.get("name") for s in compiles])
+            actions = [s for s in steps if s.get("uses") == "$/.github/actions/build-spiced"]
+            self.assertEqual(len(actions), build == "linux")
+            for step in compiles + actions:
+                self.assertLess(steps.index(cache), steps.index(step), step.get("name"))
+            for step in compiles:
+                unset_before(step)
+            self.assertFalse([s for s in steps if "rust-cache" in str(s.get("uses", ""))])
+        action = yaml.safe_load((workflows.parent / "actions" / "build-spiced" / "action.yml").read_text())
+        compiles = [s for s in action["runs"]["steps"] if self.build_lines(s)]
+        self.assertEqual(len(compiles), 3, [s.get("name") for s in compiles])
+        for step in compiles:
+            unset_before(step)
+            # Nothing pins the wrapper: each inherits what setup-sccache's pre-flight decided.
+            self.assertNotIn("RUSTC_WRAPPER", step.get("env", {}))
         for name in ("test_openai_model", "test_cold_start_unkeyed_append", "test_spicescript",
                      "queue_gh_connector", "queue_cloud_connect", "gh_connector_live"):
             job = jobs[name]
