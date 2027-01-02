@@ -41,7 +41,11 @@ use url::Url;
 use vortex::VortexSessionDefault;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::arrow::ArrowSessionExt;
-use vortex::file::{EOF_SIZE, MAX_POSTSCRIPT_SIZE, WriteOptionsSessionExt};
+use vortex::buffer::ByteBuffer;
+use vortex::file::{
+    EOF_SIZE, MAX_POSTSCRIPT_SIZE, OpenOptionsSessionExt, VortexWriteOptions,
+    WriteOptionsSessionExt, WriteStrategyBuilder,
+};
 use vortex::io::VortexWrite;
 use vortex::io::object_store::ObjectStoreWrite;
 use vortex::session::VortexSession;
@@ -145,6 +149,17 @@ pub(super) async fn write_file(
     ids: &[i64],
     values: &[i64],
 ) -> u64 {
+    let options = VortexSession::default().write_options();
+    write_file_with(store, name, ids, values, options).await
+}
+
+async fn write_file_with(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    ids: &[i64],
+    values: &[i64],
+    options: VortexWriteOptions,
+) -> u64 {
     let session = VortexSession::default();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -168,8 +183,7 @@ pub(super) async fn write_file(
     let mut writer = ObjectStoreWrite::new(Arc::clone(store), &path)
         .await
         .expect("open vortex file for writing");
-    session
-        .write_options()
+    options
         .write(&mut writer, stream)
         .await
         .expect("write vortex file");
@@ -236,9 +250,17 @@ async fn assert_exact_rows(ctx: &SessionContext, ids: &[i64], values: &[i64]) {
 }
 
 async fn setup(ids: &[i64], values: &[i64]) -> (Arc<RecordingStore>, SessionContext, u64) {
+    setup_with(ids, values, VortexSession::default().write_options()).await
+}
+
+async fn setup_with(
+    ids: &[i64],
+    values: &[i64],
+    options: VortexWriteOptions,
+) -> (Arc<RecordingStore>, SessionContext, u64) {
     let recording = Arc::new(RecordingStore::new());
     let store = Arc::clone(&recording) as Arc<dyn ObjectStore>;
-    let size = write_file(&store, "data/part-000.vortex", ids, values).await;
+    let size = write_file_with(&store, "data/part-000.vortex", ids, values, options).await;
 
     // The ordinary factory has no segment cache unless one is requested.
     let factory = Arc::new(VortexFormatFactory::new());
@@ -479,6 +501,80 @@ async fn large_file_second_scan_reuses_the_footer() {
         "second scan reuses the footer: {second:?}"
     );
     assert_exact_rows(&ctx, &ids, &values).await;
+}
+
+/// A query for a value that no row has, and that no filter wrongly holds, reads no rows
+/// from a file with filters, and all of the column's from one without.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_reads_the_filters_in_place_of_the_rows() {
+    // Spread over the type's range, as hashes are: other integers get no filters.
+    const SPREAD: u32 = 23;
+    const ABSENT: i64 = 5 << (36 + SPREAD);
+    let ids = (0..65_536).collect::<Vec<i64>>();
+    let mut values = random_values(65_536, 0);
+    for value in &mut values {
+        *value <<= SPREAD;
+    }
+    assert!(!values.contains(&ABSENT), "no row has the value");
+    let last = values[65_535];
+    let session = VortexSession::default();
+    let filters =
+        cayenne_bloom_filter::with_zone_filters(WriteStrategyBuilder::from_session(&session), []);
+    for (options, filtered) in [
+        (session.write_options(), false),
+        (filters.configure(session.write_options()), true),
+    ] {
+        let (recording, ctx, _) = setup_with(&ids, &values, options).await;
+        let path = Path::from("data/part-000.vortex");
+        let stored = recording.get(&path).await.expect("get the file");
+        let file = session
+            .open_options()
+            .open_buffer(stored.bytes().await.expect("read the file").to_vec())
+            .expect("open the file");
+        let columns = cayenne_bloom_filter::filtered_columns(file.footer()).expect("filters");
+        assert_eq!(columns.len(), usize::from(filtered), "the column of values");
+        let column = &file.footer().layout().children().expect("columns")[1];
+        let of_column = column.children().expect("rows and zone map")[0].segment_ids();
+        let segment = usize::try_from(*of_column[0]).expect("small");
+        let rows = file.footer().segment_map()[segment].byte_range();
+
+        let count = async |value: i64| {
+            recording.clear_gets();
+            let query = format!("SELECT count(*) FROM t WHERE v = {value}");
+            let batches = ctx.sql(&query).await.expect("plan").collect().await;
+            let batches = batches.expect("count");
+            let count = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("a count")
+                .value(0);
+            let read_rows = recording.gets().iter().any(|(_, range)| match range {
+                GetRange::Bounded(range) => range.start < rows.end && rows.start < range.end,
+                GetRange::Offset(_) | GetRange::Suffix(_) => true,
+            });
+            (count, read_rows)
+        };
+        // The first query also reads the footer.
+        assert_eq!(count(last).await.0, 1, "filtered: {filtered}");
+        assert_eq!(count(last).await, (1, true), "filtered: {filtered}");
+        assert_eq!(count(ABSENT).await, (0, !filtered), "filtered: {filtered}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_whose_footer_misplaces_its_filters_is_named_in_the_error() {
+    let options = VortexSession::default()
+        .write_options()
+        .with_metadata_segment("spice.bloom_filter.sbbf.v1", ByteBuffer::from(vec![1_u8]));
+    let (_, ctx, _) = setup_with(&[1, 2, 3], &[4, 5, 6], options).await;
+    let query = ctx.sql("SELECT id FROM t WHERE v = 5").await.expect("plan");
+    let error = query.collect().await.expect_err("the filters are missing");
+    assert_eq!(
+        error.to_string(),
+        "Execution error: Failed to open Vortex file data/part-000.vortex: \
+         the footer of a file of 3 rows does not describe its filters"
+    );
 }
 
 fn random_values(rows: u64, seed: u64) -> Vec<i64> {

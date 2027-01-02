@@ -11,6 +11,7 @@ use super::write_observer::VortexWriteObserver;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use cayenne_bloom_filter::FilteredTable;
 use datafusion_common::DataFusionError;
 use datafusion_common::Result as DFResult;
 use datafusion_common::ScalarValue;
@@ -73,7 +74,6 @@ use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteSummary;
 use vortex::io::VortexWrite;
-use vortex::layout::LayoutStrategy;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_set::HashSet;
 
@@ -763,7 +763,7 @@ pub(super) struct FileWriterConfig {
     /// Converts batches to Vortex arrays and drives the writer.
     pub(super) session: VortexSession,
     /// Replaces the writer's default layout strategy when set.
-    pub(super) strategy: Option<Arc<dyn LayoutStrategy>>,
+    pub(super) strategy: Option<FilteredTable>,
     /// How each file reaches the object store.
     pub(super) upload: FileUpload,
     /// The memory the staged small files of this write may hold until it
@@ -787,7 +787,7 @@ impl FileWriterConfig {
             .write_options()
             .with_additional_file_statistics(stat_aggregate_fn(Stat::Sum).into_iter().collect());
         let options = match &self.strategy {
-            Some(strategy) => options.with_strategy(Arc::clone(strategy)),
+            Some(strategy) => strategy.configure(options),
             None => options,
         };
         match &self.sorted {

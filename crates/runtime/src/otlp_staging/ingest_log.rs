@@ -39,6 +39,7 @@ use arrow::error::ArrowError;
 use arrow_ipc::CompressionType;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow_tools::batch_bytes::RetainedBatches;
 use data_accelerator_api::{HeldRows, StagedBatchForm, StagedCheckpoint, StagedRowsBound};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::future::BoxFuture;
@@ -454,7 +455,7 @@ pub(super) async fn read_replica(
             .into_iter()
             .map(|(id, payload)| {
                 decode(&payload)
-                    .map(|(_, batches)| (id, batches))
+                    .map(|(_, batches)| (id, RetainedBatches::from_ipc_decoded(batches)))
                     .map_err(|error| ReplicaReadError {
                         status: format!(
                             "record {id} of its ingest log does not hold an export: {error}"
@@ -464,7 +465,7 @@ pub(super) async fn read_replica(
             })
             .collect::<Result<Vec<_>, _>>()?;
         for (id, batches) in records {
-            home.held.hold(id, batches);
+            home.held.hold_replayed(id, batches);
         }
         Ok(())
     })
@@ -568,12 +569,10 @@ pub(super) async fn attach(
     }
     let mut queue = VecDeque::new();
     for (record, schema, batches) in replayed {
-        if found.as_ref().is_some_and(|found| record > found.seq) {
-            home.held.hold(record, batches);
-        } else {
-            home.held.hold(record, batches.clone());
-            queue.push_back(acknowledged(record, schema, batches));
+        if found.as_ref().is_none_or(|found| record <= found.seq) {
+            queue.push_back(acknowledged(record, schema, batches.as_slice().to_vec()));
         }
+        home.held.hold_replayed(record, batches);
     }
     if readable > 0 {
         tracing::debug!(
@@ -740,7 +739,7 @@ async fn readable_prefix_committed(
     ready && !stopping.is_cancelled() && !log.closed.is_cancelled()
 }
 
-type Replayed = Vec<(u64, SchemaRef, Vec<RecordBatch>)>;
+type Replayed = Vec<(u64, SchemaRef, RetainedBatches)>;
 
 /// Opens the log in `dir` and reads the records past `position` that can be read. When a file
 /// of the log cannot be read, also returns the state that file was read in. Blocks on file I/O.
@@ -766,7 +765,11 @@ fn open_with_requirement(
         });
     let mut before = file_states(dir);
     let mut read = |record: u64, payload: &[u8]| match decode(payload) {
-        Ok((schema, batches)) => replayed.push((record, schema, batches)),
+        // Measure on this blocking thread. Installation waits for the
+        // checkpoint recheck in attach, which runs on a Tokio worker.
+        Ok((schema, batches)) => {
+            replayed.push((record, schema, RetainedBatches::from_ipc_decoded(batches)));
+        }
         Err(error) => {
             undecoded.get_or_insert_with(|| {
                 format!("record {record} of its ingest log does not hold an export: {error}")
@@ -1731,6 +1734,10 @@ mod tests {
             self.0.lock().push((position, ids(&rows)));
         }
 
+        fn hold_replayed(&self, position: u64, rows: RetainedBatches) {
+            self.0.lock().push((position, ids(rows.as_slice())));
+        }
+
         fn release_through(&self, position: u64) {
             self.0.lock().retain(|(held, _)| *held > position);
         }
@@ -1801,6 +1808,11 @@ mod tests {
             self.expired.store(true, Ordering::Release);
         }
 
+        fn hold_replayed(&self, position: u64, rows: RetainedBatches) {
+            self.rows.hold_replayed(position, rows);
+            self.expired.store(true, Ordering::Release);
+        }
+
         fn release_through(&self, position: u64) {
             self.rows.release_through(position);
         }
@@ -1860,7 +1872,7 @@ mod tests {
         drop(log);
         let (_, replayed, _) = open(dir.path(), 0).expect("reopen the synced log");
         assert_eq!(replayed.len(), 1);
-        assert_eq!(ids(&replayed[0].2), (0..20).collect::<Vec<_>>());
+        assert_eq!(ids(replayed[0].2.as_slice()), (0..20).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2054,7 +2066,7 @@ mod tests {
         let read = |replayed: &Replayed| -> Vec<(u64, Vec<i64>)> {
             replayed
                 .iter()
-                .map(|(record, _, batches)| (*record, ids(batches)))
+                .map(|(record, _, batches)| (*record, ids(batches.as_slice())))
                 .collect()
         };
         let segment = dir.path().join("000000.seg");
@@ -2192,7 +2204,12 @@ mod tests {
         assert_eq!(wal.append(old.clone()).wait().await.expect("raw export"), 1);
         drop(wal);
         let (wal, previous, _) = open(dir.path(), 0).expect("reopen raw log");
-        assert_eq!(previous, [(1, Arc::clone(&schema), first.clone())]);
+        let exports = |rows: Replayed| {
+            rows.into_iter()
+                .map(|(record, schema, batches)| (record, schema, batches.into_parts().0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(exports(previous), [(1, Arc::clone(&schema), first.clone())]);
         let (log, held) = ingest_log(wal);
         let log = Arc::new(log);
         assert_eq!(
@@ -2211,7 +2228,7 @@ mod tests {
         assert!(bytes[1].1.len() < raw.len());
         let (_wal, replay, _) = open(dir.path(), 0).expect("writer replay");
         assert_eq!(
-            replay,
+            exports(replay),
             vec![(1, Arc::clone(&schema), first), (2, schema, second)]
         );
     }
@@ -2477,7 +2494,7 @@ mod tests {
             .iter()
             .map(|(record, read_schema, batches)| {
                 assert_eq!(read_schema, &schema);
-                (*record, ids(batches))
+                (*record, ids(batches.as_slice()))
             })
             .collect();
         assert_eq!(
