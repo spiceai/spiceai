@@ -923,7 +923,7 @@ async fn providers_under_different_urls_share_files_and_ownership() {
     fixture.settled().await;
     assert!(fixture.names().await.is_empty());
     assert_eq!(fixture.lookup_in(&view, "s1").await, (vec![1], true));
-    assert!(!fixture.runs().await.1.is_empty());
+    assert_ne!(fixture.runs().await.1.len(), 0);
     drop(view);
     for _ in 0..200 {
         if fixture.runs().await.1.is_empty() {

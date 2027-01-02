@@ -3582,9 +3582,9 @@ struct PersistenceCoordinator {
 impl PersistenceCoordinator {
     /// The coordinator of the runs under `root` of the store at `store_url`.
     fn for_runs(store_url: &str, root: &object_store::path::Path) -> Arc<Self> {
-        let location = format!("{store_url}/{root}");
         type Registry = HashMap<String, std::sync::Weak<PersistenceCoordinator>>;
         static REGISTRY: std::sync::OnceLock<Mutex<Registry>> = std::sync::OnceLock::new();
+        let location = format!("{store_url}/{root}");
         let mut registry = REGISTRY.get_or_init(Mutex::default).lock();
         registry.retain(|_, coordinator| coordinator.strong_count() > 0);
         if let Some(coordinator) = registry.get(&location).and_then(std::sync::Weak::upgrade) {
