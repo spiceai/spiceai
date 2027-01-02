@@ -197,6 +197,14 @@ pub enum Error {
     ))]
     OutcomeUnknown { dataset: String, cause: String },
 
+    /// The writer stopped writing the dataset while it stored the rows of an
+    /// append, which may have committed. The dataset keeps one row per primary
+    /// key, so they may be sent again ([`AppendAgain`]).
+    #[snafu(display(
+        "The outcome of rows of dataset '{dataset}' sent to the instance that writes it is unknown: {cause}. Send them again; the dataset keeps one row per primary key"
+    ))]
+    WriterChanged { dataset: String, cause: String },
+
     /// Another instance writes the dataset, and this instance has neither
     /// cluster mTLS nor the insecure opt-in for the cluster channel. Nothing
     /// was sent.
@@ -686,6 +694,13 @@ fn reach(
 ) -> Result<(Arc<str>, Option<tonic::transport::ClientTlsConfig>)> {
     let tls = cluster_channel(&df.cluster_config, dataset, id)?;
     let Some(endpoint) = util::instance_id::endpoint_of(id) else {
+        if !util::instance_id::names_no_endpoint(id) {
+            return NotSentSnafu {
+                dataset,
+                cause: format!("instance '{id}' is taking writing it over"),
+            }
+            .fail();
+        }
         return NotSentSnafu {
             dataset,
             cause: format!(
@@ -776,14 +791,75 @@ fn refuses_writes_now(df: &DataFusion, dataset: &str) -> Option<String> {
     }
 }
 
-/// Whether a write to `dataset` failed with `error` before any of it ran,
-/// because this instance stopped writing the dataset while the write waited
-/// its turn.
-fn refused_unwritten(df: &DataFusion, dataset: &str, error: &crate::datafusion::Error) -> bool {
-    matches!(
-        error,
-        crate::datafusion::Error::UnableToPlanTableInsert { .. }
-    ) && refuses_writes_now(df, dataset).is_some()
+/// Why an append this instance did not complete may be sent again, to the
+/// instance that writes its dataset now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppendAgain {
+    /// None of it ran.
+    Unwritten,
+    /// Its rows may have been stored, in a dataset that keeps one row per
+    /// primary key: stored twice, they are kept once.
+    Keyed,
+}
+
+impl AppendAgain {
+    /// The metadata key that marks an error status as [`Self::Keyed`]. An
+    /// instance that does not know it reads an unknown outcome.
+    const KEYED: &'static str = "spice-append-again";
+
+    /// For an append to `dataset` that failed with `error`: `None` when this
+    /// instance still writes it, or its rows might be stored twice.
+    fn of(df: &DataFusion, dataset: &str, error: &crate::datafusion::Error) -> Option<Self> {
+        refuses_writes_now(df, dataset)?;
+        match error {
+            crate::datafusion::Error::UnableToPlanTableInsert { .. } => Some(Self::Unwritten),
+            crate::datafusion::Error::UnableToExecuteTableInsert { .. }
+                if keeps_one_row_per_key(df, dataset) =>
+            {
+                Some(Self::Keyed)
+            }
+            _ => None,
+        }
+    }
+
+    fn keyed_status(error: &crate::datafusion::Error) -> Status {
+        let mut status = Status::aborted(error.to_string());
+        status.metadata_mut().insert(
+            Self::KEYED,
+            tonic::metadata::MetadataValue::from_static("keyed"),
+        );
+        status
+    }
+
+    fn is_keyed(status: &Status) -> bool {
+        status.code() == tonic::Code::Aborted
+            && status
+                .metadata()
+                .get(Self::KEYED)
+                .is_some_and(|value| value == "keyed")
+    }
+}
+
+/// Whether `dataset`'s acceleration has a primary key, of which it keeps one row.
+fn keeps_one_row_per_key(df: &DataFusion, dataset: &str) -> bool {
+    df.get_table_sync(&TableReference::parse_str(dataset))
+        .and_then(|provider| {
+            spice_table::find_layer::<AcceleratedTable>(
+                provider.as_ref(),
+                spice_table::LayerWalk::Read,
+            )
+            .map(AcceleratedTable::get_accelerator)
+        })
+        .is_some_and(|accelerator| {
+            accelerator.constraints().is_some_and(|constraints| {
+                constraints.iter().any(|constraint| {
+                    matches!(
+                        constraint,
+                        datafusion::common::Constraint::PrimaryKey(key) if !key.is_empty()
+                    )
+                })
+            })
+        })
 }
 
 /// Why [`append`] did not store the rows.
@@ -832,10 +908,11 @@ pub(crate) async fn append(
     deadline: tokio::time::Instant,
 ) -> std::result::Result<(), AppendFailure> {
     let dataset = crate::otlp_staging::staged_name(table);
+    let mut may_be_stored = false;
     loop {
         if append_elsewhere(df, &dataset, &batches, Some(signal), deadline)
             .await
-            .map_err(AppendFailure::Elsewhere)?
+            .map_err(|cause| AppendFailure::Elsewhere(after_attempt(may_be_stored, cause)))?
             .is_some()
         {
             return Ok(());
@@ -847,13 +924,20 @@ pub(crate) async fn append(
         };
         match df.write_data_storing(table, update, signal).await {
             Ok(()) => return Ok(()),
-            Err(error)
-                if refused_unwritten(df, &dataset, &error)
-                    && tokio::time::Instant::now() < deadline =>
-            {
+            Err(error) => {
+                let Some(again) = AppendAgain::of(df, &dataset, &error)
+                    .filter(|_| tokio::time::Instant::now() < deadline)
+                else {
+                    return Err(match error.into() {
+                        AppendFailure::Here(cause) => {
+                            AppendFailure::Here(after_attempt(may_be_stored, cause))
+                        }
+                        other => other,
+                    });
+                };
+                may_be_stored |= again == AppendAgain::Keyed;
                 tokio::time::sleep(WRITER_POLL).await;
             }
-            Err(error) => return Err(error.into()),
         }
     }
 }
@@ -865,7 +949,8 @@ pub(crate) async fn append(
 ///
 /// While the writer changes (it stopped, or this instance is taking the
 /// dataset over), nothing was sent, and the rows wait for the new writer until
-/// `deadline`. Only rows known not to be written are sent again.
+/// `deadline`. Rows are sent again only when none were written, or when
+/// writing them twice stores them once ([`AppendAgain`]).
 ///
 /// The rows go as Arrow IPC, in requests of at most [`MAX_INLINE_ROWS_BYTES`]
 /// sent one after another. Once any has been sent, this instance forgets its
@@ -931,6 +1016,17 @@ async fn append_elsewhere(
     Ok(Some(committed))
 }
 
+/// `cause`, why an append failed, after an earlier attempt that `may_be_stored`.
+fn after_attempt(may_be_stored: bool, cause: String) -> String {
+    if may_be_stored {
+        format!(
+            "the rows may have been stored by an instance that then stopped writing the dataset, and were sent again: {cause}"
+        )
+    } else {
+        cause
+    }
+}
+
 /// Append one request's `rows` where `dataset` is written, waiting for its
 /// writer until `deadline` ([`append_elsewhere`]). An append that waits holds
 /// `size` of [`WAITING_MIB`] in `waiting` until it ends.
@@ -943,6 +1039,33 @@ async fn append_request(
     size: u32,
     waiting: &mut Option<tokio::sync::SemaphorePermit<'static>>,
 ) -> std::result::Result<u64, String> {
+    let mut may_be_stored = false;
+    append_until(
+        df,
+        dataset,
+        rows,
+        signal,
+        deadline,
+        size,
+        waiting,
+        &mut may_be_stored,
+    )
+    .await
+    .map_err(|cause| after_attempt(may_be_stored, cause))
+}
+
+/// [`append_request`], noting whether an attempt `may_be_stored`.
+#[expect(clippy::too_many_arguments)]
+async fn append_until(
+    df: &DataFusion,
+    dataset: &str,
+    rows: Vec<u8>,
+    signal: Option<OtlpSignal>,
+    deadline: tokio::time::Instant,
+    size: u32,
+    waiting: &mut Option<tokio::sync::SemaphorePermit<'static>>,
+    may_be_stored: &mut bool,
+) -> std::result::Result<u64, String> {
     loop {
         let not_sent = match append_to(df, dataset) {
             AppendTo::Here => match append_inline_rows(df, dataset, &rows, signal).await {
@@ -952,6 +1075,10 @@ async fn append_request(
                 }
                 Ok(PublishOutcome::Refused { reason }) => return Err(reason),
                 Ok(other) => return Err(format!("this instance answered {other:?}")),
+                Err(status) if AppendAgain::is_keyed(&status) => {
+                    *may_be_stored = true;
+                    status.message().to_string()
+                }
                 Err(status) => {
                     return Err(format!(
                         "the rows may have been stored: {}",
@@ -961,15 +1088,28 @@ async fn append_request(
             },
             AppendTo::TakingOver(refusal) => refusal,
             AppendTo::Instance(writer) => {
-                // A writer this instance cannot reach by its configuration is
-                // no better reached later.
-                let (endpoint, tls) =
-                    reach(df, dataset, &writer).map_err(|error| error.to_string())?;
-                let change = Change::InlineRows(rows.clone());
-                match send_change_to(dataset, &writer, &endpoint, tls, change, signal)
-                    .await
-                    .map(|answer| answer.sent)
-                {
+                let sent = match reach(df, dataset, &writer) {
+                    Ok((endpoint, tls)) => {
+                        let change = Change::InlineRows(rows.clone());
+                        send_change_to(dataset, &writer, &endpoint, tls, change, signal)
+                            .await
+                            .map(|answer| answer.sent)
+                    }
+                    // Handed the dataset, the writer names its address once it
+                    // takes the dataset over.
+                    Err(Error::NotSent { cause, .. })
+                        if !util::instance_id::names_no_endpoint(&writer) =>
+                    {
+                        Err(Error::NotSent {
+                            dataset: dataset.to_string(),
+                            cause,
+                        })
+                    }
+                    // A writer this instance cannot reach by its configuration
+                    // is no better reached later.
+                    Err(error) => return Err(error.to_string()),
+                };
+                match sent {
                     Ok(Sent::Committed { rows }) => {
                         if let Some(signal) = signal {
                             count_forwarded(dataset, signal, rows);
@@ -987,6 +1127,10 @@ async fn append_request(
                         ));
                     }
                     Err(Error::NotSent { cause, .. }) => cause,
+                    Err(Error::WriterChanged { cause, .. }) => {
+                        *may_be_stored = true;
+                        cause
+                    }
                     Err(Error::OutcomeUnknown { cause, .. }) => {
                         return Err(format!("the rows may have been stored: {cause}"));
                     }
@@ -1169,10 +1313,11 @@ async fn append_inline_rows(
                         reason: replaced_reason(dataset, signal),
                     })
                 }
-                (error, _) if refused_unwritten(df, dataset, &error) => {
-                    Ok(PublishOutcome::NotPublisher)
-                }
-                (error, _) => Err(Status::internal(error.to_string())),
+                (error, _) => match AppendAgain::of(df, dataset, &error) {
+                    Some(AppendAgain::Unwritten) => Ok(PublishOutcome::NotPublisher),
+                    Some(AppendAgain::Keyed) => Err(AppendAgain::keyed_status(&error)),
+                    None => Err(Status::internal(error.to_string())),
+                },
             };
         }
     }
@@ -1563,7 +1708,7 @@ impl ForwardOutcome {
                 }
             },
             Err(Error::NotSent { .. } | Error::ClusterChannelRequired { .. }) => Self::NotStored,
-            Err(Error::OutcomeUnknown { .. }) => Self::Unknown,
+            Err(Error::OutcomeUnknown { .. } | Error::WriterChanged { .. }) => Self::Unknown,
         }
     }
 
@@ -1758,6 +1903,13 @@ fn classify_reply(reply: PublishReply, dataset: &str, id: &str) -> Result<Sent> 
 /// request it could not read or the caller may not make are definite, since
 /// they come before the commit; anything else may have committed.
 fn classify_status(status: &Status, dataset: &str, id: &str) -> Result<Sent> {
+    if AppendAgain::is_keyed(status) {
+        return WriterChangedSnafu {
+            dataset,
+            cause: format!("its writer '{id}' answered: {status}"),
+        }
+        .fail();
+    }
     match status.code() {
         tonic::Code::InvalidArgument
         | tonic::Code::PermissionDenied
@@ -2184,7 +2336,7 @@ async fn test_hook_send(df: &DataFusion, dataset: &str, batch: &[u8]) -> serde_j
         Err(Error::NotSent { cause, .. }) => {
             serde_json::json!({ "outcome": "not_sent", "cause": cause })
         }
-        Err(Error::OutcomeUnknown { cause, .. }) => {
+        Err(Error::OutcomeUnknown { cause, .. } | Error::WriterChanged { cause, .. }) => {
             serde_json::json!({ "outcome": "outcome_unknown", "cause": cause })
         }
         Err(error @ Error::ClusterChannelRequired { .. }) => {
@@ -2608,6 +2760,36 @@ pub(crate) mod tests {
                     Err(Error::OutcomeUnknown { .. })
                 ),
                 "{code:?}"
+            );
+        }
+        // Only the writer's own mark says that rows may be stored twice.
+        let error = crate::datafusion::Error::AppendGroupOutcomeUnknown {
+            table_name: "t".to_string(),
+        };
+        let outcome = classify_status(&AppendAgain::keyed_status(&error), "t", "a");
+        assert_eq!(
+            ForwardOutcome::of(&outcome.map(Answer::of)),
+            ForwardOutcome::Unknown
+        );
+        let marked = AppendAgain::keyed_status(&error);
+        assert!(matches!(
+            classify_status(&marked, "t", "a"),
+            Err(Error::WriterChanged { dataset, .. }) if dataset == "t"
+        ));
+        let mut other_value = marked.clone();
+        other_value.metadata_mut().insert(
+            AppendAgain::KEYED,
+            tonic::metadata::MetadataValue::from_static("false"),
+        );
+        let other_code =
+            Status::with_metadata(tonic::Code::Internal, "failed", marked.metadata().clone());
+        for status in [Status::aborted("aborted"), other_value, other_code] {
+            assert!(
+                matches!(
+                    classify_status(&status, "t", "a"),
+                    Err(Error::OutcomeUnknown { .. })
+                ),
+                "{status:?}"
             );
         }
     }

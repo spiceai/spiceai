@@ -1040,9 +1040,10 @@ impl UnitLease {
             Role::Standby {
                 holder,
                 holder_endpoint,
+                handed_over,
                 ..
             } => {
-                note_holder_endpoint(holder.as_deref(), holder_endpoint.as_deref());
+                note_holder_endpoint(holder.as_deref(), holder_endpoint.as_deref(), handed_over);
                 held.generation = 0;
                 *self.deadline.lock() = None;
                 return Ok(Found::Standby { holder });
@@ -1373,9 +1374,10 @@ impl UnitLease {
             Role::Standby {
                 holder,
                 holder_endpoint,
+                handed_over,
                 ..
             } => {
-                note_holder_endpoint(holder.as_deref(), holder_endpoint.as_deref());
+                note_holder_endpoint(holder.as_deref(), holder_endpoint.as_deref(), handed_over);
                 Some(holder)
             }
             Role::Unsupported => Some(None),
@@ -2293,13 +2295,18 @@ fn holder_deadline_boot_ns(started_boot_ns: u64, duration: std::time::Duration) 
 /// Remember where the instance `holder` holding a lease is reached, for
 /// sending it what only it may commit. A lease that names no endpoint for its
 /// holder forgets the one recorded: the holder restarted without one, and the
-/// address it named before may reach another instance or none.
-fn note_holder_endpoint(holder: Option<&str>, endpoint: Option<&str>) {
+/// address it named before may reach another instance or none. A lease
+/// `handed_over` to an instance that has not taken it yet does not say where
+/// that instance is reached, so what its other leases named is kept.
+fn note_holder_endpoint(holder: Option<&str>, endpoint: Option<&str>, handed_over: bool) {
     match (holder, endpoint) {
         (Some(holder), Some(endpoint)) => {
             util::instance_id::record_instance_endpoint(holder, endpoint);
         }
-        (Some(holder), None) => util::instance_id::forget_instance_endpoint(holder),
+        (Some(holder), None) if handed_over => {
+            util::instance_id::expect_instance_endpoint(holder);
+        }
+        (Some(holder), None) => util::instance_id::record_no_instance_endpoint(holder),
         (None, _) => {}
     }
 }
@@ -2313,13 +2320,33 @@ mod tests {
     #[test]
     fn a_lease_naming_no_endpoint_forgets_its_holders_earlier_one() {
         let holder = "note-holder-endpoint-test-instance";
-        super::note_holder_endpoint(Some(holder), Some("http://10.0.0.7:50052"));
+        super::note_holder_endpoint(Some(holder), Some("http://10.0.0.7:50052"), false);
         assert_eq!(
             util::instance_id::endpoint_of(holder).as_deref(),
             Some("http://10.0.0.7:50052")
         );
-        super::note_holder_endpoint(Some(holder), None);
+        super::note_holder_endpoint(Some(holder), None, false);
         assert_eq!(util::instance_id::endpoint_of(holder), None);
+        assert!(util::instance_id::names_no_endpoint(holder));
+    }
+
+    /// Only a lease an instance holds says that it names no endpoint: one
+    /// handed to it says nothing yet.
+    #[test]
+    fn a_lease_handed_over_says_nothing_about_its_holders_endpoint() {
+        let holder = "note-handed-over-test-instance";
+        super::note_holder_endpoint(Some(holder), None, false);
+        super::note_holder_endpoint(Some(holder), None, true);
+        assert_eq!(util::instance_id::endpoint_of(holder), None);
+        assert!(!util::instance_id::names_no_endpoint(holder));
+
+        // The other leases it holds still say where it is reached.
+        super::note_holder_endpoint(Some(holder), Some("http://10.0.0.7:50052"), false);
+        super::note_holder_endpoint(Some(holder), None, true);
+        assert_eq!(
+            util::instance_id::endpoint_of(holder).as_deref(),
+            Some("http://10.0.0.7:50052")
+        );
     }
 
     /// A failure to reach the writer lease says what this instance cannot do meanwhile, by

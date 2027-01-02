@@ -2530,7 +2530,10 @@ async fn send_until_definite(
                 }
                 error.to_string()
             }
-            Err(staged_ingest::Error::OutcomeUnknown { cause, .. }) => {
+            Err(
+                staged_ingest::Error::OutcomeUnknown { cause, .. }
+                | staged_ingest::Error::WriterChanged { cause, .. },
+            ) => {
                 let cause = format!("its staged batch outcome is unknown: {cause}");
                 outcome_unknown.get_or_insert_with(|| cause.clone());
                 cause
