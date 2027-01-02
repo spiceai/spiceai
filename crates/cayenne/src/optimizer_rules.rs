@@ -142,8 +142,8 @@ use datafusion_common::stats::Precision;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
-use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{Column, UnKnownColumn};
+use datafusion_physical_expr::{AcrossPartitions, PhysicalExpr};
 use datafusion_physical_plan::repartition::RepartitionExec;
 use runtime_datafusion::execution_plan::schema_cast::SchemaCastScanExec;
 use runtime_datafusion::extension::bytes_processed::BytesProcessedExec;
@@ -1310,10 +1310,20 @@ fn try_rewrite_oversized_join(
             gate_bytes,
             hash_join_count,
         ) else {
-            if !should_spill_unknown_size_join(hash_join) {
-                return Ok(None);
+            if should_spill_unknown_size_join(hash_join) {
+                return partitioned_sort_merge_rewrite(hash_join);
             }
-            return partitioned_sort_merge_rewrite(hash_join);
+            // TPC-H Q21 anti-joins against every late `lineitem` row. The filter
+            // makes the estimate inexact, and the build does not fit the pool.
+            if inexact_semi_anti_build_outgrows_pool_share(
+                hash_join,
+                &optimizer_config,
+                gate_bytes,
+                hash_join_count,
+            ) {
+                return finish_sort_merge_rewrite(hash_join, false);
+            }
+            return Ok(None);
         };
         fire
     } else {
@@ -1353,6 +1363,74 @@ fn build_side_outgrows_pool_share(
     hash_join_count: usize,
 ) -> Option<bool> {
     let build_row_count = build_input_row_estimate(hash_join)?;
+    build_rows_outgrow_pool_share(
+        hash_join,
+        build_row_count,
+        optimizer_config,
+        gate_bytes,
+        hash_join_count,
+    )
+}
+
+/// Does an inexact row estimate already put the build side of a semi or anti
+/// join over its share of the pool?
+///
+/// The estimate of a filtered scan is often the row count of the whole table, so
+/// on its own it says little. It decides only when the join builds on its larger
+/// input: a sort-merge join then sorts a smaller input besides, which stays cheap
+/// even if the build side would have fit. Building on the smaller input, an
+/// overestimate would sort a much larger probe side to avoid a small hash table
+/// (TPC-H Q4 estimates 150M `orders` rows, keeps 5.7M and probes `lineitem`).
+///
+/// `false` never means that the build side fits, only that the estimates give no
+/// reason to spill. Semi and anti joins return rows of one input unchanged, so
+/// unlike an inner self-join (see [`is_unknown_size_self_join`]) they need no
+/// same-named-key exclusion.
+fn inexact_semi_anti_build_outgrows_pool_share(
+    hash_join: &HashJoinExec,
+    optimizer_config: &CayenneOptimizerConfig,
+    gate_bytes: usize,
+    hash_join_count: usize,
+) -> bool {
+    if !matches!(
+        hash_join.join_type(),
+        JoinType::LeftSemi | JoinType::RightSemi | JoinType::LeftAnti | JoinType::RightAnti,
+    ) {
+        return false;
+    }
+    let row_estimate = |input: &Arc<dyn ExecutionPlan>| {
+        StatisticsContext::new()
+            .compute(input.as_ref(), &StatisticsArgs::new())
+            .map_or(Precision::Absent, |statistics| statistics.num_rows)
+    };
+    let Precision::Inexact(build_row_count) = row_estimate(hash_join.left()) else {
+        return false;
+    };
+    let builds_on_larger_input = row_estimate(hash_join.right())
+        .get_value()
+        .is_some_and(|probe_row_count| build_row_count > *probe_row_count);
+    if !builds_on_larger_input {
+        return false;
+    }
+    build_rows_outgrow_pool_share(
+        hash_join,
+        build_row_count,
+        optimizer_config,
+        gate_bytes,
+        hash_join_count,
+    )
+    .unwrap_or(false)
+}
+
+/// Compares the estimated size of a build side of `build_row_count` rows with
+/// the join's share of the pool. `None` when a column's width is unknown.
+fn build_rows_outgrow_pool_share(
+    hash_join: &HashJoinExec,
+    build_row_count: usize,
+    optimizer_config: &CayenneOptimizerConfig,
+    gate_bytes: usize,
+    hash_join_count: usize,
+) -> Option<bool> {
     let estimated_build_bytes =
         build_side_memory_estimate(hash_join.left().as_ref(), build_row_count)?;
 
@@ -1406,6 +1484,98 @@ fn build_side_outgrows_pool_share(
     Some(fire)
 }
 
+/// The input of `plan` if it is a sort whose order the join-key sort replaces.
+/// A sort with a `fetch` also picks rows, so it stays, and so does one whose input
+/// has more partitions than the sort reports.
+fn without_sort(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    match plan.downcast_ref::<SortExec>() {
+        Some(sort)
+            if sort.fetch().is_none()
+                && sort.input().output_partitioning().partition_count()
+                    == plan.output_partitioning().partition_count() =>
+        {
+            Arc::clone(sort.input())
+        }
+        _ => Arc::clone(plan),
+    }
+}
+
+/// Sort `join` as `hash_join` orders its output, unless it already is.
+///
+/// A hash join keeps the order of its probe side, and `DataFusion` pushes an
+/// `ORDER BY` below the join because of it. This rule runs after the sorts are
+/// placed, so nothing above the join would sort its rows again. `None` when the
+/// output has several unrelated orderings, which one sort cannot restore.
+fn restore_hash_join_ordering(
+    join: Arc<dyn ExecutionPlan>,
+    hash_join: &HashJoinExec,
+) -> Result<Option<Arc<dyn ExecutionPlan>>, DataFusionError> {
+    let orderings = hash_join.properties().equivalence_properties().oeq_class();
+    let missing = |plan: &Arc<dyn ExecutionPlan>| -> Result<Option<LexOrdering>, DataFusionError> {
+        for ordering in orderings.iter() {
+            if !plan
+                .properties()
+                .equivalence_properties()
+                .ordering_satisfy(ordering.clone())?
+            {
+                return Ok(Some(ordering.clone()));
+            }
+        }
+        Ok(None)
+    };
+    let Some(ordering) = missing(&join)? else {
+        return Ok(Some(join));
+    };
+    let sorted: Arc<dyn ExecutionPlan> = Arc::new(
+        SortExec::new(ordering, join)
+            .with_preserve_partitioning(true)
+            // `TopK` panics on a fetch of 0. The caller's limit applies it instead.
+            .with_fetch(hash_join.fetch().filter(|&fetch| fetch > 0)),
+    );
+    Ok(missing(&sorted)?.is_none().then_some(sorted))
+}
+
+/// Whether `SortMergeJoinExec` answers a join on these keys as `HashJoinExec`
+/// does.
+///
+/// The sort orders `-0.0` before `0.0`, but the merge takes them as equal. When
+/// more of the key follows, in another key or in the rest of a list or struct,
+/// `(-0.0, 5), (0.0, 3)` is out of order for the merge and it can pass over
+/// matching rows.
+fn sort_merge_join_supports_keys(hash_join: &HashJoinExec) -> Result<bool, DataFusionError> {
+    let (left_schema, right_schema) = (hash_join.left().schema(), hash_join.right().schema());
+    let last = hash_join.on().len().saturating_sub(1);
+    for (position, (left_key, right_key)) in hash_join.on().iter().enumerate() {
+        for key_type in [
+            left_key.data_type(&left_schema)?,
+            right_key.data_type(&right_schema)?,
+        ] {
+            if contains_float(&key_type) && (position < last || key_type.is_nested()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn contains_float(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, value_type) => contains_float(value_type),
+        DataType::RunEndEncoded(_, field)
+        | DataType::List(field)
+        | DataType::ListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::LargeList(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => contains_float(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| contains_float(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_float(field.data_type())),
+        _ => data_type.is_floating(),
+    }
+}
+
 /// Replace `hash_join` with a spillable `SortMergeJoinExec`.
 ///
 /// `coalesce_sorts` collapses each side to one partition before sorting.
@@ -1417,6 +1587,10 @@ fn finish_sort_merge_rewrite(
     hash_join: &HashJoinExec,
     coalesce_sorts: bool,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>, DataFusionError> {
+    if !sort_merge_join_supports_keys(hash_join)? {
+        return Ok(None);
+    }
+
     let sort_options = vec![SortOptions::default(); hash_join.on().len()];
     let Some(left_ordering) = join_key_ordering(
         hash_join
@@ -1447,14 +1621,14 @@ fn finish_sort_merge_rewrite(
     let left: Arc<dyn ExecutionPlan> = Arc::new(
         SortExec::new(
             left_ordering,
-            coalesce_for_spillable_sort(Arc::clone(hash_join.left()), coalesce_sorts),
+            coalesce_for_spillable_sort(without_sort(hash_join.left()), coalesce_sorts),
         )
         .with_preserve_partitioning(true),
     );
     let right: Arc<dyn ExecutionPlan> = Arc::new(
         SortExec::new(
             right_ordering,
-            coalesce_for_spillable_sort(Arc::clone(hash_join.right()), coalesce_sorts),
+            coalesce_for_spillable_sort(without_sort(hash_join.right()), coalesce_sorts),
         )
         .with_preserve_partitioning(true),
     );
@@ -1480,6 +1654,18 @@ fn finish_sort_merge_rewrite(
         return Ok(None);
     };
     let join = if coalesce_sorts {
+        // Coalescing mixes the rows of partitions that each hold one value of a
+        // column, and a parent may rely on that value being constant.
+        if output_partitioning.partition_count() > 1
+            && hash_join
+                .properties()
+                .equivalence_properties()
+                .constants()
+                .iter()
+                .any(|constant| constant.across_partitions == AcrossPartitions::Heterogeneous)
+        {
+            return Ok(None);
+        }
         let Some(join) = restore_hash_join_partitioning(join, &output_partitioning, hash_join)?
         else {
             return Ok(None);
@@ -1487,6 +1673,9 @@ fn finish_sort_merge_rewrite(
         join
     } else {
         join
+    };
+    let Some(join) = restore_hash_join_ordering(join, hash_join)? else {
+        return Ok(None);
     };
     // `LimitPushdown` folds a `LIMIT` above a hash join into the join's `fetch`,
     // and drops the limit node when nothing above the join merges partitions, so
@@ -2708,7 +2897,7 @@ mod tests {
     use crate::provider::CayenneAccelerationExec;
     use crate::provider::scan::ScanDynamicFilter;
     use arrow::array::{Decimal128Array, Int32Array, Int64Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use arrow::record_batch::RecordBatch;
     use datafusion::common::{JoinType, NullEquality};
     use datafusion::config::ConfigOptions;
@@ -2744,7 +2933,7 @@ mod tests {
         Column, DynamicFilterPhysicalExpr, cast, col, lit,
     };
     use datafusion_physical_expr::projection::ProjectionExprs;
-    use datafusion_physical_expr::{PhysicalExpr, conjunction};
+    use datafusion_physical_expr::{AcrossPartitions, PhysicalExpr, conjunction};
     use datafusion_physical_plan::DisplayFormatType;
     use datafusion_physical_plan::filter_pushdown::{FilterPushdownPropagation, PushedDown};
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
@@ -6547,6 +6736,202 @@ mod tests {
             optimized.is::<HashJoinExec>(),
             "same-source anti joins with inexact preserved-side stats should stay as hash joins"
         );
+    }
+
+    /// The build side of TPC-H Q21's anti join is a filtered `lineitem` scan
+    /// joined on a same-named key. It spills only when the estimate is over the
+    /// gate and the join builds on its larger input.
+    #[test]
+    fn inexact_semi_anti_build_spills_only_when_estimated_over_the_memory_gate() {
+        let schema = order_line_schema();
+        let optimize = |build_rows, probe_rows, join_type| {
+            let join = Arc::new(hash_join_with_join_type(
+                cayenne_file_exec_with_num_rows(&schema, "order_line.vortex", build_rows),
+                cayenne_file_exec_with_num_rows(&schema, "order_line.vortex", probe_rows),
+                "order_id",
+                "order_id",
+                join_type,
+                NullEquality::NullEqualsNothing,
+            ));
+            let config = config_with_cayenne_optimizer(None, Some(0.125), Some(64 * 1024 * 1024));
+            optimize_anti_join_sort_merge_with_config(join, &config)
+        };
+        let large = Precision::Inexact(ANTI_JOIN_SORT_MERGE_MIN_ROWS + 1);
+        let small = Precision::Inexact(1_000);
+        for join_type in [
+            JoinType::LeftAnti,
+            JoinType::RightAnti,
+            JoinType::LeftSemi,
+            JoinType::RightSemi,
+        ] {
+            assert!(
+                optimize(large, small, join_type).is::<SortMergeJoinExec>(),
+                "{join_type}: a large build on the larger input should spill"
+            );
+            for (build, probe) in [
+                (Precision::Inexact(1_001), small),
+                (Precision::Absent, small),
+                (large, large),
+                (large, Precision::Inexact(ANTI_JOIN_SORT_MERGE_MIN_ROWS * 4)),
+                (large, Precision::Absent),
+            ] {
+                assert!(
+                    optimize(build, probe, join_type).is::<HashJoinExec>(),
+                    "{join_type}: build {build:?} and probe {probe:?} give no reason to spill"
+                );
+            }
+        }
+        // TPC-DS Q4/Q11/Q74 `year_total` self-joins are inner joins.
+        assert!(optimize(large, small, JoinType::Inner).is::<HashJoinExec>());
+    }
+
+    /// The sort that restores the hash join's order stops at the join's `fetch`,
+    /// except at 0, which `TopK` cannot run with. The limit above it always stays.
+    #[test]
+    fn a_restored_order_keeps_the_fetch_of_the_hash_join() {
+        let schema = order_line_schema();
+        let rows = Precision::Exact(ANTI_JOIN_SORT_MERGE_MIN_ROWS + 1);
+        let probe = cayenne_file_exec_with_num_rows(&schema, "probe.vortex", rows);
+        let last_column = schema.fields().len() - 1;
+        let probe_order = datafusion::physical_expr::LexOrdering::new([
+            datafusion::physical_expr::PhysicalSortExpr::new_default(Arc::new(Column::new(
+                schema.field(last_column).name(),
+                last_column,
+            ))),
+        ])
+        .expect("one sort key");
+        for (fetch, sort_fetch) in [(None, None), (Some(0), None), (Some(5), Some(5))] {
+            let join = hash_join_with_join_type(
+                cayenne_file_exec_with_num_rows(&schema, "build.vortex", rows),
+                Arc::new(SortExec::new(probe_order.clone(), Arc::clone(&probe))),
+                "order_id",
+                "order_id",
+                JoinType::RightSemi,
+                NullEquality::NullEqualsNothing,
+            )
+            .with_fetch(fetch)
+            .expect("a hash join takes a fetch");
+            let config = config_with_cayenne_optimizer(None, Some(0.125), Some(64 * 1024 * 1024));
+            let plan = optimize_anti_join_sort_merge_with_config(join, &config);
+            let limit = plan.downcast_ref::<LocalLimitExec>();
+            assert_eq!(limit.map(LocalLimitExec::fetch), fetch);
+            let sort = limit.map_or(&plan, |limit| limit.input());
+            let sort = sort.downcast_ref::<SortExec>().expect("a restored order");
+            assert_eq!(sort.fetch(), sort_fetch, "join fetch {fetch:?}");
+            assert_eq!(sort.expr(), &probe_order);
+        }
+    }
+
+    /// A coalesced sort-merge join mixes partitions, so it is refused when a column
+    /// is constant in each partition but differs between them.
+    #[test]
+    fn a_constant_that_differs_between_partitions_is_not_coalesced() {
+        use datafusion::logical_expr::Operator;
+        use datafusion_physical_expr::expressions::BinaryExpr;
+        use datafusion_physical_plan::filter::FilterExec;
+
+        let schema = order_line_schema();
+        let side = |warehouses: [i64; 2]| -> Arc<dyn ExecutionPlan> {
+            let inputs = warehouses
+                .into_iter()
+                .map(|warehouse| {
+                    let predicate = Arc::new(BinaryExpr::new(
+                        col("warehouse_id", &schema).expect("the column exists"),
+                        Operator::Eq,
+                        lit(warehouse),
+                    ));
+                    let scan = large_exact_cayenne_file_exec(&schema, "order_line.vortex");
+                    Arc::new(FilterExec::try_new(predicate, scan).expect("a filter"))
+                        as Arc<dyn ExecutionPlan>
+                })
+                .collect();
+            UnionExec::try_new(inputs).expect("a union")
+        };
+        for (left, right, coalesced) in [
+            ([1, 1], [1, 1], true),
+            ([1, 2], [1, 1], false),
+            ([1, 1], [1, 2], false),
+        ] {
+            let join = hash_join_with_join_type(
+                side(left),
+                side(right),
+                "order_id",
+                "order_id",
+                JoinType::Inner,
+                NullEquality::NullEqualsNothing,
+            );
+            let constants = join.properties().equivalence_properties().constants();
+            let differs = |index| {
+                let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("warehouse_id", index));
+                let constant = constants.iter().find(|constant| constant.expr.eq(&column));
+                constant.expect("a constant").across_partitions == AcrossPartitions::Heterogeneous
+            };
+            let right_index = schema.fields().len() + 1;
+            assert_eq!(differs(1), left[0] != left[1], "precondition: left");
+            assert_eq!(
+                differs(right_index),
+                right[0] != right[1],
+                "precondition: right"
+            );
+            let rewritten = super::finish_sort_merge_rewrite(&join, true).expect("it plans");
+            assert_eq!(rewritten.is_some(), coalesced, "{left:?} {right:?}");
+        }
+    }
+
+    /// Keys `SortMergeJoinExec` would answer differently from `HashJoinExec`, or
+    /// fail on, keep the hash join however large the build side is.
+    #[test]
+    fn keys_sort_merge_cannot_compare_stay_hash_joins() {
+        let timestamp =
+            |zone: Option<&str>| DataType::Timestamp(TimeUnit::Microsecond, zone.map(Into::into));
+        let spills = |key: DataType, columns: &[(&str, &str)], join_type| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("key", key, true),
+                Field::new("id", DataType::Int64, true),
+            ]));
+            let rows = Precision::Exact(ANTI_JOIN_SORT_MERGE_MIN_ROWS + 1);
+            let scan = |file| cayenne_file_exec_with_num_rows(&schema, file, rows);
+            let join = Arc::new(hash_join_with_join_type_on(
+                scan("a.vortex"),
+                scan("b.vortex"),
+                columns,
+                join_type,
+                NullEquality::NullEqualsNothing,
+            ));
+            let config = config_with_cayenne_optimizer(None, Some(0.125), Some(64 * 1024 * 1024));
+            optimize_anti_join_sort_merge_with_config(join, &config).is::<SortMergeJoinExec>()
+        };
+        let one = [("key", "key")];
+        let two = [("key", "key"), ("id", "id")];
+        let key_last = [("id", "id"), ("key", "key")];
+        for join_type in [JoinType::Inner, JoinType::RightAnti, JoinType::LeftSemi] {
+            assert!(!spills(DataType::Float64, &two, join_type), "{join_type}");
+            let float_dictionary =
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64));
+            assert!(!spills(float_dictionary, &two, join_type), "{join_type}");
+            let float_runs = DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", DataType::Float64, true)),
+            );
+            assert!(!spills(float_runs, &two, join_type), "{join_type}");
+            let floats = DataType::new_list(DataType::Float64, true);
+            assert!(!spills(floats.clone(), &one, join_type), "{join_type}");
+            let nested = DataType::Struct(vec![Field::new("floats", floats, true)].into());
+            assert!(!spills(nested, &one, join_type), "{join_type}");
+            let list = DataType::new_list(DataType::Int32, true);
+            assert!(spills(list, &one, join_type), "{join_type}");
+            assert!(spills(DataType::Float64, &one, join_type), "{join_type}");
+            assert!(
+                spills(DataType::Float64, &key_last, join_type),
+                "{join_type}"
+            );
+            assert!(spills(DataType::Int32, &two, join_type), "{join_type}");
+            assert!(spills(timestamp(None), &two, join_type), "{join_type}");
+            assert!(
+                spills(timestamp(Some("UTC")), &one, join_type),
+                "{join_type}"
+            );
+        }
     }
 
     #[test]
