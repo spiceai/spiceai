@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use arrow::datatypes::{Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow_tools::record_batch;
 use async_stream::stream;
 use async_trait::async_trait;
@@ -25,9 +25,10 @@ use datafusion::config::ConfigOptions;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::projection::{ProjectionMapping, ProjectionTargets};
-use datafusion::physical_expr::{EquivalenceProperties, OrderingRequirements};
+use datafusion::physical_expr::{EquivalenceProperties, OrderingRequirements, ScalarFunctionExpr};
 use datafusion::physical_plan::execution_plan::{
     CardinalityEffect, InvariantLevel, LimitBehavior, check_default_invariants,
 };
@@ -41,7 +42,7 @@ use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
     InputDistributionRequirements, PhysicalExpr, PlanProperties, ReplaceChildrenOptions,
     SortOrderPushdownResult, StatisticsArgs, StatisticsContext,
-    expressions::{Column, PhysicalSortExpr},
+    expressions::{Column, Literal, PhysicalSortExpr},
 };
 use futures::StreamExt;
 use std::any::Any;
@@ -242,10 +243,12 @@ impl SchemaCastScanExec {
     /// batches too.
     ///
     /// The restatement declines:
-    /// - an expression other than a column: computed over the input it would
-    ///   read the values before their cast;
-    /// - a projection that keeps as many columns as the output: there is nothing
-    ///   to drop;
+    /// - an expression other than a column or a struct field: computed over the
+    ///   input it would read the values before their cast;
+    /// - a field of a struct the cast retypes, for the same reason. In a struct
+    ///   carried over unchanged, the field has the same values on both sides;
+    /// - a projection that keeps as many columns as the output and reads no
+    ///   struct field: there is nothing to drop;
     /// - a name repeated in the input, in the target, or among the projection's
     ///   output names, where which column the cast pairs is ambiguous;
     /// - a selected column the input does not carry (the cast fills it with
@@ -268,7 +271,11 @@ impl SchemaCastScanExec {
         projection: &ProjectionExec,
     ) -> Result<Option<(ProjectionExec, SchemaRef)>> {
         let exprs = projection.expr();
-        if exprs.len() >= self.output_schema.fields().len() {
+        if exprs.len() >= self.output_schema.fields().len()
+            && !exprs
+                .iter()
+                .any(|expr| struct_field(&expr.expr, &self.output_schema).is_some())
+        {
             return Ok(None);
         }
         let input_schema = self.input.schema();
@@ -287,10 +294,29 @@ impl SchemaCastScanExec {
             return Ok(None);
         }
 
+        let carried = Self::output_to_input_columns(&input_schema, &self.output_schema);
+        let projected_schema = projection.schema();
         let mut input_exprs = Vec::with_capacity(exprs.len());
         let mut target_fields = Vec::with_capacity(exprs.len());
         let mut selected = vec![false; self.output_schema.fields().len()];
-        for projected in exprs {
+        for (index, projected) in exprs.iter().enumerate() {
+            if let Some((column, get_field)) = struct_field(&projected.expr, &self.output_schema) {
+                let Some(input_index) = carried.get(column.index()).copied().flatten() else {
+                    return Ok(None);
+                };
+                selected[column.index()] = true;
+                let mut args = get_field.args().to_vec();
+                args[0] = Arc::new(Column::new(
+                    input_schema.field(input_index).name(),
+                    input_index,
+                ));
+                input_exprs.push(ProjectionExpr::new(
+                    Arc::clone(&projected.expr).with_new_children(args)?,
+                    projected.alias.clone(),
+                ));
+                target_fields.push(projected_schema.field(index).clone());
+                continue;
+            }
             let Some(column) = projected.expr.downcast_ref::<Column>() else {
                 return Ok(None);
             };
@@ -312,7 +338,6 @@ impl SchemaCastScanExec {
             ));
             target_fields.push(target_field.as_ref().clone().with_name(&projected.alias));
         }
-        let carried = Self::output_to_input_columns(&input_schema, &self.output_schema);
         if selected
             .iter()
             .zip(&carried)
@@ -328,6 +353,27 @@ impl SchemaCastScanExec {
         ));
         Ok(Some((input_projection, target_schema)))
     }
+}
+
+/// The struct column and the call, where `expr` reads a field of a column of `schema` and every
+/// step of its path names a field of a struct. `get_field` also looks up map keys, which can fail
+/// on the values, and reads a `Null` column, which a scan may not.
+fn struct_field<'a>(
+    expr: &'a Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+) -> Option<(&'a Column, &'a ScalarFunctionExpr)> {
+    let get_field = ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(expr.as_ref())?;
+    let (source, names) = get_field.args().split_first()?;
+    let column = source.downcast_ref::<Column>()?;
+    let mut data_type = schema.fields().get(column.index())?.data_type();
+    for name in names {
+        let DataType::Struct(fields) = data_type else {
+            return None;
+        };
+        let name = name.downcast_ref::<Literal>()?.value().try_as_str()??;
+        data_type = fields.find(name)?.1.data_type();
+    }
+    Some((column, get_field))
 }
 
 /// Whether any name occurs more than once.
@@ -571,9 +617,10 @@ impl ExecutionPlan for SchemaCastScanExec {
         CardinalityEffect::Equal
     }
 
-    /// Moves a projection that only selects columns beneath the cast, so the
-    /// input stops producing, and this exec stops casting, the columns nothing
-    /// above reads: one only a filter pushed into the scan needs, for instance.
+    /// Moves a projection that only selects columns and struct fields beneath the
+    /// cast, so the input stops producing, and this exec stops casting, what
+    /// nothing above reads: a column only a filter pushed into the scan needs, or
+    /// the other fields of a struct, for instance.
     ///
     /// The projection moves only when the input takes it in turn (its own
     /// `try_swapping_with_projection` answers `Some`), so where nothing beneath
@@ -694,9 +741,12 @@ impl TableProvider for EnsureSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray};
+    use arrow::array::{
+        ArrayRef, Int32Array, Int64Array, StringArray, StructArray, new_empty_array,
+    };
+    use arrow::buffer::NullBuffer;
     use arrow::compute::SortOptions;
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, Fields, Schema};
     use arrow::record_batch::RecordBatch;
     use datafusion::common::Constraint;
     use datafusion::datasource::memory::MemorySourceConfig;
@@ -2008,6 +2058,136 @@ mod tests {
         assert_batches_eq!(expected, &run(plan).await);
     }
 
+    /// A scan of `id` and `attrs { a, b }`, with a NULL field and a NULL struct that has values
+    /// beneath it.
+    fn struct_scan() -> Arc<dyn ExecutionPlan> {
+        let fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        let attrs = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])),
+                Arc::new(StringArray::from(vec![Some("x"), Some("y"), Some("z")])),
+            ],
+            Some(NullBuffer::from(vec![true, true, false])),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("stored_id", DataType::Int32, false),
+            Field::new("attrs", DataType::Struct(fields), true),
+        ]));
+        let scan = storage_scan_with(
+            &schema,
+            vec![Arc::new(Int32Array::from(vec![7, 8, 9])), Arc::new(attrs)],
+        );
+        // A memory source takes neither a rename nor a struct field, so this projection stays, and
+        // takes whatever is pushed to it.
+        projected(scan, &[("attrs", "attrs"), ("stored_id", "id")])
+    }
+
+    /// `id` widened by the cast, and `attrs` with field `a` of type `a`.
+    fn struct_target(a: DataType) -> SchemaRef {
+        let fields = Fields::from(vec![
+            Field::new("a", a, true),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("attrs", DataType::Struct(fields), true),
+        ]))
+    }
+
+    /// `input`'s `attrs[path]` as each path, its names parted by dots, after its columns `columns`.
+    fn fields_projected(
+        input: Arc<dyn ExecutionPlan>,
+        columns: &[&str],
+        paths: &[&str],
+    ) -> Arc<dyn ExecutionPlan> {
+        let schema = input.schema();
+        let column = |name: &str| physical_col(name, &schema).expect("column");
+        let mut exprs: Vec<ProjectionExpr> = columns
+            .iter()
+            .map(|name| ProjectionExpr::new(column(name), *name))
+            .collect();
+        exprs.extend(paths.iter().map(|path| {
+            let mut args = vec![column("attrs")];
+            args.extend(path.split('.').map(|name| {
+                Arc::new(Literal::new(ScalarValue::from(name))) as Arc<dyn PhysicalExpr>
+            }));
+            let field = ScalarFunctionExpr::try_new(
+                datafusion::functions::core::get_field(),
+                args,
+                &schema,
+                Arc::new(ConfigOptions::default()),
+            );
+            ProjectionExpr::new(Arc::new(field.expect("get_field")), *path)
+        }));
+        Arc::new(ProjectionExec::try_new(exprs, input).expect("projection"))
+    }
+
+    /// Reading fields of a struct moves beneath the cast, also when it narrows no column list, and
+    /// gives the rows the projection above the cast gives.
+    #[tokio::test]
+    async fn struct_fields_move_beneath_the_cast() {
+        let cases: [(&[&str], &[&str], &[&str]); 3] = [
+            (
+                &["id"],
+                &["a"],
+                &[
+                    "+----+---+",
+                    "| id | a |",
+                    "+----+---+",
+                    "| 7  | 1 |",
+                    "| 8  |   |",
+                    "| 9  |   |",
+                    "+----+---+",
+                ],
+            ),
+            (
+                &["id"],
+                &["b", "a"],
+                &[
+                    "+----+---+---+",
+                    "| id | b | a |",
+                    "+----+---+---+",
+                    "| 7  | x | 1 |",
+                    "| 8  | y |   |",
+                    "| 9  |   |   |",
+                    "+----+---+---+",
+                ],
+            ),
+            (
+                &["attrs", "id"],
+                &["b"],
+                &[
+                    "+--------------+----+---+",
+                    "| attrs        | id | b |",
+                    "+--------------+----+---+",
+                    "| {a: 1, b: x} | 7  | x |",
+                    "| {a: , b: y}  | 8  | y |",
+                    "|              | 9  |   |",
+                    "+--------------+----+---+",
+                ],
+            ),
+        ];
+        for (columns, names, expected) in cases {
+            let cast = cast_over(struct_scan(), struct_target(DataType::Int32));
+            let plan = fields_projected(cast, columns, names);
+            let swapped = pushed(Arc::clone(&plan));
+            let rendered = displayable(swapped.as_ref()).indent(true).to_string();
+            assert!(
+                swapped.is::<SchemaCastScanExec>(),
+                "the cast must be the root:\n{rendered}"
+            );
+            assert_eq!(swapped.schema(), plan.schema(), "{rendered}");
+            let answer = run(swapped).await;
+            assert_batches_eq!(expected, &answer);
+            assert_eq!(answer[0].schema(), plan.schema());
+            assert_batches_eq!(expected, &run(plan).await);
+        }
+    }
+
     /// Where the restatement is not provably equal, or nothing beneath takes the
     /// projection, the plan keeps its shape.
     #[test]
@@ -2090,8 +2270,57 @@ mod tests {
             &[("id", "id"), ("value", "value")],
         );
 
+        let retyped_struct = fields_projected(
+            cast_over(struct_scan(), struct_target(DataType::Int64)),
+            &["id"],
+            &["b"],
+        );
+        // `id` is widened by the cast, so dropping it would skip a cast.
+        let retyped_beside_struct = fields_projected(
+            cast_over(struct_scan(), struct_target(DataType::Int32)),
+            &[],
+            &["b"],
+        );
+
+        // A lookup of `path` in one column `attrs` of `data_type`, which the cast does not change.
+        let lookup = |data_type: &DataType, path: &str| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "stored",
+                data_type.clone(),
+                true,
+            )]));
+            let scan = storage_scan_with(&schema, vec![new_empty_array(data_type)]);
+            let renamed = projected(scan, &[("stored", "attrs")]);
+            let target = renamed.schema();
+            fields_projected(cast_over(renamed, target), &[], &[path])
+        };
+        let in_struct = |data_type: &DataType| {
+            DataType::Struct(Fields::from(vec![Field::new("s", data_type.clone(), true)]))
+        };
+        let entries = Fields::from(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Int32, true),
+        ]);
+        let entries = Field::new("entries", DataType::Struct(entries), false);
+        let map = DataType::Map(Arc::new(entries), false);
+
         for (case, plan) in [
             ("a computed expression", computed),
+            ("a map key", lookup(&map, "a")),
+            (
+                "a key of a map in a struct",
+                lookup(&in_struct(&map), "s.a"),
+            ),
+            ("a field of a NULL column", lookup(&DataType::Null, "a")),
+            (
+                "a field of a NULL column in a struct",
+                lookup(&in_struct(&DataType::Null), "s.a"),
+            ),
+            ("a field of a struct the cast retypes", retyped_struct),
+            (
+                "a struct field beside a dropped column the cast retypes",
+                retyped_beside_struct,
+            ),
             ("a selected column the input lacks", missing),
             ("a name the input repeats", repeated),
             (

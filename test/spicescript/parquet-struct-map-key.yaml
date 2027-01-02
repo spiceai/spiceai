@@ -10,7 +10,9 @@ description: >
   column away. The federated plan shows the lookup pushed into the Parquet
   scan, so the path that used to fail is the one under test. A second
   dataset reads files whose structs differ, so the scan casts one file's
-  struct before the lookup; the `WHERE` must still filter that file.
+  struct before the lookup; the `WHERE` must still filter that file. A
+  third dataset is large enough for Cayenne to store in a Vortex file, whose
+  scan reads one field of a struct without the rest of it.
 
 sources:
   src: { kind: duckdb }
@@ -35,6 +37,9 @@ spicepod:
     # the scan casts `data_0.parquet`'s struct to it before the lookup.
     - from: 'file:${instance.dir}/evo/'
       name: evo
+      params: { file_format: parquet }
+    - from: 'file:${instance.dir}/many.parquet'
+      name: many
       params: { file_format: parquet }
 
 steps:
@@ -64,6 +69,14 @@ steps:
             (1, {'mm': MAP {'j': 2}, 'n': 6})
           ) AS v(id, som)
         ) TO '${instance.dir}/evo/z.parquet' (FORMAT parquet);
+  # Every 10th struct is NULL, and every 7th `n`.
+  - source-exec:
+      src: |
+        COPY (
+          SELECT i AS id, CASE WHEN i % 10 <> 0 THEN
+            {'n': CASE WHEN i % 7 <> 0 THEN i END, 'pad': 'pad ' || i} END AS som
+          FROM range(20000) AS r(i)
+        ) TO '${instance.dir}/many.parquet' (FORMAT parquet);
   - start: {}
 
   # Pin the lookup inside the Parquet scan's projection: a lookup evaluated
@@ -93,3 +106,12 @@ steps:
     expect: { rows: [['0'], ['2']] }
   - query: SELECT id, som['n'] AS n FROM evo WHERE som['mm']['k'] = 1 ORDER BY id
     expect: { rows: [['0', '5'], ['2', null]] }
+
+  - explain: SELECT id, som['n'] AS n FROM many
+    only: cayenne
+    contains: ['projection=[id, get_field(som@1, n) as n], file_type=vortex']
+  - query: SELECT id, som['n'] AS n FROM many WHERE id BETWEEN 6 AND 11 ORDER BY id
+    expect: { rows: [['6', '6'], ['7', null], ['8', '8'], ['9', '9'], ['10', null], ['11', '11']] }
+  # 20,000 rows less 2,000 NULL structs and 2,572 NULL fields in the others.
+  - query: SELECT count(*) AS n, count(som['n']) AS fields FROM many
+    expect: { rows: [['20000', '15428']] }

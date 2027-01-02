@@ -75,6 +75,8 @@ use vortex::scalar_fn::builtin::operators::{BinaryOperator, BooleanOperator, Com
 use vortex_utils::aliases::dash_map::DashMap;
 
 use crate::convert::FromDataFusion;
+use crate::convert::struct_pruning::column_paths;
+use crate::convert::struct_pruning::narrow;
 
 /// Result of splitting a projection into Vortex expressions and leftover `DataFusion` projections.
 pub struct ProcessedProjection {
@@ -145,8 +147,9 @@ pub trait ExpressionConvertor: Send + Sync {
         output_schema: &Schema,
     ) -> DFResult<ProcessedProjection>;
 
-    /// Create a projection that reads only the required columns without pushing down
-    /// any expressions. All projection logic is applied after the scan.
+    /// Create a projection that reads only the required columns, and only the children of a
+    /// struct column its expressions use, without pushing down any expressions. All projection
+    /// logic is applied after the scan.
     ///
     /// # Errors
     ///
@@ -156,16 +159,15 @@ pub trait ExpressionConvertor: Send + Sync {
         source_projection: ProjectionExprs,
         input_schema: &Schema,
     ) -> DFResult<ProcessedProjection> {
-        // Get all unique column indices referenced by the projection
-        let column_indices = source_projection.column_indices();
-
-        // Create scan projection that reads the required columns
-        let scan_columns: Vec<(String, Expression)> = column_indices
+        let column_paths = column_paths(source_projection.iter().map(|expr| &expr.expr))?;
+        let scan_columns: Vec<(String, Expression)> = column_paths
             .into_iter()
-            .map(|idx| {
+            .map(|(idx, paths)| {
                 let field = input_schema.field(idx);
                 let name = field.name().clone();
-                (name.clone(), get_item(name, root()))
+                let paths = paths.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                let read = narrow(get_item(name.clone(), root()), field, &paths);
+                (name, read)
             })
             .collect();
 
