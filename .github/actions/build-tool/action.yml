@@ -15,19 +15,9 @@ inputs:
     required: false
     default: 'release'
   minio_endpoint:
-    description: 'CI object store endpoint for the compiler cache, used when the tool is built. Empty builds without the cache.'
-    required: false
-    default: ''
-  minio_access_key:
-    description: 'Object store access key for the compiler cache'
-    required: false
-    default: ''
-  minio_secret_key:
-    description: 'Object store secret key for the compiler cache'
-    required: false
-    default: ''
-  minio_session_token:
-    description: 'Session token of temporary object store credentials'
+    description: >-
+      CI object store endpoint for the compiler cache, used when the tool is built, in a job with
+      `id-token: write`. Empty builds without the cache.
     required: false
     default: ''
 
@@ -94,16 +84,27 @@ runs:
       uses: $/.github/actions/setup-cc
 
     # Not with the full CI roles or on trunk, which take nothing from a cache other refs can write,
-    # and not in a job that already compiles through one.
+    # and not in a job that already compiles through one. The cache server runs beside the build, so
+    # it gets credentials for the compiler cache alone; without them the build compiles uncached.
+    - name: Get RustFS credentials for the compiler cache
+      id: compiler-cache
+      if: steps.download.outputs.found != 'true' && inputs.minio_endpoint != '' && env.CI_ROLE_FULL != 'true' && github.ref != 'refs/heads/trunk' && env.SCCACHE_SETUP != 'true'
+      continue-on-error: true
+      uses: $/.github/actions/rustfs-credentials
+      with:
+        endpoint: ${{ inputs.minio_endpoint }}
+        session-policy: compiler-cache
+        export-env: 'false'
+
     - name: Set up sccache
       id: sccache
-      if: steps.download.outputs.found != 'true' && inputs.minio_endpoint != '' && env.CI_ROLE_FULL != 'true' && github.ref != 'refs/heads/trunk' && env.SCCACHE_SETUP != 'true'
+      if: steps.compiler-cache.outputs.session-token != ''
       uses: $/.github/actions/setup-sccache
       with:
         minio_endpoint: ${{ inputs.minio_endpoint }}
-        minio_access_key: ${{ inputs.minio_access_key }}
-        minio_secret_key: ${{ inputs.minio_secret_key }}
-        minio_session_token: ${{ inputs.minio_session_token }}
+        minio_access_key: ${{ steps.compiler-cache.outputs.access-key-id }}
+        minio_secret_key: ${{ steps.compiler-cache.outputs.secret-access-key }}
+        minio_session_token: ${{ steps.compiler-cache.outputs.session-token }}
 
     - name: Build
       if: steps.download.outputs.found != 'true'

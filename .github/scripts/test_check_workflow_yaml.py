@@ -1374,14 +1374,28 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 )
                 for step in from_elsewhere:
                     self.assertTrue(check_workflow_yaml._requires(step.get("if", ""), not_full), (name, step.get("name"), step.get("if")))
-        # build-tool compiles through the compiler cache only without the full roles and off trunk.
+        # build-tool compiles through the compiler cache only without the full roles and off trunk, with
+        # credentials of its own for that cache alone.
         steps = yaml.safe_load((root / "actions" / "build-tool" / "action.yml").read_text())["runs"]["steps"]
         [cache] = [
             step for step in steps
             if check_workflow_yaml._local_action(step.get("uses")) in check_workflow_yaml.SHARED_BUILD_CACHES
         ]
+        [exchange] = [step for step in steps if step.get("uses") == "$/.github/actions/rustfs-credentials"]
         for required in (not_full, "github.ref != 'refs/heads/trunk'", "env.SCCACHE_SETUP != 'true'"):
-            self.assertTrue(check_workflow_yaml._requires(cache["if"], required), (required, cache["if"]))
+            self.assertTrue(check_workflow_yaml._requires(exchange["if"], required), (required, exchange["if"]))
+        self.assertIs(exchange["continue-on-error"], True)
+        self.assertEqual(exchange["with"], {
+            "endpoint": "${{ inputs.minio_endpoint }}", "session-policy": "compiler-cache", "export-env": "false",
+        })
+        self.assertLess(steps.index(exchange), steps.index(cache))
+        self.assertEqual(cache["if"], "steps.compiler-cache.outputs.session-token != ''")
+        self.assertEqual(cache["with"], {
+            "minio_endpoint": "${{ inputs.minio_endpoint }}",
+            "minio_access_key": "${{ steps.compiler-cache.outputs.access-key-id }}",
+            "minio_secret_key": "${{ steps.compiler-cache.outputs.secret-access-key }}",
+            "minio_session_token": "${{ steps.compiler-cache.outputs.session-token }}",
+        })
         self.assertNotIn("setup-sccache", (root / "actions" / "setup-spicescript" / "action.yml").read_text())
         # testoperator_run_schema_aws.yml's job has the full roles and a write token on trunk. The rule
         # leaves it alone on that ground alone: without it, its two tool builds are what it reports.
@@ -3098,11 +3112,17 @@ cp "$EXPECTED_KEY" "$4"
 
         unset = "unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL"
 
-        def unset_before(step, compile_command):
+        # Any command of a tool that can compile, whichever one it is.
+        build_command = re.compile(r"(?:^|[\s;&|(`'\"/])(?:cargo|make|rustc|\$\(MAKE\))(?:[\s;'\"]|$)")
+
+        def build_lines(step):
+            lines = [re.sub(r'\becho\s+"[^"]*"', "", line).strip() for line in str(step.get("run", "")).splitlines()]
+            return [i for i, line in enumerate(lines) if not line.startswith("#") and build_command.search(line)]
+
+        def unset_before(step):
             lines = [line.strip() for line in step["run"].splitlines()]
             self.assertIn(unset, lines, step["name"])
-            first = next(i for i, line in enumerate(lines) if re.search(compile_command, line))
-            self.assertLess(lines.index(unset), first, step["name"])
+            self.assertLess(lines.index(unset), build_lines(step)[0], step["name"])
 
         for build in ("linux", "linux_cli"):
             push = jobs["build_" + build]
@@ -3143,22 +3163,20 @@ cp "$EXPECTED_KEY" "$4"
             self.assertLess(steps.index(exchange), steps.index(cache))
             # Every step that compiles comes after the cache, and drops the token's request
             # variables before its first compile.
-            compile_command = r"\b(make\s+(-\S+\s+)*install|cargo\s+(\+\S+\s+)?build)"
-            compiles = [s for s in steps if re.search(compile_command, str(s.get("run", "")))]
+            compiles = [s for s in steps if build_lines(s)]
             self.assertEqual(len(compiles), 1, [s.get("name") for s in compiles])
             actions = [s for s in steps if s.get("uses") == "$/.github/actions/build-spiced"]
             self.assertEqual(len(actions), build == "linux")
             for step in compiles + actions:
                 self.assertLess(steps.index(cache), steps.index(step), step.get("name"))
             for step in compiles:
-                unset_before(step, compile_command)
+                unset_before(step)
             self.assertFalse([s for s in steps if "rust-cache" in str(s.get("uses", ""))])
         action = yaml.safe_load((workflows.parent / "actions" / "build-spiced" / "action.yml").read_text())
-        compile_command = r"\b(make\s+-C\s+bin/spiced|cargo\s+(\+\S+\s+)?build)"
-        compiles = [s for s in action["runs"]["steps"] if re.search(compile_command, str(s.get("run", "")))]
+        compiles = [s for s in action["runs"]["steps"] if build_lines(s)]
         self.assertEqual(len(compiles), 3, [s.get("name") for s in compiles])
         for step in compiles:
-            unset_before(step, compile_command)
+            unset_before(step)
             # Nothing pins the wrapper: each inherits what setup-sccache's pre-flight decided.
             self.assertNotIn("RUSTC_WRAPPER", step.get("env", {}))
         for name in ("test_openai_model", "test_cold_start_unkeyed_append", "test_spicescript",

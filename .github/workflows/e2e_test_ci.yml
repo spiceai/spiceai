@@ -1858,9 +1858,6 @@ jobs:
         with:
           package: testoperator
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
-          minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
-          minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
-          minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
   # Runs the scenario scripts not tagged `long` against this run's spiced and
   # spice CLI, plus every script this run adds or changes. Every script, the

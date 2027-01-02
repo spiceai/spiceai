@@ -132,9 +132,6 @@ jobs:
         with:
           package: testoperator
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
-          minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
-          minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
-          minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
   test:
     name: 'spicescript (${{ matrix.partition }})'
@@ -210,9 +207,6 @@ jobs:
         with:
           package: testoperator
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
-          minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
-          minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
-          minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
       # Scripts pull images as they start, so the login has to last the whole job.
       - name: Login to DockerHub
