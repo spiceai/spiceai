@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::arrow::array::{
-    ArrayRef, FixedSizeListArray, Int64Array, LargeListArray, ListArray, MapArray, RecordBatch,
-    StringArray, StructArray,
+    Array, ArrayRef, FixedSizeListArray, Int64Array, LargeListArray, ListArray, MapArray,
+    RecordBatch, StringArray, StructArray,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::{cast, concat_batches};
@@ -235,6 +235,38 @@ async fn reordered_struct_children_keep_their_values(
     let (_, actual) = query(&ctx, r#"SELECT "Outer" FROM t"#).await?;
     assert_eq!(actual, expected);
     Ok(())
+}
+
+/// The same, where the file stores one child as the JSON type and the other as plain text.
+#[rstest::rstest]
+#[tokio::test]
+async fn reordered_struct_children_of_two_types_keep_their_values(
+    #[values(ProjectionPushdown::Off, ProjectionPushdown::On)] pushdown: ProjectionPushdown,
+) -> anyhow::Result<()> {
+    let batch = |names: [&str; 2]| -> anyhow::Result<RecordBatch> {
+        let children = names.map(|name| {
+            let child = Field::new(name, DataType::Utf8, true);
+            if name == "Doc" { label(child) } else { child }
+        });
+        let values = names
+            .map(|name| Arc::new(StringArray::from(vec![format!("value of {name}")])) as ArrayRef);
+        let outer = StructArray::new(children.to_vec().into(), values.to_vec(), None);
+        let field = Field::new("Outer", outer.data_type().clone(), true);
+        let schema = Arc::new(Schema::new(vec![field]));
+        Ok(RecordBatch::try_new(schema, vec![Arc::new(outer)])?)
+    };
+    reads_as(
+        batch(["Text", "Doc"])?,
+        batch(["Doc", "Text"])?,
+        pushdown,
+        &[
+            r#"SELECT "Outer"['Doc'] AS doc, "Outer"['Text'] AS text FROM t"#,
+            r#"SELECT "Outer"['Text'] AS text FROM t WHERE "Outer"['Doc'] = 'value of Doc'"#,
+            r#"SELECT "Outer"['Doc'] AS doc FROM t WHERE "Outer"['Text'] LIKE '%Text'"#,
+            r#"SELECT "Outer" FROM t"#,
+        ],
+    )
+    .await
 }
 
 fn label(field: Field) -> Field {
