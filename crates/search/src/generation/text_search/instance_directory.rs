@@ -29,6 +29,9 @@ limitations under the License.
 //! them is dropped. A process that is killed leaves its directory behind, with the marker file
 //! unlocked: the next index opened in the same parent removes it. Only a directory that holds
 //! the marker file is ever removed.
+//!
+//! An index stored in the parent itself is removed too, unless a process is writing it: a Spice
+//! version that reads it there would answer without the rows written since.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
@@ -37,12 +40,16 @@ use std::sync::Arc;
 
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
-    Directory, DirectoryLock, FileHandle, Lock, MmapDirectory, WatchCallback, WatchHandle, WritePtr,
+    Directory, DirectoryLock, FileHandle, INDEX_WRITER_LOCK, Lock, MmapDirectory, WatchCallback,
+    WatchHandle, WritePtr,
 };
 
 const PARENT_LOCK_FILE: &str = ".spice-fts-instances.lock";
 const MARKER_FILE: &str = ".spice-fts-instance";
 const DIRECTORY_PREFIX: &str = "instance-";
+const TANTIVY_META_FILE: &str = "meta.json";
+/// Lists the files tantivy created in a directory.
+const TANTIVY_MANAGED_FILE: &str = ".managed.json";
 
 /// A directory this process holds the marker lock of.
 #[derive(Debug)]
@@ -131,7 +138,7 @@ impl InstanceDirectory {
         // no locked marker yet, is never seen. Removed once the lock is released.
         let abandoned = claim_abandoned(parent);
 
-        let created = create_marked(parent);
+        let created = remove_index_in(parent).and_then(|()| create_marked(parent));
         drop(parent_lock);
 
         // Even if the creation failed: they may hold the space it needs.
@@ -152,6 +159,46 @@ impl InstanceDirectory {
             inner,
             _remove: Arc::new(owned),
         })
+    }
+}
+
+/// Removes the files of a tantivy index stored in `parent` itself, and nothing else there. An
+/// index whose writer is open is left alone.
+fn remove_index_in(parent: &Path) -> io::Result<()> {
+    let managed = parent.join(TANTIVY_MANAGED_FILE);
+    if !parent.join(TANTIVY_META_FILE).try_exists()? && !managed.try_exists()? {
+        return Ok(());
+    }
+    let directory = MmapDirectory::open(parent).map_err(io::Error::other)?;
+    let _writer_lock = match directory.acquire_lock(&INDEX_WRITER_LOCK) {
+        Ok(lock) => lock,
+        Err(LockError::LockBusy) => return Ok(()),
+        Err(e) => return Err(io::Error::other(e)),
+    };
+    // First, and durably: without it the other files are no index.
+    remove_if_present(&parent.join(TANTIVY_META_FILE))?;
+    directory.sync_directory()?;
+
+    let files: Vec<PathBuf> = match std::fs::read(&managed) {
+        Ok(list) => serde_json::from_slice(&list).unwrap_or_else(|e| {
+            warn_not_removed(parent, &e.into());
+            Vec::new()
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    for file in files {
+        if file.file_name() == Some(file.as_os_str()) {
+            remove_if_present(&parent.join(file))?;
+        }
+    }
+    remove_if_present(&managed)
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -355,8 +402,6 @@ mod tests {
         abandon(parent.path(), "instance-crashed", true);
         let unmarked = abandon(parent.path(), "instance-unmarked", false);
         let other_name = abandon(parent.path(), "documents", true);
-        std::fs::write(parent.path().join("meta.json"), "legacy").expect("legacy index");
-        std::fs::write(parent.path().join(".tantivy-writer.lock"), "").expect("legacy lock");
 
         let second = InstanceDirectory::create_in(parent.path()).expect("create");
         let second_path = instances(parent.path())
@@ -370,12 +415,48 @@ mod tests {
         let mut expected = vec![in_use_path, unmarked, other_name, second_path];
         expected.sort();
         wait_for_instances(parent.path(), &expected);
-        assert_eq!(
-            std::fs::read_to_string(parent.path().join("meta.json")).expect("legacy index"),
-            "legacy"
-        );
-        assert!(parent.path().join(".tantivy-writer.lock").exists());
         drop((in_use, second));
+    }
+
+    #[test]
+    fn an_open_removes_an_index_stored_in_the_parent_unless_it_is_being_written() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let mut schema = tantivy::schema::Schema::builder();
+        let body = schema.add_text_field("body", tantivy::schema::TEXT);
+        let index = tantivy::Index::create_in_dir(parent.path(), schema.build()).expect("create");
+        let mut writer: tantivy::IndexWriter = index
+            .writer_with_num_threads(1, 15_000_000)
+            .expect("writer");
+        writer
+            .add_document(tantivy::doc!(body => "apple"))
+            .expect("add");
+        writer.commit().expect("commit");
+        std::fs::write(parent.path().join("notes.txt"), "kept").expect("unrelated file");
+        let files = || {
+            let mut names: Vec<String> = std::fs::read_dir(parent.path())
+                .expect("read parent")
+                .map(|entry| entry.expect("entry"))
+                .filter(|entry| entry.path().is_file())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| {
+                    Path::new(name)
+                        .extension()
+                        .is_none_or(|extension| extension != "lock")
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let before = files();
+        assert!(before.len() > 3, "premise: a committed index, {before:?}");
+
+        let first = InstanceDirectory::create_in(parent.path()).expect("create");
+        assert_eq!(files(), before, "its writer is open");
+
+        drop(writer);
+        let second = InstanceDirectory::create_in(parent.path()).expect("create");
+        assert_eq!(files(), ["notes.txt"]);
+        drop((first, second));
     }
 
     #[test]
