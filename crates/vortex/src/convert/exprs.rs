@@ -37,7 +37,6 @@ use datafusion_functions::core::coalesce::CoalesceFunc;
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_functions::string::contains::ContainsFunc;
 use datafusion_functions::string::ends_with::EndsWithFunc;
-use datafusion_functions::string::lower::LowerFunc;
 use datafusion_functions::unicode::strpos::StrposFunc;
 use datafusion_functions_nested::length::ArrayLength;
 use datafusion_physical_expr::PhysicalExpr;
@@ -66,7 +65,6 @@ use vortex::expr::get_item;
 use vortex::expr::list_contains;
 use vortex::expr::list_length;
 use vortex::expr::lit;
-use vortex::expr::lower;
 use vortex::expr::not;
 use vortex::expr::pack;
 use vortex::expr::root;
@@ -270,7 +268,6 @@ impl DefaultExpressionConvertor {
         {
             let convert = |arg: &Arc<dyn PhysicalExpr>| self.convert(arg.as_ref(), schema);
             return Ok(match function {
-                TextFunction::Lower(input) => lower(convert(input)?),
                 TextFunction::Strpos(input, needle) => {
                     let position = strpos(convert(input)?, convert(needle)?);
                     if scalar_fn.return_type() == &DataType::Int32 {
@@ -1508,9 +1505,12 @@ fn narrow_position(position: Expression, input: &DataType, nullable: bool) -> Ex
     )
 }
 
-/// The same argument shapes must convert both directly and under a cast or CASE.
+/// The text functions a scan evaluates. The same argument shapes must convert both directly and
+/// under a cast or CASE.
+///
+/// `lower` is not one of them: on long text it is no faster in the scan, and slower when the query
+/// also returns the column.
 enum TextFunction<'a> {
-    Lower(&'a Arc<dyn PhysicalExpr>),
     Strpos(&'a Arc<dyn PhysicalExpr>, &'a Arc<dyn PhysicalExpr>),
     Contains(&'a Arc<dyn PhysicalExpr>, &'a str),
     EndsWith(&'a Arc<dyn PhysicalExpr>, &'a str),
@@ -1520,7 +1520,6 @@ enum TextFunction<'a> {
 fn text_function(call: &ScalarFunctionExpr) -> Option<TextFunction<'_>> {
     let udf = call.fun().inner();
     match call.args() {
-        [input] if udf.is::<LowerFunc>() => Some(TextFunction::Lower(input)),
         [input, needle]
             if udf.is::<StrposFunc>()
                 && matches!(call.return_type(), DataType::Int32 | DataType::Int64) =>

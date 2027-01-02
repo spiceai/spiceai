@@ -146,14 +146,11 @@ async fn filters_and_projections_match_datafusion(#[case] dtype: DataType) -> an
     .await?;
 
     for filter in [
-        r#"lower("Body") LIKE '%x%'"#,
-        r#"lower(coalesce("Body", '')) LIKE '%x%' ESCAPE '\'"#,
-        r#"lower(coalesce("Body", 'X')) = 'x'"#,
-        r#"lower("Body") IN ('ος', 'οσα', 'i̇', 'k')"#,
+        r#"coalesce("Body", '') LIKE '%x%' ESCAPE '\'"#,
+        r#"coalesce("Body", 'X') = 'X'"#,
         r#"contains("Body", 'x')"#,
-        r#"contains(lower("Body"), 'σ')"#,
-        r#"ends_with(lower("Body"), 'ς')"#,
-        r#"strpos(lower("Body"), '̇') = 2"#,
+        r#"contains("Body", 'Σ')"#,
+        r#"ends_with("Body", 'Σ')"#,
         r#"contains("Body", '\')"#,
         r#"ends_with("Body", '\')"#,
         r#"contains("Body", '%b')"#,
@@ -187,6 +184,13 @@ async fn filters_and_projections_match_datafusion(#[case] dtype: DataType) -> an
         compare(&session, filter, Placement::Scan).await?;
     }
     for filter in [
+        r#"lower("Body") LIKE '%x%'"#,
+        r#"lower(coalesce("Body", '')) LIKE '%x%' ESCAPE '\'"#,
+        r#"lower(coalesce("Body", 'X')) = 'x'"#,
+        r#"lower("Body") IN ('ος', 'οσα', 'i̇', 'k')"#,
+        r#"contains(lower("Body"), 'σ')"#,
+        r#"ends_with(lower("Body"), 'ς')"#,
+        r#"strpos(lower("Body"), '̇') = 2"#,
         r#"contains("Body", "Needle")"#,
         r#"CAST(contains("Body", "Needle") AS INT) = 1"#,
         r#"strpos("Body", 'x') IS DISTINCT FROM 1"#,
@@ -216,9 +220,8 @@ async fn filters_and_projections_match_datafusion(#[case] dtype: DataType) -> an
 }
 
 #[tokio::test]
-async fn lower_must_not_prune_on_raw_bounds() -> anyhow::Result<()> {
-    // Every raw value sorts below 'x'. Each matching 'X' is inside [A, a],
-    // so lowercasing just the endpoints would discard the matches too.
+async fn rare_matches_in_large_files_are_found() -> anyhow::Result<()> {
+    // One row in 65,536 matches, and its text is not the minimum or maximum of its column.
     let ids = 0..196_608;
     let body = StringArray::from_iter_values(ids.clone().map(|id| match id % 65_536 {
         0 => "A",
@@ -242,7 +245,7 @@ async fn lower_must_not_prune_on_raw_bounds() -> anyhow::Result<()> {
     )
     .await?;
     for filter in [
-        r#"lower("Body") = 'x'"#,
+        r#"contains("Body", 'X')"#,
         r#"contains("Needle", 'h\s')"#,
         r#"ends_with("Needle", '\')"#,
         r#"NOT contains("Needle", 'h\s') AND "RowId" < 10"#,
@@ -289,7 +292,7 @@ async fn text_adapted_from_integer() -> anyhow::Result<()> {
         .await?;
     for filter in [
         r#"ends_with("Body", '1')"#,
-        r#"lower("Body") = '31' AND "RowId" > 1"#,
+        r#"contains("Body", '31') AND "RowId" > 1"#,
         r#"strpos("Body", '1') = 2"#,
         r#"contains("Body", '2') OR "RowId" = 3"#,
     ] {
@@ -348,14 +351,13 @@ async fn stored_types_vortex_rejects_are_filtered_after_decoding() -> anyhow::Re
     .await?;
     for filter in [
         r#""Body" LIKE '%X%'"#,
-        r#"lower("Body") LIKE '%x%'"#,
-        r#"lower(coalesce("Body", '')) LIKE '%x%'"#,
+        r#"coalesce("Body", '') LIKE '%X%'"#,
         r#"contains("Body", 'X')"#,
         r#"ends_with("Body", 'X"}')"#,
         r#"strpos("Body", 'X') = 7"#,
         r#"CAST(strpos("Nested"['doc'], 'X') AS BIGINT) + 1 = 8"#,
-        r#"(CASE WHEN "RowId" = 0 THEN "Body" ELSE lower("Plain") END) LIKE '%X%'"#,
-        r#"lower("Raw") = 'x'"#,
+        r#"(CASE WHEN "RowId" = 0 THEN "Body" ELSE "Plain" END) LIKE '%X%'"#,
+        r#"ends_with("Raw", 'X')"#,
         r#"contains("Raw", 'b')"#,
     ] {
         compare(&session, filter, Placement::PerFile).await?;
@@ -363,7 +365,7 @@ async fn stored_types_vortex_rejects_are_filtered_after_decoding() -> anyhow::Re
     // The rest of the filter still runs in Vortex.
     compare(
         &session,
-        r#"lower("Body") LIKE '%x%' AND "RowId" < 2"#,
+        r#"contains("Body", 'X') AND "RowId" < 2"#,
         Placement::Scan,
     )
     .await?;
