@@ -199,6 +199,7 @@ const CURSOR: &str = "SNAPSHOT";
 /// reader's ownership check does not block the appender. The epoch changes at
 /// every open.
 struct Cursor {
+    initialized: bool,
     file: std::fs::File,
     path: PathBuf,
     epoch: format::LogId,
@@ -302,6 +303,7 @@ impl Cursor {
             })?;
         }
         Ok(Self {
+            initialized: false,
             file,
             path,
             epoch: *uuid::Uuid::new_v4().as_bytes(),
@@ -325,9 +327,18 @@ impl Cursor {
         self.file
             .write_all(&bytes)
             .context(io("publish a synced position in"))?;
-        self.file
-            .sync_all()
-            .context(io("sync the acknowledged position in"))
+        // Sync file metadata on the first publication of every writer epoch.
+        // Subsequent writes replace the same 48 bytes. On Linux, fdatasync
+        // persists them and the metadata needed to read them without forcing
+        // an inode timestamp update through the journal for every group.
+        if cfg!(target_os = "linux") && self.initialized {
+            self.file.sync_data()
+        } else {
+            self.file.sync_all()
+        }
+        .context(io("sync the acknowledged position in"))?;
+        self.initialized = true;
+        Ok(())
     }
 
     fn read(dir: &Path) -> Result<Position> {
