@@ -14,6 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+#![expect(
+    clippy::expect_used,
+    reason = "integration test helpers report acknowledgement failures with context"
+)]
+
 mod missing_segment;
 
 /// A reader may still hold a checkpoint that predates a writer's release.
