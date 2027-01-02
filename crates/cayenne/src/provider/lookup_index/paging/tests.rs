@@ -24,10 +24,11 @@ use object_store::local::LocalFileSystem;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use vortex_datafusion::VortexWriteObserver;
 
-use super::super::{FileSetVersion, KeySpec, PersistedTable};
+use super::super::{FileSetVersion, KeySpec, PersistedTable, store_url};
 use super::*;
 use crate::CayenneCatalog;
 use crate::catalog::{DataWriteGate, MetadataCatalog};
+use crate::dataset_storage::DatasetStorage;
 use crate::metadata::CreateTableOptions;
 
 const POOL: usize = 64 << 20;
@@ -133,21 +134,21 @@ impl Fixture {
         )
         .expect("indexable")
         .expect("state");
-        let in_store = location.split_inclusive('/').take(3).collect::<String>();
-        let store_url = if location.starts_with("cayenne://") {
-            "file:"
-        } else {
-            in_store.trim_end_matches('/')
-        };
+        let location = ListingTableUrl::parse(location).expect("location");
+        let scoped = location.scheme() == "cayenne";
+        let storage = scoped.then(|| {
+            let path = format!("file:///{}", location.prefix());
+            let (id, store) = ("table", Arc::clone(&store));
+            DatasetStorage::new(name, &path, id, store, DataWriteGate::open()).expect("storage")
+        });
         let table = PersistedTable {
-            store_url: store_url.into(),
+            store_url: store_url(&location, storage.as_ref()),
             catalog: Arc::clone(catalog) as Arc<dyn MetadataCatalog>,
             table_id: table_id.to_string(),
             in_flight: Arc::default(),
             writes: DataWriteGate::open(),
             paging: Some(IndexPaging::UnderPressure),
         };
-        let location = ListingTableUrl::parse(location).expect("location");
         let live = FILES.map(str::to_string).to_vec();
         state
             .open_persisted_runs(store, table, &location, live, None)
@@ -895,32 +896,47 @@ async fn a_refused_run_that_leaves_alone_is_unregistered() {
     assert_eq!(fixture.runs().await.1.len(), kept.len());
 }
 
-/// A file stays for a reader of it when a provider that reaches the same store
-/// under another URL removes its run.
+/// Two providers that reach a table through different URLs are one owner after
+/// the other: the newer one's removals leave a file to the older one's reader,
+/// and the older one removes nothing any more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_file_removed_through_another_url_stays_for_its_reader() {
+async fn providers_under_different_urls_share_files_and_ownership() {
     let name = "another_url";
-    let fixture = Fixture::paged(name).await;
+    let mut fixture = Fixture::paged(name).await;
+    fixture.settled().await;
+    let view = fixture.state.published();
     let location = format!("cayenne://table{}/", fixture.files.display());
     let store = Arc::new(LocalFileSystem::new());
     let (pool, catalog, id) = (&fixture.pool, &fixture.catalog, &fixture.table_id);
-    let other = Fixture::open_at(name, &location, store, pool, catalog, id).await;
-    let persisted = other.persisted_runs.get().expect("persisted");
-    let dir = paged_dir(&other.shapes.load()[0].persisted_dir());
-    let view = fixture.state.published();
-    let files: Vec<_> = (fixture.paged_runs().iter())
-        .map(|run| PagedRunFile::of(run).expect("a file").name().to_string())
-        .collect();
-    for file in &files {
-        persisted.remove(&dir, file).await.expect("remove");
-    }
+    let newer = Fixture::open_at(name, &location, store, pool, catalog, id).await;
+    let older = std::mem::replace(&mut fixture.state, newer);
+    fixture.settled().await;
+    let registered = fixture.names().await;
+
+    older.reconcile("snapshot", FileSetVersion::default(), std::iter::empty());
+    let newer = std::mem::replace(&mut fixture.state, older);
+    fixture.settled().await;
+    assert_eq!(fixture.names().await, registered);
+
+    fixture.state = newer;
+    fixture.reconcile(1, &[]);
+    fixture.settled().await;
     assert!(fixture.names().await.is_empty());
     assert_eq!(fixture.lookup_in(&view, "s1").await, (vec![1], true));
+    assert!(!fixture.runs().await.1.is_empty());
+    drop(view);
+    for _ in 0..200 {
+        if fixture.runs().await.1.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the files stay after their last reader");
 }
 
 /// A writer that fails keeps what it reserved until the parts it handed on are
 /// stored.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_failed_writer_stays_charged_for_parts_still_being_stored() {
     let fixture = Fixture::new("failed_writer").await;
     let store = Arc::new(ThrottledStore::new(
@@ -935,6 +951,9 @@ async fn a_failed_writer_stays_charged_for_parts_still_being_stored() {
     store.config_mut(|config| config.wait_put_per_call = Duration::from_secs(600));
     let shape = Arc::clone(&state.shapes.load()[0]);
     let before = pool.reserved();
+    // Paused, time passes only while no blocking task runs, so the first sleep
+    // ends once the writer has failed, and the part is stored long after it.
+    tokio::time::pause();
     let (failed, writer_failed) = tokio::sync::oneshot::channel();
     let writing = state.write_paged_run(&persisted, &shape, 64 << 10, 0, move |mut out| {
         let part = out.part;
@@ -945,13 +964,11 @@ async fn a_failed_writer_stays_charged_for_parts_still_being_stored() {
     });
     let charged = async {
         let part = writer_failed.await.expect("the writer ran");
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         (part, pool.reserved())
     };
-    let (part, during) = tokio::select! {
-        _ = writing => panic!("the part is still being stored"),
-        charged = charged => charged,
-    };
+    let (written, (part, during)) = tokio::join!(writing, charged);
+    assert!(written.is_err());
     assert!(
         during >= before + part,
         "{during} bytes were reserved, {before} before"

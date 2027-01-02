@@ -20292,7 +20292,9 @@ impl CayenneTableProvider {
                 LOOKUP_INDEX_DIR_NAME,
             ))
         {
-            super::lookup_index::PersistedRuns::fence(url.to_string()).await;
+            let store_url =
+                super::lookup_index::store_url(&url, provider.dataset_storage.as_deref());
+            super::lookup_index::PersistedRuns::fence(&store_url, url.prefix()).await;
         }
 
         provider.open_held_rows().await?;
@@ -20311,18 +20313,16 @@ impl CayenneTableProvider {
         )) else {
             return;
         };
+        let store_url = super::lookup_index::store_url(&url, self.dataset_storage.as_deref());
         let Ok(store) = self.context.runtime_env().object_store(&url) else {
             if self.table_writes.allows() {
-                super::lookup_index::PersistedRuns::fence(url.to_string()).await;
+                super::lookup_index::PersistedRuns::fence(&store_url, url.prefix()).await;
             }
             return;
         };
         let table = super::lookup_index::PersistedTable {
             catalog: Arc::clone(&self.catalog),
-            store_url: self.dataset_storage.as_ref().map_or_else(
-                || url.object_store().as_str().trim_end_matches('/').into(),
-                |storage| storage.recorded_authority().trim_end_matches('/').into(),
-            ),
+            store_url: Arc::clone(&store_url),
             table_id: self.table_metadata.table_id.clone(),
             in_flight: Arc::clone(&self.uncommitted_files),
             writes: self.table_writes.clone(),
@@ -20371,7 +20371,7 @@ impl CayenneTableProvider {
                 Err(error) => {
                     tracing::debug!(table = %self.table_metadata.table_name, %error, "Persisted secondary index runs were not loaded: the table's files could not be listed");
                     if self.table_writes.allows() {
-                        super::lookup_index::PersistedRuns::fence(url.to_string()).await;
+                        super::lookup_index::PersistedRuns::fence(&store_url, url.prefix()).await;
                     }
                     return;
                 }
