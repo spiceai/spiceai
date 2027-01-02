@@ -35,7 +35,7 @@ use crate::dataconnector::reconnecting::{
 use crate::dataconnector::refresh_source::ConnectorRefreshSource;
 use crate::datafusion::{AcceleratorBootstrap, TableInstance, WRITER_ROLE_RELOAD_RETRY};
 use crate::init::dataset_initialization::DatasetInitialization;
-use crate::init::dataset_loads::DatasetLoad;
+use crate::init::dataset_loads::{DatasetLoad, RetainedRegistration};
 use crate::{
     AcceleratedTableInvalidChangesSnafu, AcceleratorEngineNotAvailableSnafu,
     DataConnectorNotInBuildSnafu, DrasiWithoutChangeStreamSnafu,
@@ -4179,6 +4179,26 @@ impl Runtime {
         }
     }
 
+    async fn supersede_dataset_load(
+        &self,
+        name: &TableReference,
+        still_loading: &mut HashSet<TableReference>,
+        interrupted: &mut HashMap<TableReference, Arc<App>>,
+    ) {
+        let retained = self.dataset_loads.retained_registration(name);
+        if self.dataset_loads.supersede(name).await {
+            still_loading.insert(name.clone());
+        }
+        self.cancel_snapshot_bootstrap(name).await;
+        // The last attempt may have swapped the table while we cancelled it.
+        // Only the original registration can still need its old definition.
+        if let Some(previous) = retained
+            && self.df.table_instance_is_current(&previous.table).await
+        {
+            interrupted.insert(name.clone(), previous.app);
+        }
+    }
+
     /// Returns the datasets this diff loads, reloads or removes: the views that read
     /// them hold the tables they planned against, or failed to find one.
     pub(crate) async fn apply_dataset_diff(
@@ -4228,16 +4248,15 @@ impl Runtime {
             .filter_map(|ds| Dataset::parse_table_reference(&ds.name).ok())
             .collect::<Vec<_>>();
         let mut still_loading = HashSet::new();
+        let mut interrupted = HashMap::new();
         // Cancelling a parent's retry can wake its entire load chain.
         // Stop a reader being removed before releasing that chain.
         for name in removed_datasets
             .iter()
             .chain(edits.iter().map(|ds| &ds.name))
         {
-            if self.dataset_loads.supersede(name).await {
-                still_loading.insert(name.clone());
-            }
-            self.cancel_snapshot_bootstrap(name).await;
+            self.supersede_dataset_load(name, &mut still_loading, &mut interrupted)
+                .await;
         }
 
         // Before any dataset below loads, so one added in a removed dataset's
@@ -4265,7 +4284,7 @@ impl Runtime {
                 continue;
             }
             let standing = self.dataset_loads.standing(&name);
-            if let Some(app) = &standing {
+            if let Some(app) = interrupted.get(&name).or(standing.as_ref()) {
                 // A correction replaces a registration even when the refused
                 // declaration could not be built. A never-loaded table still
                 // needs the background load path.
@@ -4294,7 +4313,7 @@ impl Runtime {
                 if refused || (standing.is_none() && existing_datasets.contains_key(&name)) {
                     self.dataset_loads.stands(
                         &name,
-                        current_app,
+                        interrupted.get(&name).unwrap_or(current_app),
                         matches!(init, Some(Err(Error::PermanentDatasetFailure { .. }))),
                     );
                 }
@@ -4381,10 +4400,8 @@ impl Runtime {
                     None
                 };
                 if !init_results.contains_key(&ds.name) {
-                    if self.dataset_loads.supersede(&ds.name).await {
-                        still_loading.insert(ds.name.clone());
-                    }
-                    self.cancel_snapshot_bootstrap(&ds.name).await;
+                    self.supersede_dataset_load(&ds.name, &mut still_loading, &mut interrupted)
+                        .await;
                 }
                 if let Some((parent, previous)) = waiting {
                     // A superseded chain can still own its bootstrap while
@@ -4416,7 +4433,7 @@ impl Runtime {
                 if !retained.contains(&ds.name) {
                     self.dataset_loads.stands(
                         &ds.name,
-                        current_app,
+                        interrupted.get(&ds.name).unwrap_or(current_app),
                         matches!(err, Error::PermanentDatasetFailure { .. }),
                     );
                 }
@@ -4600,19 +4617,27 @@ impl Runtime {
                 );
             }
 
-            let retains_registration =
-                retrying && serving && existing_datasets.contains_key(&ds.name);
+            // A retry is the desired definition until a later edit cancels it.
+            // Keep the serving definition with the load, out of the writer's
+            // normal reopen path, until that happens.
+            let registration = if retrying && serving && existing_datasets.contains_key(&ds.name) {
+                Some(RetainedRegistration {
+                    table: self.df.capture_table_instance(&ds.name).await,
+                    app: interrupted
+                        .remove(&ds.name)
+                        .or_else(|| self.dataset_loads.standing(&ds.name))
+                        .unwrap_or_else(|| Arc::clone(current_app)),
+                })
+            } else {
+                None
+            };
             if let Some(parent) = localpod_parent(ds)
                 && self.status.dataset_read_replica(&ds.name).is_none()
             {
                 localpod_by_parent.entry(parent).or_default().push((
                     Arc::clone(ds),
                     bootstrap_status,
-                    if retains_registration {
-                        LocalpodRegistration::Retain
-                    } else {
-                        LocalpodRegistration::New
-                    },
+                    registration.map_or(LocalpodRegistration::New, LocalpodRegistration::Retain),
                 ));
                 continue;
             }
@@ -4622,9 +4647,9 @@ impl Runtime {
             let runtime = Arc::clone(&self);
             let ds_clone = Arc::clone(ds);
             let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
-            let load = if retains_registration {
+            let load = if registration.is_some() {
                 self.dataset_loads
-                    .begin_replacing(&ds.name, stored_signal(ds))
+                    .begin_replacing(&ds.name, stored_signal(ds), registration)
             } else {
                 self.dataset_loads.begin(&ds.name, stored_signal(ds))
             };
@@ -4764,11 +4789,17 @@ impl Runtime {
         let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
         // Registered now rather than once the parent has loaded, so a Spicepod
         // change can supersede the load while it waits.
-        let load = if matches!(registration, LocalpodRegistration::New) {
-            self.dataset_loads.begin(&ds.name, stored_signal(&ds))
-        } else {
-            self.dataset_loads
-                .begin_replacing(&ds.name, stored_signal(&ds))
+        let load = match &registration {
+            LocalpodRegistration::New => self.dataset_loads.begin(&ds.name, stored_signal(&ds)),
+            LocalpodRegistration::Retain(previous) => self.dataset_loads.begin_replacing(
+                &ds.name,
+                stored_signal(&ds),
+                Some(previous.clone()),
+            ),
+            LocalpodRegistration::AwaitParent(_) => {
+                self.dataset_loads
+                    .begin_replacing(&ds.name, stored_signal(&ds), None)
+            }
         };
         Box::pin(async move {
             let name = ds.name.clone();
@@ -5740,7 +5771,7 @@ type PendingDatasetLoad = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// The registration to keep while a queued `localpod` dataset initializes.
 enum LocalpodRegistration {
     New,
-    Retain,
+    Retain(RetainedRegistration),
     /// The child still reads this table. A parent load can end without
     /// replacing it, for example when a later edit cancels the load.
     AwaitParent(TableInstance),

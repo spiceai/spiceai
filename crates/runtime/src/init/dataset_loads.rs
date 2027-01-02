@@ -53,7 +53,7 @@ use datafusion::common::{ResolvedTableReference, TableReference};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
-use crate::datafusion::resolve_table_reference;
+use crate::datafusion::{TableInstance, resolve_table_reference};
 use crate::otlp_datasets::OtlpSignal;
 
 pub(crate) struct DatasetLoads {
@@ -141,6 +141,14 @@ impl Default for DatasetLoads {
     }
 }
 
+/// The table that keeps serving while its replacement retries initialization,
+/// and the app it was loaded from. The table identity is weak.
+#[derive(Clone)]
+pub(super) struct RetainedRegistration {
+    pub(super) table: TableInstance,
+    pub(super) app: Arc<App>,
+}
+
 struct Entry {
     /// Held for the whole of each load attempt. Shared by every load of the
     /// dataset, including one that begins after an earlier load was superseded,
@@ -151,6 +159,7 @@ struct Entry {
     /// Loads holding a [`DatasetLoad`] for this dataset; the entry is removed
     /// when the last one ends.
     active: usize,
+    retained: Option<RetainedRegistration>,
     /// The OpenTelemetry signal each of those loads would register a table
     /// storing, by load, with the token that load was superseded through: a
     /// superseded load registers nothing, even before it is dropped.
@@ -189,11 +198,13 @@ impl DatasetLoads {
             attempt_lock: Arc::new(Mutex::new(())),
             token: CancellationToken::new(),
             active: 0,
+            retained: None,
             storing: HashMap::new(),
             next_load: 0,
         });
         if entry.token.is_cancelled() {
             entry.token = CancellationToken::new();
+            entry.retained = None;
         }
         entry.active += 1;
         let id = entry.next_load;
@@ -212,14 +223,30 @@ impl DatasetLoads {
     }
 
     /// Queues a replacement for a registered dataset from the previous app.
-    pub(crate) fn begin_replacing(
+    pub(super) fn begin_replacing(
         self: &Arc<Self>,
         name: &TableReference,
         stores: Option<OtlpSignal>,
+        retained: Option<RetainedRegistration>,
     ) -> DatasetLoad {
         let mut load = self.begin(name, stores);
         load.retains_registration = true;
+        if let Some(entry) = self.loads.lock().get_mut(&load.name) {
+            entry.retained = retained;
+        }
         load
+    }
+
+    /// Snapshot before cancellation, which can drop the last load and its entry.
+    pub(super) fn retained_registration(
+        &self,
+        name: &TableReference,
+    ) -> Option<RetainedRegistration> {
+        self.loads
+            .lock()
+            .get(&resolve_table_reference(name.clone()))?
+            .retained
+            .clone()
     }
 
     /// Takes the names an apply touched before startup obtained the apply lock.
