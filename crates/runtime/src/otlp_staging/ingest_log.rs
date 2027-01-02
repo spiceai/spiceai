@@ -2183,7 +2183,7 @@ mod tests {
             bytes: 10,
             at,
         });
-        let dataset = datafusion::sql::TableReference::bare("no_such_dataset");
+        let dataset = datafusion::common::TableReference::bare("no_such_dataset");
         let stager = Arc::new(Stager::new(&dataset));
         stager.staged_in(Duration::from_millis(10));
         let late = Some(at + Duration::from_millis(10) * super::super::LATE_AFTER_STAGES);
