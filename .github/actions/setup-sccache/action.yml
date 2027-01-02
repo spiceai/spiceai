@@ -27,13 +27,17 @@ inputs:
     required: false
 
 # In the CI object store, only a run on trunk reads and writes the cache's shared keys. Any other
-# run keeps its cache under `sccache/untrusted/<repository id>/<ref>/`
-# (.github/actions/ci-store-prefix), the only keys that store lets it write. The macOS spiceio
-# endpoint is an SMB share that store policy does not cover: any `ci` job can write any key there,
-# so its prefixes are not a security boundary. Runs of trunk's merge queue share one,
-# `merge-queue-v1/<repository id>/`, so each entry starts from what earlier entries compiled; every
-# other run keeps its own. Trunk builds and jobs with the full CI roles do not mount the share (the
-# `Set up spiceio` steps); trunk's own share, writable from trunk alone, is planned.
+# run keeps its cache under `sccache/untrusted/<repository id>/`: runs of trunk's merge queue share
+# `untrusted/<repository id>/merge-queue-v1/`, so each entry starts from what earlier entries
+# compiled (a merge-group ref is new for every entry, and a prefix per ref is empty every time),
+# and every other run has `untrusted/<repository id>/<ref>/` (.github/actions/ci-store-prefix). A
+# run on trunk reads neither. Where the store refuses a run's writes, sccache serves its prefix
+# read-only, and the pre-flight below warns.
+# The macOS spiceio endpoint is an SMB share that store policy does not cover: any `ci` job can
+# write any key there, so its prefixes are not a security boundary. The merge queue shares
+# `merge-queue-v1/<repository id>/` there. Trunk builds and jobs with the full CI roles do not
+# mount the share (the `Set up spiceio` steps); trunk's own share, writable from trunk alone, is
+# planned.
 runs:
   using: 'composite'
   steps:
@@ -54,16 +58,24 @@ runs:
         # Variables a crate reads with `env!` that hold a path. sccache hashes their values as they
         # are, so a crate that embeds one stays cached per path wherever a base directory is stripped.
         verbatim_env_deps=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,LLAMA_CPP_VOCABULARIES,PDFIUM_LIB_DIR,DEBUG_OUTPUT_DIR
-        if [[ "${RUNNER_OS}" == "macOS" ]]; then
-          cache_prefix="${CI_STORE_PREFIX}"
-          if [[ -n "${SPICEIO_ENDPOINT}" && "${GITHUB_EVENT_NAME}" == merge_group && "${GITHUB_REF}" == refs/heads/gh-readonly-queue/trunk/* ]]; then
-            if ! [[ "${GITHUB_REPOSITORY_ID:-}" =~ ^[0-9]+$ ]]; then
-              echo "::error::GITHUB_REPOSITORY_ID is '${GITHUB_REPOSITORY_ID:-}', not a repository id; cannot choose the merge queue's cache prefix."
-              exit 1
-            fi
+        # Where the merge queue's shared prefix applies: the macOS share, and the CI object store on
+        # Linux. macOS signing its requests to the object store keeps the run's own prefix.
+        cache_prefix="${CI_STORE_PREFIX}"
+        if [[ "${GITHUB_EVENT_NAME}" == merge_group && "${GITHUB_REF}" == refs/heads/gh-readonly-queue/trunk/* ]] \
+          && { [[ "${RUNNER_OS}" == "macOS" && -n "${SPICEIO_ENDPOINT}" ]] || [[ "${RUNNER_OS}" == "Linux" ]]; }; then
+          if ! [[ "${GITHUB_REPOSITORY_ID:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error::GITHUB_REPOSITORY_ID is '${GITHUB_REPOSITORY_ID:-}', not a repository id; cannot choose the merge queue's cache prefix."
+            exit 1
+          fi
+          # A ref starts with `refs/`, so no run's own prefix is this one.
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            cache_prefix="untrusted/${GITHUB_REPOSITORY_ID}/merge-queue-v1/"
+          else
             cache_prefix="merge-queue-v1/${GITHUB_REPOSITORY_ID}/"
           fi
-          echo "CI_SCCACHE_PREFIX=${cache_prefix}" >> "$GITHUB_ENV"
+        fi
+        echo "CI_SCCACHE_PREFIX=${cache_prefix}" >> "$GITHUB_ENV"
+        if [[ "${RUNNER_OS}" == "macOS" ]]; then
           # Each runner instance has its own work directory, which holds the workspace and the
           # job's CARGO_HOME, and sccache keys hold absolute paths. A crate that embeds a path with
           # `env!` must stay cached per path, so each such variable is listed here. OUT_DIR is only
@@ -100,6 +112,11 @@ runs:
         fi
         if [[ -z "${SCCACHE_ALLOW_INCREMENTAL+x}" ]]; then
           echo "SCCACHE_ALLOW_INCREMENTAL=cache" >> "$GITHUB_ENV"
+        fi
+        # A server that stops answering after the pre-flight, and cannot start again, costs the
+        # rest of the build its cache: each compile then runs the compiler itself.
+        if [[ -z "${SCCACHE_IGNORE_SERVER_IO_ERROR+x}" ]]; then
+          echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1" >> "$GITHUB_ENV"
         fi
 
         # Job-private config + daemon. Self-hosted Macs run several GitHub
@@ -180,34 +197,38 @@ runs:
       if: runner.os == 'Linux' && inputs.minio_endpoint != ''
       uses: $/.github/actions/configure-apt
 
-    - name: Set up sccache (Linux)
+    - name: Install sccache (Linux)
       id: linux
       if: runner.os == 'Linux' && inputs.minio_endpoint != ''
       shell: bash
-      env:
-        INPUT_MINIO_ENDPOINT: ${{ inputs.minio_endpoint }}
       run: |
         set -eo pipefail
         # The sccache release pinned in .github/ci-cache/pins.json, checked against its
         # SHA-256 before anything is extracted, and installed into a new directory of the
         # job's own, first on PATH: an sccache already on the runner is never what wraps
-        # rustc. It pins the x86_64 build only; elsewhere the job compiles uncached, and
-        # nothing runs sccache.
-        case "$(uname -m)" in
-          x86_64) target=x86_64-unknown-linux-musl.tar.gz ;;
-          *) target='' ;;
-        esac
-        if [ -z "$target" ]; then
-          echo "::warning::.github/ci-cache/pins.json pins no sccache for Linux $(uname -m); building without the compiler cache."
+        # rustc. It pins the x86_64 build only. Elsewhere, and when the release cannot be
+        # downloaded, the job compiles uncached, and nothing runs sccache.
+        without_cache() {
+          echo "::warning::$1; building without the compiler cache."
           {
             echo "RUSTC_WRAPPER="
             echo "SCCACHE_SETUP=false"
           } >> "$GITHUB_ENV"
           echo "installed=false" >> "$GITHUB_OUTPUT"
           exit 0
-        fi
+        }
+        case "$(uname -m)" in
+          x86_64) target=x86_64-unknown-linux-musl.tar.gz ;;
+          *) without_cache ".github/ci-cache/pins.json pins no sccache for Linux $(uname -m)" ;;
+        esac
         dir="$(mktemp -d "${RUNNER_TEMP:?RUNNER_TEMP is not set}/sccache.XXXXXX")"
-        bash "$GITHUB_ACTION_PATH/../../scripts/fetch_pinned.sh" sccache "$dir/sccache.tar.gz" "$target"
+        fetched=0
+        bash "$GITHUB_ACTION_PATH/../../scripts/fetch_pinned.sh" sccache "$dir/sccache.tar.gz" "$target" || fetched=$?
+        case "$fetched" in
+          0) ;;
+          1 | 4) without_cache "The pinned sccache could not be downloaded" ;;
+          *) exit "$fetched" ;;
+        esac
         mkdir "$dir/bin"
         tar -xzf "$dir/sccache.tar.gz" -C "$dir"
         install -m 0755 "$dir"/sccache-v*/sccache "$dir/bin/sccache"
@@ -216,10 +237,18 @@ runs:
         # By path: the wrapper is the binary this step checked, whatever else is on PATH.
         echo "RUSTC_WRAPPER=$dir/bin/sccache" >> "$GITHUB_ENV"
         echo "installed=true" >> "$GITHUB_OUTPUT"
+
+    - name: Set up sccache (Linux)
+      if: runner.os == 'Linux' && steps.linux.outputs.installed == 'true'
+      shell: bash
+      env:
+        INPUT_MINIO_ENDPOINT: ${{ inputs.minio_endpoint }}
+      run: |
+        set -eo pipefail
         echo "SCCACHE_CACHE_SIZE=4T" >> $GITHUB_ENV
         : "${SCCACHE_CONF:=${RUNNER_TEMP}/sccache/config}"
         mkdir -p "$(dirname "${SCCACHE_CONF}")"
-        printf '[cache.s3]\nbucket = "sccache"\nkey_prefix = "%s"\nendpoint = "%s"\nuse_ssl = false\nserver_side_encryption = false\nno_credentials = false\nregion = "us-east-1"\n' "${CI_STORE_PREFIX%/}" "${INPUT_MINIO_ENDPOINT}" > "${SCCACHE_CONF}"
+        printf '[cache.s3]\nbucket = "sccache"\nkey_prefix = "%s"\nendpoint = "%s"\nuse_ssl = false\nserver_side_encryption = false\nno_credentials = false\nregion = "us-east-1"\n' "${CI_SCCACHE_PREFIX%/}" "${INPUT_MINIO_ENDPOINT}" > "${SCCACHE_CONF}"
 
     # The release pinned in .github/ci-cache/pins.json, as on Linux, into a new directory of the
     # job's own: a self-hosted Mac's own sccache is one any job on that host can replace, so it never

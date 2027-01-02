@@ -49,8 +49,9 @@ pub trait DatasetCheckpointer: Send + Sync {
     async fn set_schema(&self, schema: &SchemaRef) -> Result<()>;
 
     /// Records `schema` as the dataset's schema without recording a refresh, for an
-    /// acceleration that no refresh loads (`refresh_mode: disabled`, such as a `sink`):
-    /// a start reads it back with [`Self::get_schema`] and registers the stored rows.
+    /// acceleration that no refresh loads (`refresh_mode: disabled`) or whose first write is
+    /// answered before a refresh checkpoints it (a `sink`): a start reads it back with
+    /// [`Self::get_schema`] and registers the stored rows.
     ///
     /// Creates a row with no refresh time when none exists, and otherwise rewrites only
     /// the schema. Such a row is not a load: [`Self::exists`] and

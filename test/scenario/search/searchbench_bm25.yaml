@@ -1,0 +1,127 @@
+# Log search latency for BM25-ranked top-k: the 21 `task=top_k` queries (Q33-Q53) of searchbench
+# (https://github.com/quickwit-oss/searchbench, Apache-2.0). Datadog's Hippodrome run set
+# (`runs/hippo-20261105`) leaves these out, because only some of its engines rank by BM25, so
+# `search/hippodrome.yaml` does not have them. The SQL is translated from the searchbench
+# Elasticsearch queries (`elastic/queries.esql`): each query gets the 100 rows with the highest
+# BM25 score and returns `Timestamp`, `ServiceName` and `Body`. Each comment gives the searchbench
+# query id and tags. For the full-text spicepods in test/spicepods/scenario/sf1/search/hippodrome/.
+#
+# Every query uses the `text_search` table function, which scores with BM25 and returns the top
+# `limit` rows. The query strings use the Tantivy query syntax.
+#
+# Differences from the searchbench queries:
+# - Q42 (at least 2 of 4 terms) is an OR of the six 2-term AND groups. It matches the same rows,
+#   but the scores differ from `minimum_should_match`.
+# - Q53 filters `ServiceName` and `Timestamp` in SQL. The full-text index does not store these
+#   columns, so the filter applies to the top 100 rows and the query can return fewer rows than
+#   an engine that filters before it ranks.
+#
+# The `Body` index stems English words (for example, `connection` is indexed as `connect`).
+# Scores and top-k rows can therefore differ from engines that do not stem.
+name: searchbench_bm25
+
+queries:
+  # Q33 task=top_k filter=term freq=hi
+  - name: q33
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'charge', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q34 task=top_k filter=term freq=mid
+  - name: q34
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'connection', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q35 task=top_k filter=term freq=lo
+  - name: q35
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'payment', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q36 task=top_k filter=and freq=hi (AND, 2 tokens)
+  - name: q36
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, '+failed +order', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q37 task=top_k filter=and freq=hi (AND, 4 tokens)
+  - name: q37
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, '+failed +charge +card +cache', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q38 task=top_k filter=and freq=lo (AND, 8 tokens)
+  - name: q38
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, '+failed +send +order +confirmation +email +service +expected +post', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q39 task=top_k filter=or freq=hi (OR, 2 tokens)
+  - name: q39
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'error failed', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q40 task=top_k filter=or freq=hi (OR, 4 tokens)
+  - name: q40
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'connection request conversion post', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q41 task=top_k filter=or freq=mid (OR, 8 tokens)
+  - name: q41
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'payment exception refused send confirmation email expected deadline', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q42 task=top_k filter=or,minmatch freq=hi (>=2 of 4)
+  - name: q42
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, '(+error +failed) (+error +charge) (+error +cache) (+failed +charge) (+failed +cache) (+charge +cache)', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q43 task=top_k filter=phrase freq=mid (phrase, 2 tokens)
+  - name: q43
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, '"place order"', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q44 task=top_k filter=phrase freq=mid (phrase, 4 tokens)
+  - name: q44
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, '"failed to place order"', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q45 task=top_k filter=phrase freq=lo (phrase, 8 tokens)
+  - name: q45
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, '"post to email service expected 200 got 500"', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q46 task=top_k filter=regexp freq=mid (conn.*)
+  - name: q46
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'Body:/conn.*/', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q47 task=top_k filter=prefix freq=hi (charg)
+  - name: q47
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'charg*', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q48 task=top_k filter=fuzzy freq=mid (levenshtein distance 1)
+  - name: q48
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'connection~1', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q49 task=top_k filter=fuzzy freq=mid (levenshtein distance 2)
+  - name: q49
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'connection~2', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q50 task=top_k filter=like freq=mid (prefix wildcard conn%)
+  - name: q50
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'conn*', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q51 task=top_k filter=phrase,or freq=hi (phrase OR term)
+  - name: q51
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, '"failed to place order" charge', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q52 task=top_k filter=and,negation freq=hi (error but NOT cache)
+  - name: q52
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, '+error -cache', 100) ORDER BY _score DESC LIMIT 100
+
+  # Q53 task=top_k filter=and,window freq=hi (term + service + Timestamp BETWEEN 6h)
+  - name: q53
+    sql: >-
+      SELECT "Timestamp", "ServiceName", "Body", _score FROM text_search(otel_logs, 'charge', 100) WHERE "ServiceName" = 'payment' AND "Timestamp" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY _score DESC LIMIT 100

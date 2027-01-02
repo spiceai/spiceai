@@ -1,0 +1,218 @@
+name: git-listing-parity
+duration: 12s
+description: >
+  A Git dataset returns what git itself returns for the same commit: every
+  file's mode, object, size, name, text and first date, read directly and from
+  a Cayenne copy. The repository holds a merge, a rename, a file deleted and added
+  again, links, a submodule, an executable, empty, binary and CRLF files, a file
+  of exactly max_file_bytes and one a byte longer, and names with spaces, quotes,
+  wildcards and other scripts. `include` selects the files git's pathspec does.
+
+sources:
+  # A Git server over git://. The image is Debian with git, whose package
+  # includes the daemon.
+  remote:
+    kind: docker
+    image: docker.io/library/buildpack-deps:trixie-scm
+    ports: [9418]
+    env:
+      GIT_AUTHOR_NAME: spicescript
+      GIT_AUTHOR_EMAIL: spicescript@example.com
+      GIT_COMMITTER_NAME: spicescript
+      GIT_COMMITTER_EMAIL: spicescript@example.com
+    command:
+      - sh
+      - -c
+      - mkdir -p /srv/git && exec git daemon --reuseaddr --export-all --base-path=/srv/git --port=9418 /srv/git
+    ready: git ls-remote git://127.0.0.1/none.git 2>&1 | grep -q 'not exported\|Could not read'
+
+variants:
+  federated: { datasets: { '*': { acceleration: null } } }
+  cayenne: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: git-listing-parity
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@v1'
+      name: files
+      params: { fetch_content: 'true' }
+      acceleration: &acceleration { enabled: true, engine: cayenne }
+    - from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@before'
+      name: earlier
+      params: { fetch_content: 'true' }
+      acceleration: *acceleration
+    - from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@v1'
+      name: selected
+      params: { include: '*.md;src/**' }
+      acceleration: *acceleration
+    - from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@v1'
+      name: up_to_six_bytes
+      params: { max_file_bytes: '6' }
+      acceleration: *acceleration
+
+defaults:
+  expect: { oracle: remote }
+
+steps:
+  - source-exec:
+      remote: |
+        set -e
+        git init -q -b main /tmp/${sources.remote.namespace}
+        cd /tmp/${sources.remote.namespace}
+        clock=1700000000
+        commit() {
+          clock=$((clock + 1000))
+          export GIT_AUTHOR_DATE="$((clock - 500)) +0000" GIT_COMMITTER_DATE="$clock +0000"
+          "$@"
+        }
+        mkdir -p src bin size many .github 'docs/a b' docs/1/2/3/4/5/6/7/8/9/10/11/12
+        printf '# read me\n' > README.md
+        printf 'fn a() {}\n' > src/lib.rs
+        printf 'fn main() {}\n' > src/main.rs
+        printf '#!/bin/sh\n' > bin/run.sh
+        chmod +x bin/run.sh
+        : > empty.txt
+        printf 'one\r\ntwo\r\n' > crlf.txt
+        printf '\357\273\277mark\n' > byte-order-mark.txt
+        printf 'a\000b' > nul.txt
+        printf '\377\376\000\001' > binary.dat
+        printf 'caf\351\n' > latin.txt
+        printf 'snow \342\230\203\n' > 'docs/a b/ünï ☃.md'
+        printf 'leaf\n' > docs/1/2/3/4/5/6/7/8/9/10/11/12/leaf.txt
+        printf 'x: 1\n' > .github/workflow.yml
+        printf 'q\n' > "it's.txt"
+        printf 'q\n' > 'double"quote.txt'
+        printf 'w\n' > '100%_done.txt'
+        printf 'w\n' > 100x_done.txt
+        printf 'w\n' > '100%xdone.txt'
+        printf 'b\n' > 'back\slash.txt'
+        printf 'u\n' > UPPER.TXT
+        printf 123456 > size/six
+        printf 1234567 > size/seven
+        head -c 524288 /dev/zero | tr '\0' z > size/limit
+        head -c 524289 /dev/zero | tr '\0' z > size/over
+        ln -s README.md link.md
+        ln -s src link-to-directory
+        ln -s /nowhere dangling
+        git add -A
+        commit git commit -q -m first
+        git update-index --add --cacheinfo "160000,$(git rev-parse HEAD),vendor/module"
+        commit git commit -q -m submodule
+        git branch before
+        git mv src/lib.rs src/renamed.rs
+        commit git commit -q -m rename
+        git checkout -q -b side
+        printf 's\n' > side.txt
+        git add side.txt
+        commit git commit -q -m side
+        git checkout -q main
+        printf 'l\n' > later.txt
+        git add later.txt
+        commit git commit -q -m later
+        commit git merge -q --no-ff -m merge side
+        git rm -q README.md
+        commit git commit -q -m delete
+        printf '# back\n' > README.md
+        for i in $(seq 1 300); do echo "file $i" > "many/$i.txt"; done
+        git add README.md many
+        commit git commit -q -m again
+        commit git tag -a -m annotated v1
+        printf 'after v1\n' > README.md
+        commit git commit -q -a -m 'not in v1'
+        git clone -q --bare . /srv/git/${sources.remote.namespace}.git
+        # The files of a commit up to a size, as git lists them: mode, object, size, a tab, path.
+        # The oracles below run git outside a pipeline, so a git failure fails the step.
+        cat > /tmp/${sources.remote.namespace}.sh <<'EOF'
+        set -e
+        cd /srv/git/${sources.remote.namespace}.git
+        git ls-tree -r -l -z "$1" > /tmp/${sources.remote.namespace}.tree
+        tr '\0' '\n' < /tmp/${sources.remote.namespace}.tree |
+          awk -v limit="$2" '$2 == "blob" && $4 <= limit { path = $0; sub(/^[^\t]*\t/, "", path); print $1, $3, $4 "\t" path }'
+        EOF
+  - start: {}
+
+  # Files over the default limit of 512 KiB are left out, as documented.
+  - query: SELECT concat_ws(' ', mode, sha, CAST(size AS VARCHAR)) || chr(9) || path FROM files
+    oracle-sql: sh /tmp/${sources.remote.namespace}.sh v1 524288
+  - query: SELECT concat_ws(' ', mode, sha, CAST(size AS VARCHAR)) || chr(9) || path FROM earlier
+    oracle-sql: sh /tmp/${sources.remote.namespace}.sh before 524288
+  - query: SELECT concat_ws(' ', mode, sha, CAST(size AS VARCHAR)) || chr(9) || path FROM up_to_six_bytes
+    oracle-sql: sh /tmp/${sources.remote.namespace}.sh v1 6
+  - query: SELECT path FROM selected
+    oracle-sql: |
+      cd /srv/git/${sources.remote.namespace}.git
+      git diff-tree -r -z --name-only --no-renames "$(git hash-object -t tree /dev/null)" 'v1^{tree}' -- '*.md' 'src/**' > /tmp/${sources.remote.namespace}.selected || exit 1
+      tr '\0' '\n' < /tmp/${sources.remote.namespace}.selected
+  # What the fixture must hold for the comparisons above to mean something.
+  - query: SELECT count(*), count(DISTINCT mode), count(*) - count(content), sum(CASE WHEN size = 524288 THEN 1 ELSE 0 END) FROM files
+    expect: { rows: [['328', '3', '2', '1']] }
+
+  - query: SELECT DISTINCT concat_ws(' ', commit_sha, tree_sha, version) FROM files
+    oracle-sql: git -C /srv/git/${sources.remote.namespace}.git log -1 --abbrev=7 --format='%H %T %h' v1
+  - query: SELECT concat_ws(' ', name, path) FROM files
+    oracle-sql: |
+      sh /tmp/${sources.remote.namespace}.sh v1 524288 | cut -f 2 | awk -F / '{ print $NF " " $0 }'
+
+  # The text, by its SHA-256. A file that is not UTF-8 has none.
+  - query: SELECT concat_ws(' ', CASE WHEN content IS NULL THEN 'none' ELSE encode(sha256(content), 'hex') END, sha) FROM files
+    oracle-sql: |
+      set -e
+      cd /srv/git/${sources.remote.namespace}.git
+      sh /tmp/${sources.remote.namespace}.sh v1 524288 > /tmp/${sources.remote.namespace}.files
+      while read -r mode blob rest; do
+        git cat-file blob "$blob" > /tmp/${sources.remote.namespace}.blob
+        text=none
+        if iconv -f UTF-8 -t UTF-8 /tmp/${sources.remote.namespace}.blob > /dev/null 2>&1; then
+          text=$(sha256sum < /tmp/${sources.remote.namespace}.blob | cut -d ' ' -f 1)
+        fi
+        echo "$text $blob"
+      done < /tmp/${sources.remote.namespace}.files
+
+  # created_at is the date of the oldest commit that holds the path. What updated_at should be is
+  # an open question: https://github.com/spiceai/spiceai/issues/17891
+  - query: SELECT concat_ws(' ', CAST(CAST(created_at AS BIGINT) AS VARCHAR), path) FROM files
+    oracle-sql: |
+      set -e
+      cd /srv/git/${sources.remote.namespace}.git
+      sh /tmp/${sources.remote.namespace}.sh v1 524288 > /tmp/${sources.remote.namespace}.files
+      git log --topo-order --format='%H %ct' v1 > /tmp/${sources.remote.namespace}.log
+      while read -r commit date; do
+        sh /tmp/${sources.remote.namespace}.sh "$commit" 524288 > /tmp/${sources.remote.namespace}.then
+        awk -F '\t' -v date="$date" '{ print date "000\t" $2 }' /tmp/${sources.remote.namespace}.then
+      done < /tmp/${sources.remote.namespace}.log > /tmp/${sources.remote.namespace}.dates
+      awk -F '\t' 'NR == FNR { oldest[$2] = $1; next } { print oldest[$2], $2 }' /tmp/${sources.remote.namespace}.dates /tmp/${sources.remote.namespace}.files
+
+  # Filters: git's listing cut by another tool, then the scan and the accelerated copy against each other.
+  - query: SELECT concat_ws(' ', mode, sha, CAST(size AS VARCHAR)) || chr(9) || path FROM files WHERE mode IN ('120000', '100755') OR size BETWEEN 1 AND 3
+    oracle-sql: |
+      sh /tmp/${sources.remote.namespace}.sh v1 524288 | awk '$1 == "120000" || $1 == "100755" || ($3 >= 1 && $3 <= 3)'
+  - query: SELECT path FROM files WHERE path LIKE 'many/1%' AND NOT (name = '100.txt')
+    oracle-sql: |
+      set -e
+      sh /tmp/${sources.remote.namespace}.sh v1 524288 > /tmp/${sources.remote.namespace}.files
+      cut -f 2 /tmp/${sources.remote.namespace}.files | grep '^many/1' | grep -v '/100\.txt$'
+  - query: SELECT path FROM files WHERE path LIKE '100\%\_%'
+    expect: { rows: [['100%_done.txt']] }
+  - query: SELECT path FROM files WHERE size = 0 AND content = ''
+    expect: { rows: [[empty.txt]] }
+  - query: SELECT path FROM files WHERE content IS NULL
+    expect: { rows: [[binary.dat], [latin.txt]] }
+  - query: SELECT path FROM files WHERE created_at < TIMESTAMP '2023-11-14 23:40:00' AND path IN ('README.md', 'side.txt', 'many/7.txt', 'missing')
+    expect: { rows: [[README.md], [side.txt]] }
+  - query: SELECT f.path, e.path AS earlier_path FROM files f JOIN earlier e ON f.sha = e.sha WHERE f.path LIKE 'src/%'
+    expect: { rows: [[src/main.rs, src/main.rs], [src/renamed.rs, src/lib.rs]] }
+
+  # Which engine answered.
+  - explain: &plan SELECT path, content FROM files WHERE size = 0
+    only: federated
+    contains: ['GitExec:', 'filter=size@']
+    omits: [CayenneAccelerationExec]
+  - explain: *plan
+    only: cayenne
+    contains: [CayenneAccelerationExec]
+    omits: ['GitExec:']

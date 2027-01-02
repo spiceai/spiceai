@@ -19,17 +19,18 @@ limitations under the License.
 use std::any::Any;
 use std::sync::Arc;
 
-use arrow::array::ArrayRef;
+use arrow::array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
+use arrow_tools::batch_bytes::RetainedBatches;
 use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, WideningPlan, classify};
 use async_trait::async_trait;
 use cayenne::CayenneTransaction;
 use cayenne::{CayenneStagedAppend, CayenneTableProvider, transform_schema_for_vortex};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
-    AcceleratedStore, AccelerationSource, EngineTransaction, MergeCommitOutcome, PublishOutcome,
-    StageBatchAs, StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound,
-    TransactionCommitError,
+    AcceleratedStore, AccelerationSource, EngineTransaction, HeldRows, IngestLogHome,
+    MergeCommitOutcome, PublishOutcome, StageBatchAs, StagedAppend, StagedBatch, StagedBatchForm,
+    StagedCheckpoint, StagedRowsBound, TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
@@ -117,8 +118,9 @@ impl AcceleratedStore for CayenneStore {
         number: u64,
         stage_as: StageBatchAs,
         max_rows_bytes: usize,
+        checkpoint: Option<StagedCheckpoint>,
     ) -> Result<StagedBatch, BoxError> {
-        let batch = self
+        let mut batch = self
             .0
             .stage_append(
                 data,
@@ -134,6 +136,11 @@ impl AcceleratedStore for CayenneStore {
                 max_rows_bytes,
             )
             .await?;
+        batch.checkpoint = checkpoint.map(|checkpoint| cayenne::provider::StagedCheckpoint {
+            name: checkpoint.name,
+            after: checkpoint.after,
+            position: checkpoint.position,
+        });
         let form = if batch.inline.is_some() {
             StagedBatchForm::Rows
         } else {
@@ -143,6 +150,41 @@ impl AcceleratedStore for CayenneStore {
             bytes: batch.encode(),
             form,
         })
+    }
+
+    async fn ingest_log(&self) -> Result<Option<IngestLogHome>, BoxError> {
+        use cayenne::catalog::AfterSuspension;
+
+        let Some((dir, held)) = self.0.ingest_log() else {
+            return Ok(None);
+        };
+        // A late renewal can resume the same writer without a new table.
+        // Never install a replica snapshot in place of its required replay.
+        let gate = self.0.write_gate();
+        let follow_after = match gate.after_suspension() {
+            AfterSuspension::Resumed => None,
+            AfterSuspension::Ended => Some(held.published_through()),
+            AfterSuspension::Suspended => return Err(gate.refusal(self.0.table_name()).into()),
+        };
+        Ok(Some(IngestLogHome {
+            dir,
+            follow_after,
+            recovery_required: self.0.ingest_log_open().await?,
+            checkpoint: cayenne::provider::INGEST_LOG_CHECKPOINT.to_string(),
+            held: Arc::new(Held {
+                table: held,
+                writes: self.0.write_gate().clone(),
+                name: self.0.table_name().to_owned(),
+            }),
+        }))
+    }
+
+    async fn set_ingest_log_open(&self, open: bool) -> Result<(), BoxError> {
+        Ok(self.0.set_ingest_log_open(open).await?)
+    }
+
+    async fn staged_checkpoints(&self) -> Result<Vec<(String, u64)>, BoxError> {
+        Ok(self.0.staged_checkpoints().await?)
     }
 
     async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError> {
@@ -217,6 +259,10 @@ impl AcceleratedStore for CayenneStore {
 
     async fn prepare_scan_view_for_reads(&self) {
         self.0.prepare_scan_view_for_reads().await;
+    }
+
+    fn retire_scan_views(&self) {
+        self.0.retire_scan_views();
     }
 
     async fn follow_committed_revision(&self) -> Result<u64, BoxError> {
@@ -353,6 +399,66 @@ fn staged_batch_outcome(
             reason: error.to_string(),
         }),
         Err(error) => Err(Box::new(error)),
+    }
+}
+
+/// A Cayenne dataset's held rows, as a stager holds and releases them.
+#[derive(Debug)]
+struct Held {
+    table: Arc<cayenne::provider::TableHeldRows>,
+    writes: cayenne::catalog::DataWriteGate,
+    name: String,
+}
+
+#[deny(clippy::missing_trait_methods)]
+impl HeldRows for Held {
+    fn ensure_writes_allowed(&self) -> Result<(), String> {
+        if let Some(error) = self.table.read_error() {
+            return Err(error);
+        }
+        if self.writes.allows() {
+            Ok(())
+        } else {
+            Err(self.writes.refusal(&self.name))
+        }
+    }
+
+    fn inspection_error(&self) -> Option<String> {
+        self.table.inspection_error()
+    }
+
+    fn acknowledgement_permits(&self) -> Arc<tokio::sync::Semaphore> {
+        self.table.rows().acknowledgement_permits()
+    }
+
+    fn hold(&self, position: u64, rows: Vec<RecordBatch>) {
+        self.table.rows().hold(position, rows);
+    }
+
+    fn hold_replayed(&self, position: u64, rows: RetainedBatches) {
+        self.table.rows().hold_replayed(position, rows);
+    }
+
+    fn release_through(&self, position: u64) {
+        self.table.rows().release_through(position);
+    }
+
+    fn log_attached(&self) {
+        self.table.rows().log_attached();
+    }
+
+    fn finish_inspection(&self, error: Option<String>) {
+        self.table.finish_inspection(error);
+    }
+
+    fn finish_replay(
+        &self,
+        error: Option<String>,
+        verified_through: u64,
+        replay_slice: Option<&str>,
+    ) {
+        self.table
+            .finish_replay(error, verified_through, replay_slice);
     }
 }
 

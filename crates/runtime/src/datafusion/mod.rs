@@ -394,6 +394,10 @@ pub enum Error {
     #[snafu(display("The table {table_name} is not writable"))]
     TableNotWritable { table_name: String },
 
+    /// The reason is complete, so it is shown as it is.
+    #[snafu(display("{reason}"))]
+    SchedulerWriteRefused { reason: String },
+
     #[snafu(display("{}", status::read_replica_write_message(dataset, recorded_address)))]
     WriteOnReadReplica {
         dataset: String,
@@ -794,6 +798,37 @@ async fn source_readable_for_rebuild(
     tokio::time::timeout(REBUILD_SOURCE_WAIT, read)
         .await
         .unwrap_or(false)
+}
+
+/// The table that stands in for an acceleration on an instance that holds none of
+/// it (a cluster scheduler): no rows, the acceleration's schema, and the
+/// constraints the engine would give it — the acceleration's `primary_key`, or
+/// else the source's — so the accelerated table built on it plans as it does on
+/// the executors.
+fn scheduler_stand_in(
+    schema: &SchemaRef,
+    constraints: Option<&Constraints>,
+    acceleration_settings: &Acceleration,
+) -> std::result::Result<Arc<dyn TableProvider>, dataaccelerator::Error> {
+    let constraints = match acceleration_settings.table_constraints(Arc::clone(schema)) {
+        Ok(Some(configured)) if !configured.is_empty() => Some(configured),
+        Ok(_) => constraints.cloned(),
+        Err(error) => {
+            return Err(dataaccelerator::Error::InvalidConfiguration {
+                msg: error.to_string(),
+            });
+        }
+    };
+    let table = datafusion::datasource::MemTable::try_new(Arc::clone(schema), vec![vec![]])
+        .map_err(
+            |source| dataaccelerator::Error::AccelerationCreationFailed {
+                source: Box::new(source),
+            },
+        )?;
+    Ok(Arc::new(match constraints {
+        Some(constraints) => table.with_constraints(constraints),
+        None => table,
+    }))
 }
 
 /// Reads the first batch `dataset`'s refresh reads from `table_provider`, planned as a
@@ -1371,6 +1406,8 @@ impl Drop for BootstrapLease {
 
 struct PreparedTable {
     table: Arc<AcceleratedTable>,
+    // The table needs no initial refresh. Publish readiness with the provider.
+    ready_on_install: bool,
     // Write-time sink evolution excludes direct writes until catalog installation.
     _schema_guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
 }
@@ -1771,7 +1808,9 @@ pub struct DataFusion {
     /// Shared weak self-reference, populated after `Arc::new(DataFusion)`.
     /// Used by the extension planner to pass `Weak<DataFusion>` to physical plans.
     datafusion_ref: iceberg_ddl::SharedDataFusionRef,
-    pub(crate) state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
+    /// The runtime's startup check of `runtime.state.location`; the same cell
+    /// the runtime holds.
+    pub(crate) state_location_check: crate::state_location::SharedCheck,
     accelerated_tables: TokioRwLock<HashSet<TableReference>>,
     /// The SQS consumers that reload `refresh_mode: snapshot` datasets when
     /// their snapshot location reports a new snapshot. Shared, so datasets on
@@ -2096,6 +2135,14 @@ impl DataFusion {
         &self,
     ) -> Option<tokio::sync::mpsc::UnboundedReceiver<WriterRoleChange>> {
         self.writer_role_changes_rx.lock().take()
+    }
+
+    /// What the tables ask for their reload with.
+    #[cfg(test)]
+    pub(crate) fn writer_role_changes(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedSender<WriterRoleChange> {
+        self.writer_role_changes.clone()
     }
 
     pub fn accelerator_engine_registry(&self) -> Arc<AcceleratorEngineRegistry> {
@@ -2423,6 +2470,24 @@ impl DataFusion {
         let dataset_access_mode = dataset.access();
         let dataset_table_ref = dataset.name.clone();
 
+        // An append refresh can finish as soon as the acceleration starts.
+        // A file-backed OTLP dataset can still have acknowledged records in
+        // its log at that point. Publish readiness only after replay.
+        let recovery = (matches!(&table, Table::Accelerated { .. })
+            && dataset.is_file_accelerated()
+            && crate::dataconnector::sink::stores_of(&dataset)
+                .is_some_and(|store| crate::otlp_staging::logged(store.signal)))
+        .then(|| {
+            self.runtime_status
+                .begin_dataset_recovery(&dataset_table_ref)
+        });
+
+        if recovery.is_none() {
+            self.runtime_status
+                .clear_dataset_recovery(&dataset_table_ref);
+        }
+
+        let mut ready_after_replay = false;
         let is_ready = match table {
             Table::Accelerated {
                 source,
@@ -2445,33 +2510,20 @@ impl DataFusion {
                             false,
                         )
                         .await?;
+                    // A file acceleration is only swapped for a prepared table that reopens the
+                    // same committed state, as after a change of writer.
+                    if let Some(recovery) = &recovery {
+                        ready_after_replay = self
+                            .replay_ingest_log(&dataset_table_ref, recovery, true)
+                            .await?;
+                    }
                     notifier
-                } else if crate::dataconnector::sink::registers_from_acceleration(
-                    dataset.acceleration.as_ref(),
-                    source.as_ref(),
-                ) {
-                    // The acceleration already holds this dataset's rows and the schema they
-                    // were written under, so there is a table to build now. Register it,
-                    // rather than leaving the stored rows unqueryable until the next write.
-                    let notifier = self
-                        .register_accelerated_table(
-                            dataset,
-                            source,
-                            federated_read_table,
-                            secrets,
-                            bootstrap_status,
-                            initial_partition_filters,
-                        )
-                        .await?;
-                    // A sink has nothing to load from: its rows arrive by write, so being
-                    // registered is the whole of its readiness — the same point the parked
-                    // path below reports ready at. Say so here too, or a sink whose
-                    // `refresh_mode` resolves to `disabled` (its default) starts no refresh
-                    // and so never leaves `Refreshing`.
-                    self.runtime_status
-                        .update_dataset(&dataset_table_ref, status::ComponentStatus::Ready);
-                    notifier
-                } else if let Some(sink) = source.as_any().downcast_ref::<SinkConnector>() {
+                } else if let Some(sink) = source.as_any().downcast_ref::<SinkConnector>()
+                    && !crate::dataconnector::sink::registers_from_acceleration(
+                        dataset.acceleration.as_ref(),
+                        sink,
+                    )
+                {
                     let stores = sink.stores();
                     let bootstrap_lease = bootstrap_status.borrow(&dataset_table_ref)?;
                     let _permit = if bootstrap_lease.is_none() {
@@ -2482,7 +2534,8 @@ impl DataFusion {
                     if dataset_access_mode.allows_write() {
                         self.mark_dataset_writable(&dataset_table_ref)?;
                     }
-                    // Sink connectors don't know their schema until the first data is received. Park this registration until the schema is known via the first write.
+                    // Only park a sink that needs its first write to supply the schema.
+                    // Known schemas register immediately, like other accelerations.
                     self.runtime_status
                         .update_dataset(&dataset_table_ref, status::ComponentStatus::Ready);
                     let slot = Arc::new(Mutex::new(Some(PendingSinkRegistration {
@@ -2508,15 +2561,26 @@ impl DataFusion {
                     }
                     None
                 } else {
-                    self.register_accelerated_table(
-                        dataset,
-                        source,
-                        federated_read_table,
-                        secrets,
-                        bootstrap_status,
-                        initial_partition_filters,
-                    )
-                    .await?
+                    // Hold the installed generation through ingest-log replay:
+                    // the recovered position and its provider must have one owner.
+                    let (notifier, _permit) = self
+                        .register_accelerated_table_with_generation(
+                            dataset,
+                            source,
+                            federated_read_table,
+                            secrets,
+                            bootstrap_status,
+                            initial_partition_filters,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    if let Some(recovery) = &recovery {
+                        ready_after_replay = self
+                            .replay_ingest_log(&dataset_table_ref, recovery, false)
+                            .await?;
+                    }
+                    notifier
                 }
             }
             Table::Federated {
@@ -2555,6 +2619,16 @@ impl DataFusion {
             }
         };
 
+        if let Some(recovery) = recovery {
+            if ready_after_replay {
+                recovery.finish_ready(error::unrecovered_ingest_log_message(
+                    &dataset_table_ref.to_string(),
+                ));
+            } else {
+                recovery.finish();
+            }
+        }
+
         // A dataset that stores profiles counts the samples written to it from here, at 0:
         // its table is registered and takes writes, and none is written yet. A dataset
         // that failed to load has no count. This is the lookup an export finds it by; what
@@ -2573,7 +2647,7 @@ impl DataFusion {
     }
 
     fn dataset_read_replica(&self, name: &TableReference) -> Option<Arc<str>> {
-        if self.state_location_check.as_ref().is_none_or(|check| {
+        if self.state_location_check.get().is_none_or(|check| {
             matches!(
                 check.role(),
                 Some(runtime_state_location::StateLocationRole::Writer)
@@ -2727,6 +2801,40 @@ impl DataFusion {
     /// wrapping `DataFusion` in `Arc`.
     pub fn set_self_ref(self: &Arc<Self>) {
         let _ = self.datafusion_ref.set(Arc::downgrade(self));
+    }
+
+    /// Replays the ingest log of `table`, when it is an OTLP dataset that keeps one
+    /// ([`crate::otlp_staging::replay_ingest_log`]).
+    async fn replay_ingest_log(
+        &self,
+        table: &TableReference,
+        recovery: &status::DatasetRecovery<'_>,
+        writer_changed: bool,
+    ) -> Result<bool> {
+        // A planner may have copied the old provider before publication
+        // and still be preparing its cache entry. Advance the generation
+        // even when opening the new log fails.
+        self.clear_cached_plans().await;
+        // Registration retries transient failures. An unsuccessful attempt must
+        // drop its readiness guard unfinished, even if the refresh is complete.
+        let df = self
+            .datafusion_ref
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| Error::UnableToRegisterTableToDataFusion {
+                source: DataFusionError::Execution(format!(
+                    "Cannot replay the ingest log of dataset '{table}' without its runtime"
+                )),
+            })?;
+        let replay = crate::otlp_staging::replay_ingest_log(&df, table, writer_changed)
+            .await
+            .map_err(|cause| Error::UnableToRegisterTableToDataFusion {
+                source: DataFusionError::Execution(cause),
+            });
+        if let Err(error) = &replay {
+            recovery.record_failed_replay(&error.to_string());
+        }
+        replay
     }
 
     pub fn mark_dataset_writable(&self, dataset_name: &TableReference) -> Result<()> {
@@ -3708,8 +3816,8 @@ impl DataFusion {
             );
         }
 
-        let sink_connector =
-            Arc::new(SinkConnector::new(schema).storing(stores)) as Arc<dyn DataConnector>;
+        let sink_connector = Arc::new(SinkConnector::from_first_write(schema).storing(stores))
+            as Arc<dyn DataConnector>;
         let context = RuntimeConnectorContext::for_dataset(&dataset);
         let read_provider = sink_connector
             .read_provider(&context, &dataset)
@@ -3840,6 +3948,17 @@ impl DataFusion {
                     table_name: table_reference.to_string(),
                 }
             );
+        }
+
+        // A scheduler holds no acceleration data, so a write that goes only to the
+        // acceleration is refused here, as it is for SQL, and not lost.
+        if let Some(reason) = spice_table::find_layer::<AcceleratedTable>(
+            table_provider.as_ref(),
+            spice_table::LayerWalk::Read,
+        )
+        .and_then(|accelerated| accelerated.scheduler_write_refusal("Write"))
+        {
+            return SchedulerWriteRefusedSnafu { reason }.fail();
         }
 
         let DataUpdate {
@@ -4441,6 +4560,9 @@ impl DataFusion {
     }
 
     async fn deregister_drained_table(&self, dataset_name: &TableReference) -> Result<()> {
+        // The exports acknowledged at the dataset's ingest log commit to the table before it
+        // goes. The log closes once the table is gone, so that no export opens it again.
+        crate::otlp_staging::commit_ingest_log_before_removal(self, dataset_name).await;
         if self.ctx.table_exist(dataset_name.clone()).unwrap_or(false)
             && let Err(e) = self.ctx.deregister_table(dataset_name.clone())
         {
@@ -4449,6 +4571,8 @@ impl DataFusion {
             }
             .fail();
         }
+        crate::otlp_staging::close_ingest_log(self, dataset_name).await;
+        self.fence_ingest_cache(dataset_name, false);
 
         let resolved = resolve_table_reference(dataset_name.clone());
         withdraw_write_access(
@@ -4541,8 +4665,16 @@ impl DataFusion {
     ) -> Result<AcceleratorBootstrap> {
         let name = dataset.name.to_string();
         let registry = self.accelerator_engine_registry();
+        let holds_no_acceleration = self.holds_no_acceleration();
         let initialized = permit
             .construct(&self.io_runtime, async move {
+                // A cluster scheduler opens no acceleration (see
+                // `Self::holds_no_acceleration`), so the engine prepares no storage.
+                if holds_no_acceleration {
+                    return Ok(GenerationOwner::new(BootstrapStatus::None, || {
+                        runtime_acceleration::change_sink::Publication::Ready
+                    }));
+                }
                 let status = accelerator.init(dataset.as_ref()).await.map_err(|source| {
                     DataFusionError::External(Box::new(EngineInitialization { source }))
                 })?;
@@ -4853,6 +4985,7 @@ impl DataFusion {
                 Ok(GenerationOwner::new(
                     PreparedTable {
                         table,
+                        ready_on_install: false,
                         _schema_guard: None,
                     },
                     move || owner.begin_changes_drain(),
@@ -5004,7 +5137,7 @@ impl DataFusion {
                 } else {
                     None
                 };
-                let mut table = match df
+                let (mut table, ready_on_install) = match df
                     .build_accelerated_table(
                         &dataset,
                         Arc::clone(&source),
@@ -5042,6 +5175,7 @@ impl DataFusion {
                 Ok(GenerationOwner::new(
                     hook_result.map(|()| PreparedTable {
                         table,
+                        ready_on_install,
                         _schema_guard: schema_guard,
                     }),
                     move || owner.begin_changes_drain(),
@@ -5217,7 +5351,7 @@ impl DataFusion {
         mut bootstrap_status: BootstrapStatus,
         initial_partition_filters: Option<Vec<datafusion_expr::Expr>>,
         mut installed: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<AcceleratedTable> {
+    ) -> Result<(AcceleratedTable, bool)> {
         let AccelerationSetup {
             source_table_provider,
             source_schema,
@@ -5353,13 +5487,23 @@ impl DataFusion {
                 (accelerated_table_provider, None)
             };
 
+        // OTLP has a fixed schema even when search wraps its connector. A
+        // generic sink may still be waiting for its first write to supply one.
+        let sink_without_load = refresh_mode != RefreshMode::Snapshot
+            && (source.as_any().is::<SinkConnector>()
+                || (refresh_mode == RefreshMode::Disabled
+                    && !source_table_provider.awaits_source()
+                    && stores
+                        .is_some_and(|store| store.kind == crate::otlp_datasets::StoreKind::Otlp)));
+
         // If the source is deferred (e.g. a Databricks U2M connector that hasn't been triggered
         // yet), the `FederatedTable` holds only a placeholder schema/provider — not a real
         // access-verified source. In that case, force `OnLoad` so the dataset isn't marked ready
         // with a fake schema. Once the deferred connector is triggered, the source will be
         // re-initialized with a real provider.
-        let effective_ready_state = if refresh_mode == RefreshMode::Caching {
-            // Cache initialization and catalog installation own external readiness.
+        let effective_ready_state = if refresh_mode == RefreshMode::Caching || sink_without_load {
+            // Until installation or replica catch-up, a sink's empty source
+            // cannot answer queries on behalf of its acceleration.
             ReadyState::OnLoad
         } else if source.as_any().is::<DeferredConnector>() {
             if dataset.ready_state != ReadyState::OnLoad {
@@ -5395,19 +5539,14 @@ impl DataFusion {
             None => None,
         };
 
-        // If we already have an existing dataset checkpoint table that has been checkpointed,
-        // it means there is data from a previous acceleration and we don't need
-        // to wait for the first refresh to complete to mark it ready.
-        // For caching mode, we always start ready since it fetches data on-demand.
-        // A `sink` has nothing to load either: its rows arrive only by write, so its
-        // acceleration — empty on a first start — already holds the whole dataset, and a scan
-        // must not fail while a refresh that reads no rows runs. A snapshot refresh is the
-        // exception, since its rows do arrive by refresh.
-        let mut initial_load_complete = matches!(refresh_mode, RefreshMode::Caching)
-            || (source.as_any().is::<SinkConnector>()
-                && !matches!(refresh_mode, RefreshMode::Snapshot));
+        // Caches fetch on demand. Sinks are handled once the writer role is
+        // known. Other tables can serve an existing checkpoint before refresh.
+        let is_sink = runtime_acceleration::acceleration::is_sink_connector(dataset.source());
+        let mut initial_load_complete = refresh_mode == RefreshMode::Caching;
         let mut initial_status = None;
-        if !initial_load_complete
+        if !sink_without_load
+            && !initial_load_complete
+            && !self.holds_no_acceleration()
             && let Ok(checkpoint) = dataset_checkpointer(
                 dataset,
                 self.accelerator_engine_registry(),
@@ -5586,6 +5725,17 @@ impl DataFusion {
         {
             accelerated_table_builder.orders_concurrent_direct_writes();
         }
+        // In a cluster whose executors share the acceleration through one
+        // location, any executor serves any of its partitions.
+        if self.cluster_config.effective_role().is_some()
+            && let Some(accelerator) = self
+                .accelerator_engine_registry
+                .get_accelerator_engine(acceleration_settings.engine)
+                .await
+            && accelerator.executors_share(dataset)
+        {
+            accelerated_table_builder.executors_share();
+        }
         accelerated_table_builder.data_update_publisher(Some(
             crate::dataupdate::DataUpdatePublisher::new(
                 self.data_update_broadcaster.clone(),
@@ -5720,8 +5870,6 @@ impl DataFusion {
             .zero_results_action(acceleration_settings.on_zero_results.clone());
 
         accelerated_table_builder.refresh_on_startup(acceleration_settings.refresh_on_startup);
-
-        accelerated_table_builder.ready_state(effective_ready_state);
 
         accelerated_table_builder.caching(Some(Arc::clone(&self.caching)));
 
@@ -5865,7 +6013,10 @@ impl DataFusion {
             accelerated_table_builder.acceleration_layout(layout);
         }
 
-        accelerated_table_builder.checkpointer_opt(
+        // An instance that holds no acceleration records no load of it.
+        accelerated_table_builder.checkpointer_opt(if self.holds_no_acceleration() {
+            None
+        } else {
             dataset_checkpointer(
                 dataset,
                 self.accelerator_engine_registry(),
@@ -5873,18 +6024,17 @@ impl DataFusion {
                 acceleration_settings.snapshot_behavior.clone(),
             )
             .await
-            .ok(),
-        );
+            .ok()
+        });
 
         // An append refresh of a source that records its commits (Iceberg) follows
         // them from the snapshot it last loaded.
-        if matches!(refresh_mode, RefreshMode::Append) {
+        if matches!(refresh_mode, RefreshMode::Append) && !self.holds_no_acceleration() {
             accelerated_table_builder.append_cursor_store(
                 crate::dataaccelerator::spice_sys::append_cursor_store(dataset).await,
             );
         }
 
-        accelerated_table_builder.initial_load_complete(initial_load_complete);
         if let Some(initial_status) = initial_status {
             accelerated_table_builder.initial_status(initial_status);
         }
@@ -5895,6 +6045,13 @@ impl DataFusion {
         {
             accelerated_table_builder.disable_federation();
         }
+
+        accelerated_table_builder.schema_from_write(
+            source
+                .as_any()
+                .downcast_ref::<SinkConnector>()
+                .is_some_and(SinkConnector::is_from_first_write),
+        );
 
         if let Some(semaphore) = &self.acceleration_refresh_semaphore {
             accelerated_table_builder.refresh_semaphore(Arc::clone(semaphore));
@@ -5920,6 +6077,23 @@ impl DataFusion {
                 Some(installed.clone()),
             )
             .await?;
+        // A sink has no source rows to fall back to. A replica must wait for
+        // the writer and catch up any local indexes before serving scans.
+        if is_sink && replica {
+            accelerated_table_builder.ready_state(ReadyState::OnLoad);
+        } else {
+            accelerated_table_builder.ready_state(effective_ready_state);
+        }
+        // Replicas wait for the writer and index replay. The scheduler waits
+        // for the executors that load the partitions.
+        let local_sink =
+            sink_without_load && !replica && !accelerated_table_builder.loaded_by_executors();
+        let ready_on_install = refresh_mode == RefreshMode::Caching || local_sink;
+        // A sink running an empty append refresh can serve its rows even
+        // while a scheduled delay holds up the first refresh on hot reload.
+        accelerated_table_builder.initial_load_complete(
+            initial_load_complete || (local_sink && refresh_mode != RefreshMode::Disabled),
+        );
         if replica {
             // Never polled: the refresh that would consume it does not start.
             match refresh_mode {
@@ -6004,7 +6178,7 @@ impl DataFusion {
         }
 
         // Its rows arrive only by write, so a refresh must never replace them.
-        if runtime_acceleration::acceleration::is_sink_connector(dataset.source()) {
+        if is_sink {
             accelerated_table_builder.source_reads_no_rows();
         }
         // Recorded on the table, so what it stores is known whatever state its federated
@@ -6119,7 +6293,7 @@ impl DataFusion {
             )));
         }
 
-        Ok(accelerated_table)
+        Ok((accelerated_table, ready_on_install))
     }
 
     /// Subscribe a `refresh_mode: snapshot` dataset to its snapshot location's
@@ -6210,6 +6384,10 @@ impl DataFusion {
         refresh_mode: RefreshMode,
         constraint_columns: &[String],
     ) -> Result<Option<SchemaRef>, Error> {
+        // An instance that holds no acceleration has no stored schema to reconcile.
+        if self.holds_no_acceleration() {
+            return Ok(None);
+        }
         let policy = dataset.on_schema_change;
         let is_file_update =
             acceleration_settings.mode == Mode::FileUpdate && refresh_mode != RefreshMode::Disabled;
@@ -6726,7 +6904,23 @@ impl DataFusion {
         }
     }
 
-    /// Creates `source`'s accelerator table through the engine registry.
+    /// Whether this instance opens no acceleration of a dataset or view: a cluster
+    /// scheduler, whose executors load, refresh and serve every acceleration. Its
+    /// queries of an accelerated table run on the executors, it forwards writes and
+    /// refreshes to them, and a scan that reaches it reads the source
+    /// (`ScanReadiness::Scheduler`), so it keeps no copy, in its own directory or in
+    /// the state location the executors may share.
+    fn holds_no_acceleration(&self) -> bool {
+        matches!(
+            self.cluster_config.effective_role(),
+            Some(crate::config::ClusterRole::Scheduler)
+        )
+    }
+
+    /// Creates `source`'s accelerator table through the engine registry. On an
+    /// instance that holds no acceleration ([`Self::holds_no_acceleration`]) an
+    /// empty table of the acceleration's schema and constraints stands in for it
+    /// ([`scheduler_stand_in`]), and the engine opens nothing.
     ///
     /// The engine takes no write from a table that opened before this instance
     /// last became the writer of a shared acceleration. When that happens while
@@ -6739,6 +6933,9 @@ impl DataFusion {
         acceleration_settings: &Acceleration,
         secrets: &Arc<TokioRwLock<Secrets>>,
     ) -> std::result::Result<Arc<dyn TableProvider>, dataaccelerator::Error> {
+        if self.holds_no_acceleration() {
+            return scheduler_stand_in(schema, constraints, acceleration_settings);
+        }
         loop {
             let table = self
                 .accelerator_engine_registry
@@ -7225,6 +7422,21 @@ impl DataFusion {
         );
     }
 
+    /// Fence both hits and in-flight stores while the local table cannot
+    /// account for every acknowledged write. A replica stays fenced until
+    /// it becomes the writer and replays the log, or is deregistered.
+    pub(crate) fn fence_ingest_cache(&self, table: &TableReference, fenced: bool) {
+        if let Some(cache) = self.results_cache_provider() {
+            cache.set_external_writer(table, fenced);
+        }
+        if let Some(cache) = self.plans_cache_provider() {
+            cache.set_external_writer(table, fenced);
+        }
+        if let Some(cache) = self.search_cache_provider() {
+            cache.set_external_writer(table, fenced);
+        }
+    }
+
     pub fn results_cache_provider(&self) -> Option<Arc<QueryResultsCacheProvider>> {
         self.caching.results.clone()
     }
@@ -7245,30 +7457,6 @@ impl DataFusion {
         &self,
     ) -> Option<Arc<dyn TabledCacheProvider<CachedSearchResult> + Send + Sync>> {
         self.caching.search.clone()
-    }
-
-    async fn register_accelerated_table(
-        &self,
-        dataset: Arc<Dataset>,
-        source: Arc<dyn DataConnector>,
-        federated_read_table: FederatedTable,
-        secrets: Arc<TokioRwLock<Secrets>>,
-        bootstrap_status: AcceleratorBootstrap,
-        initial_partition_filters: Option<Vec<datafusion_expr::Expr>>,
-    ) -> Result<Option<RefreshCompletionWaiter>> {
-        let (notifier, _permit) = self
-            .register_accelerated_table_with_generation(
-                dataset,
-                source,
-                federated_read_table,
-                secrets,
-                bootstrap_status,
-                initial_partition_filters,
-                None,
-                None,
-            )
-            .await?;
-        Ok(notifier)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -7388,11 +7576,6 @@ impl DataFusion {
         } else {
             None
         };
-        let caching_ready = dataset.acceleration.as_ref().is_some_and(|acceleration| {
-            source.as_ref().is_some_and(|source| {
-                source.resolve_refresh_mode(acceleration.refresh_mode) == RefreshMode::Caching
-            })
-        });
         let bootstrap_state = prepared.bootstrap.as_ref().map(|owner| owner.state.lock());
         if bootstrap_state.as_ref().is_some_and(|state| state.revoked) {
             return Err(Error::UnableToDrainChanges {
@@ -7402,13 +7585,18 @@ impl DataFusion {
                 ),
             });
         }
-        let (_table, permit) =
+        let (installed_table, permit) =
             prepared
                 .generation
                 .installed_with_permit()
                 .context(UnableToDrainChangesSnafu {
                     dataset_name: dataset.name.to_string(),
                 })?;
+        // A cache hit bypasses the provider's read check. Close that path
+        // before publishing the new table, under its generation permit.
+        if self.runtime_status.dataset_recovery_pending(&dataset.name) {
+            self.fence_ingest_cache(&dataset.name, true);
+        }
         // No await or fallible bookkeeping may separate publication from ownership.
         if let Err(error) =
             self.install_acceleration_providers(&dataset.name, table_provider, metadata_provider)
@@ -7444,7 +7632,18 @@ impl DataFusion {
                 .set_dataset_read_replica(&dataset.name, recorded_address, None);
         }
         accelerated_tables.insert(dataset.name.clone());
-        if caching_ready || self.executors_serve_unpartitioned(dataset.acceleration.as_ref()) {
+        // A sink may never receive a write. Only signal the initial load once
+        // its provider and indexes are installed, since other instances can
+        // use the writer's completion to start serving the dataset.
+        if installed_table.ready_on_install {
+            installed_table
+                .table
+                .refresher()
+                .set_initial_load_completed(true);
+        }
+        if installed_table.ready_on_install
+            || self.executors_serve_unpartitioned(dataset.acceleration.as_ref())
+        {
             self.runtime_status
                 .update_dataset(&dataset.name, status::ComponentStatus::Ready);
         }
@@ -7822,6 +8021,26 @@ impl DataFusion {
         }
 
         Ok(())
+    }
+
+    /// The name `table_name`'s dataset or view was declared with, when it is an
+    /// acceleration a cluster's executors share through one location
+    /// (`AcceleratedTable::executors_share`), with whether it is a view;
+    /// `None` for any other table.
+    pub async fn executors_shared_table(
+        &self,
+        table_name: &TableReference,
+    ) -> Option<(TableReference, bool)> {
+        let table = self.get_table(table_name).await?;
+        let accelerated = spice_table::find_layer::<AcceleratedTable>(
+            table.as_ref(),
+            spice_table::LayerWalk::Read,
+        )
+        .filter(|accelerated| accelerated.executors_share())?;
+        Some((
+            accelerated.dataset_name().clone(),
+            accelerated.serves_view(),
+        ))
     }
 
     pub async fn get_accelerated_table_provider(
@@ -8352,6 +8571,7 @@ impl DataFusion {
         let mut initial_load_complete =
             previous.is_some_and(|table| table.refresher().initial_load_completed());
         if !initial_load_complete
+            && !self.holds_no_acceleration()
             && let Ok(checkpoint) = dataset_checkpointer(
                 view,
                 self.accelerator_engine_registry(),
@@ -8387,9 +8607,23 @@ impl DataFusion {
         );
         builder.cpu_runtime(self.refresh_runtime().cloned());
         builder.cluster_role(self.cluster_config.effective_role());
+        // As for a dataset: a cluster's executors may share the view's
+        // acceleration through one location.
+        if self.cluster_config.effective_role().is_some()
+            && let Some(accelerator) = self
+                .accelerator_engine_registry
+                .get_accelerator_engine(acceleration.engine)
+                .await
+            && accelerator.executors_share(view)
+        {
+            builder.executors_share();
+        }
         builder.initial_load_complete(initial_load_complete);
         builder.caching(Some(Arc::clone(&self.caching)));
-        builder.checkpointer_opt(
+        // An instance that holds no acceleration records no load of it.
+        builder.checkpointer_opt(if self.holds_no_acceleration() {
+            None
+        } else {
             dataset_checkpointer(
                 view,
                 self.accelerator_engine_registry(),
@@ -8397,8 +8631,8 @@ impl DataFusion {
                 acceleration.snapshot_behavior.clone(),
             )
             .await
-            .ok(),
-        );
+            .ok()
+        });
         builder.refresh_on_startup(acceleration.refresh_on_startup);
         builder.ready_state(view.ready_state);
         builder.zero_results_action(acceleration.on_zero_results.clone());
@@ -9532,6 +9766,31 @@ pub fn is_schema_mismatch(error: &runtime_query_engine::query_engine::Error) -> 
         .is_some_and(|e| matches!(e, Error::SchemaMismatch { .. }))
 }
 
+/// The reason a write was refused because the node is a cluster scheduler and the table's
+/// writes go only to the acceleration, which the executors hold. Retrying cannot help.
+///
+/// Reads the wrapping `write_data`'s [`QueryEngine`] impl applies, like [`is_schema_mismatch`].
+#[must_use]
+pub fn scheduler_write_refusal(error: &runtime_query_engine::query_engine::Error) -> Option<&str> {
+    let runtime_query_engine::query_engine::Error::WriteData { source, .. } = error else {
+        return None;
+    };
+    let DataFusionError::External(inner) = source else {
+        return None;
+    };
+    scheduler_refusal_reason(inner.downcast_ref::<Error>()?)
+}
+
+/// [`scheduler_write_refusal`] for an error of [`DataFusion::write_data`] or
+/// [`DataFusion::write_data_storing`] itself, not wrapped by the [`QueryEngine`] impl.
+#[must_use]
+pub fn scheduler_refusal_reason(error: &Error) -> Option<&str> {
+    match error {
+        Error::SchedulerWriteRefused { reason } => Some(reason),
+        _ => None,
+    }
+}
+
 /// Where the writer records its completed initial load and replicas read it.
 async fn shared_initial_load_record(
     source: &dyn AccelerationSource,
@@ -10205,6 +10464,34 @@ async fn clear_recreated_acceleration_state(
 }
 
 #[cfg(test)]
+mod scheduler_write_refusal_tests {
+    use super::*;
+
+    fn write_error(source: Error) -> runtime_query_engine::query_engine::Error {
+        runtime_query_engine::query_engine::Error::WriteData {
+            table_ref: "t".to_string(),
+            source: DataFusionError::External(Box::new(source)),
+        }
+    }
+
+    #[test]
+    fn reports_the_reason_of_a_scheduler_refusal_only() {
+        let refused = write_error(Error::SchedulerWriteRefused {
+            reason: "not on a scheduler".to_string(),
+        });
+        assert_eq!(
+            scheduler_write_refusal(&refused),
+            Some("not on a scheduler")
+        );
+
+        let other = write_error(Error::TableNotWritable {
+            table_name: "t".to_string(),
+        });
+        assert_eq!(scheduler_write_refusal(&other), None);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use arrow::array::Int32Array;
     use arrow::datatypes::{DataType, Field};
@@ -10235,7 +10522,7 @@ mod tests {
         writer.pass(StateLocationRole::Writer);
 
         let outcomes = [None, Some(writer)].map(|check| {
-            df.state_location_check = check;
+            df.state_location_check = Arc::new(check.map_or_else(OnceLock::new, OnceLock::from));
             [
                 df.refuse_read_replica_write(&dataset),
                 df.refuse_read_replica_refresh(&dataset),
@@ -10244,7 +10531,8 @@ mod tests {
         });
         assert_eq!(outcomes, [[Ok(()), Ok(())], [Ok(()), Ok(())]]);
 
-        df.state_location_check = Some(StateLocationCheck::new("s3://copy/state"));
+        df.state_location_check =
+            Arc::new(OnceLock::from(StateLocationCheck::new("s3://copy/state")));
         assert!(matches!(
             df.refuse_read_replica_write(&dataset),
             Err(Error::WriteOnReadReplica { dataset, recorded_address })

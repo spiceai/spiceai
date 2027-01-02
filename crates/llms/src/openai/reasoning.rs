@@ -99,8 +99,9 @@ fn take_alias(aliases: Option<&mut Vec<Option<String>>>, i: usize) -> Option<Str
 impl<'de> Deserialize<'de> for UpstreamChunk {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
-        let mut chunk: CreateChatCompletionStreamResponse =
-            serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+        let mut chunk: CreateChatCompletionStreamResponse = serde_json::from_str(raw.get())
+            .or_else(|error| content_filter_chunk(raw.get()).ok_or(error))
+            .map_err(D::Error::custom)?;
         let mut aliases = aliased_reasoning(raw.get());
         for (i, choice) in chunk.choices.iter_mut().enumerate() {
             choice.delta.reasoning_content = merge(
@@ -126,6 +127,24 @@ impl<'de> Deserialize<'de> for UpstreamResponse {
         }
         Ok(Self(response))
     }
+}
+
+/// A chunk in which Azure `OpenAI`'s asynchronous content filter reports on text it already sent.
+/// Such a choice carries the filter's results, and `finish_reason: "content_filter"` when the
+/// filter ends the answer, but no `delta`, which every other chunk has. `None` for any other chunk.
+/// <https://learn.microsoft.com/azure/ai-services/openai/concepts/content-streaming>
+fn content_filter_chunk(json: &str) -> Option<CreateChatCompletionStreamResponse> {
+    let mut chunk: serde_json::Value = serde_json::from_str(json).ok()?;
+    for choice in chunk.get_mut("choices")?.as_array_mut()? {
+        let choice = choice.as_object_mut()?;
+        if !choice.contains_key("delta") {
+            if !choice.contains_key("content_filter_results") || choice.contains_key("message") {
+                return None;
+            }
+            choice.insert("delta".to_string(), serde_json::json!({}));
+        }
+    }
+    serde_json::from_value(chunk).ok()
 }
 
 fn carries_both(choice: &ChatChoiceStream) -> bool {
@@ -237,6 +256,46 @@ mod tests {
                 Some("The user wants"),
                 "message.{key}"
             );
+        }
+    }
+
+    /// The annotation and the final message of Microsoft's sample streams.
+    #[test]
+    fn a_content_filter_chunk_without_a_delta_is_read() {
+        let parse = |choice: Value| {
+            serde_json::from_value::<UpstreamChunk>(json!({
+                "id": "", "object": "", "created": 0, "model": "", "choices": [choice]
+            }))
+            .map(|UpstreamChunk(chunk)| chunk)
+        };
+        let offsets = json!({"check_offset": 65, "start_offset": 65, "end_offset": 1056});
+
+        let annotation = parse(json!({
+            "index": 0, "finish_reason": null, "content_filter_offsets": offsets,
+            "content_filter_results": {"hate": {"filtered": false, "severity": "safe"}}
+        }))
+        .expect("an annotation");
+        assert_eq!(annotation.choices[0].finish_reason, None);
+        assert_eq!(annotation.choices[0].delta, empty_delta());
+
+        let blocked = parse(json!({
+            "index": 0, "finish_reason": "content_filter", "content_filter_offsets": offsets,
+            "content_filter_results": {"protected_material_text": {"detected": true, "filtered": true}}
+        }))
+        .expect("the final message");
+        assert_eq!(
+            blocked.choices[0].finish_reason,
+            Some(async_openai::types::chat::FinishReason::ContentFilter)
+        );
+
+        // Text under another name is not dropped as an annotation.
+        for filter in [json!({}), json!({"content_filter_results": {}})] {
+            let mut choice = json!({"index": 0, "message": {"content": "hi"}});
+            choice
+                .as_object_mut()
+                .expect("an object")
+                .extend(filter.as_object().expect("an object").clone());
+            parse(choice).expect_err("a message is not an annotation");
         }
     }
 

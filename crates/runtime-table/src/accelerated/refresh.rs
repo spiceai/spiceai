@@ -33,7 +33,7 @@ use crate::accelerated::snapshots::{
     create_periodic_snapshot_callback, spawn_snapshot_interval_task,
 };
 use crate::federated::FederatedTable;
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Schema, SchemaRef};
 use cache::Caching;
 use data_accelerator_api::BootstrapStatus;
 use data_components::cdc::ChangesStream;
@@ -53,7 +53,7 @@ use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{RwLock, Semaphore, watch};
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -964,6 +964,7 @@ pub struct Refresher {
     in_flight_revalidations: Option<crate::accelerated::caching::InFlightRevalidations>,
     refresh_task_runner: Option<RefreshTaskRunner>,
     checkpointer: Option<Arc<dyn DatasetCheckpointer>>,
+    schema_from_write: bool,
     refresh_on_startup: RefreshOnStartup,
     synchronize_with: Option<SynchronizedTable>,
     snapshot_config: Option<SnapshotCreationConfig>,
@@ -971,7 +972,10 @@ pub struct Refresher {
     snapshot_task: Option<tokio::task::JoinHandle<()>>,
     initial_snapshot: Option<InitialSnapshot>,
 
-    initial_load_completed: Arc<AtomicBool>,
+    initial_load_completed: Arc<watch::Sender<bool>>,
+    /// A client's write to the source and the acceleration has committed, so queries
+    /// are answered from it whether or not the initial load has completed.
+    written_directly: AtomicBool,
     disable_federation: bool,
     semaphore: Option<Arc<Semaphore>>,
     /// Records each completed refresh so callers can wait for one. `None` when
@@ -990,8 +994,12 @@ pub struct Refresher {
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector` and `CachingAccelerationScanExec`.
     accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
-    /// Shared with the drain so it waits only for this generation's refresh saves.
-    pub(super) refresh_write: Arc<Mutex<()>>,
+    /// Saves and the drain are exclusive. Sibling copies can take their
+    /// initial snapshots concurrently, ordered against this generation's saves.
+    pub(super) refresh_write: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    /// Whether this instance has yet to replay the rows another instance committed
+    /// into its search indexes.
+    awaits_index_replay: AtomicBool,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -1061,9 +1069,11 @@ impl Refresher {
             in_flight_revalidations: None,
             refresh_task_runner: None,
             checkpointer: None,
+            schema_from_write: false,
             refresh_on_startup: RefreshOnStartup::default(),
             synchronize_with: None,
-            initial_load_completed: Arc::new(AtomicBool::new(false)),
+            initial_load_completed: Arc::new(watch::Sender::new(false)),
+            written_directly: AtomicBool::new(false),
             disable_federation: false,
             semaphore: None,
             refresh_completion: None,
@@ -1079,6 +1089,7 @@ impl Refresher {
             query_runtime_env: None,
             accelerator_write_mutex,
             refresh_write: Arc::default(),
+            awaits_index_replay: AtomicBool::new(false),
             bootstrap_status: BootstrapStatus::none(),
             last_updated_at: Arc::new(AtomicI64::from(0)),
             is_s3_express_acceleration: false,
@@ -1198,6 +1209,12 @@ impl Refresher {
         self
     }
 
+    /// See [`super::Builder::schema_from_write`].
+    pub fn schema_from_write(&mut self, schema_from_write: bool) -> &mut Self {
+        self.schema_from_write = schema_from_write;
+        self
+    }
+
     /// Set the bootstrap status from dataset initialization.
     pub fn set_bootstrap_status(&mut self, bootstrap_status: BootstrapStatus) -> &mut Self {
         self.bootstrap_status = bootstrap_status;
@@ -1224,12 +1241,46 @@ impl Refresher {
 
     pub fn set_initial_load_completed(&self, initial_load_completed: bool) {
         self.initial_load_completed
-            .store(initial_load_completed, Ordering::Relaxed);
+            .send_replace(initial_load_completed);
     }
 
+    /// Whether queries are answered from the acceleration: its initial load has
+    /// completed, or a client has written to it.
     #[must_use]
     pub fn initial_load_completed(&self) -> bool {
-        self.initial_load_completed.load(Ordering::Relaxed)
+        self.loaded() || self.written_directly.load(Ordering::Acquire)
+    }
+
+    /// Whether the initial load itself has completed. Only this may be recorded for
+    /// other instances: a direct write says nothing of the source's rows.
+    pub(super) fn loaded(&self) -> bool {
+        *self.initial_load_completed.borrow()
+    }
+
+    pub(super) fn set_written_directly(&self) {
+        self.written_directly.store(true, Ordering::Release);
+    }
+
+    /// Answers queries as `previous` does, for a table that takes over its rows.
+    /// Returns whether it answers them.
+    pub fn continue_from(&self, previous: &Self) -> bool {
+        if previous.written_directly.load(Ordering::Acquire) {
+            self.set_written_directly();
+        }
+        if previous.loaded() {
+            self.set_initial_load_completed(true);
+        }
+        self.initial_load_completed()
+    }
+
+    /// Returns once the initial load itself has completed.
+    pub(super) async fn wait_for_initial_load(&self) {
+        // The sender lives as long as `self`, so the wait cannot fail.
+        let _ = self
+            .initial_load_completed
+            .subscribe()
+            .wait_for(|completed| *completed)
+            .await;
     }
 
     #[must_use]
@@ -1402,6 +1453,16 @@ impl Refresher {
             .into_iter()
             .filter(|index| index.follows_committed_accelerator())
             .collect()
+    }
+
+    pub(crate) fn await_index_replay(&self, awaits: bool) {
+        self.awaits_index_replay.store(awaits, Ordering::Release);
+    }
+
+    /// Whether a search index lacks rows a scan returns. Looks at the indexes each
+    /// time, since those of a deferred source attach once it resolves.
+    pub(crate) fn search_indexes_behind(&self) -> bool {
+        self.awaits_index_replay.load(Ordering::Acquire) && self.has_replica_following_indexes()
     }
 
     /// Whether the source provider is still deferred, so indexes layered over it
@@ -1615,20 +1676,17 @@ impl Refresher {
         let checkpoint_schema =
             canonical_checkpoint_schema(&self.accelerator.schema(), &federated_schema);
 
+        let full_refresh = matches!(acceleration_refresh_mode, AccelerationRefreshMode::Full(_));
         let mut on_start_refresh_external = match (acceleration_refresh_mode, time_column) {
             (AccelerationRefreshMode::Disabled, _) => {
-                // No refresh will checkpoint this acceleration, so its schema is recorded
-                // here: a start finds it and serves the stored rows (a `sink` registers
-                // from it) instead of waiting for the next write.
-                if let Some(checkpointer) = &checkpointer
-                    && !self.bootstrap_status.is_bootstrapped()
-                    && let Err(error) = checkpointer.record_schema(&checkpoint_schema).await
-                {
-                    tracing::warn!(
-                        "{}",
-                        unrecorded_schema_warning(&dataset_name, &error.to_string())
-                    );
-                }
+                // No refresh will checkpoint this acceleration.
+                record_schema(
+                    checkpointer.as_ref(),
+                    &self.bootstrap_status,
+                    &dataset_name,
+                    &checkpoint_schema,
+                )
+                .await;
                 return Ok(None);
             }
             (
@@ -1685,6 +1743,17 @@ impl Refresher {
                 )));
             }
         };
+
+        // The write that registers this table is answered before a refresh checkpoints it.
+        if self.schema_from_write {
+            record_schema(
+                checkpointer.as_ref(),
+                &self.bootstrap_status,
+                &dataset_name,
+                &checkpoint_schema,
+            )
+            .await;
+        }
 
         let mut refresh_task_runner = RefreshTaskRunner::builder(
             Arc::clone(&self.runtime_status),
@@ -1745,8 +1814,21 @@ impl Refresher {
                 .with_in_flight_revalidations(Arc::clone(in_flight_revalidations));
         }
 
-        let mut refresh_task_runner =
-            refresh_task_runner.build_with_refresh_write(Arc::clone(&self.refresh_write));
+        // The completion loop owns the handoff. Cancelling the loop must
+        // release the parent even if the child provider is still referenced.
+        let initial_copy = self
+            .synchronize_with
+            .as_ref()
+            .filter(|_| full_refresh)
+            .map(|copy| {
+                Arc::new(super::refresh_task::InitialCopy::new(
+                    &copy.refresher().refresh_write,
+                ))
+            });
+        let mut refresh_task_runner = refresh_task_runner.build_with_refresh_write(
+            Arc::clone(&self.refresh_write),
+            initial_copy.as_ref().map(Arc::downgrade),
+        );
 
         let (start_refresh, mut on_refresh_complete) = refresh_task_runner.start()?;
         // Handle for the refresh-completion handler below: cache invalidation
@@ -1918,6 +2000,9 @@ impl Refresher {
                         tracing::debug!("Starting scheduled refresh");
                         let request_id = issue_refresh_request(refresh_completion.as_ref());
                         if let Err(err) = start_refresh.send((request_id, None)).await {
+                            if refresh_status.is_shutdown() {
+                                return;
+                            }
                             tracing::error!("Failed to execute refresh: {err}");
                         }
                     },
@@ -1952,6 +2037,9 @@ impl Refresher {
                         // already running cannot claim.
                         let request_id = issue_refresh_request(refresh_completion.as_ref());
                         if let Err(err) = start_refresh.send((request_id, overrides_opt)).await {
+                            if refresh_status.is_shutdown() {
+                                return;
+                            }
                             tracing::error!("Failed to execute refresh: {err}");
                         }
                     },
@@ -2048,6 +2136,8 @@ impl Refresher {
                                 .refresher()
                                 .add_synchronized_table(synchronize_with.clone())
                                 .await;
+                            // A later parent save will now select this copy.
+                            drop(initial_copy);
                             return;
                         }
 
@@ -2159,7 +2249,7 @@ impl Refresher {
         let refresh_completion = self.refresh_completion.clone();
         let refresh_write = Arc::clone(&self.refresh_write);
         let changes_task = async move {
-            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write);
+            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write, None);
             if let Err(err) = refresh_task
                 .start_changes_stream(
                     refresh,
@@ -2262,14 +2352,14 @@ fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) ->
 /// reload, `PartitionsLoaded`).
 async fn after_refresh_task_completed(
     refresh_succeeded: bool,
-    initial_load_completed: &AtomicBool,
+    initial_load_completed: &watch::Sender<bool>,
     invalidate: impl std::future::Future<Output = ()>,
     record_done: impl std::future::Future<Output = ()>,
     leave_unanswered: bool,
 ) {
     invalidate.await;
     if refresh_succeeded {
-        initial_load_completed.store(true, Ordering::Relaxed);
+        initial_load_completed.send_replace(true);
         record_done.await;
     } else if !leave_unanswered {
         record_done.await;
@@ -2351,10 +2441,26 @@ async fn record_refresh_done(
     false
 }
 
-/// The warning for an acceleration no refresh writes whose schema could not be recorded.
+/// Records the schema of an acceleration without a refresh, so a start finds it and serves the
+/// stored rows (a `sink` registers from it) instead of waiting for the next write.
+async fn record_schema(
+    checkpointer: Option<&Arc<dyn DatasetCheckpointer>>,
+    bootstrap_status: &BootstrapStatus,
+    dataset: &TableReference,
+    schema: &SchemaRef,
+) {
+    if let Some(checkpointer) = checkpointer
+        && !bootstrap_status.is_bootstrapped()
+        && let Err(error) = checkpointer.record_schema(schema).await
+    {
+        tracing::warn!("{}", unrecorded_schema_warning(dataset, &error.to_string()));
+    }
+}
+
+/// The warning for an acceleration whose schema could not be recorded without a refresh.
 fn unrecorded_schema_warning(dataset: &TableReference, cause: &str) -> String {
     format!(
-        "Failed to record the schema of dataset '{dataset}', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: {cause}"
+        "Failed to record the schema of dataset '{dataset}', so after a restart its stored rows may not be served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: {cause}"
     )
 }
 
@@ -2365,7 +2471,7 @@ mod tests {
     fn unrecorded_schema_warning_names_the_dataset_and_its_effect() {
         assert_eq!(
             super::unrecorded_schema_warning(&TableReference::bare("kept"), "disk full"),
-            "Failed to record the schema of dataset 'kept', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: disk full"
+            "Failed to record the schema of dataset 'kept', so after a restart its stored rows may not be served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: disk full"
         );
     }
 
@@ -2797,7 +2903,7 @@ mod tests {
     /// same completion.
     #[tokio::test]
     async fn after_refresh_task_completed_invalidates_before_ready_flag() {
-        let initial_load_completed = AtomicBool::new(false);
+        let initial_load_completed = watch::Sender::new(false);
         let invalidated = AtomicBool::new(false);
         let recorded = AtomicBool::new(false);
 
@@ -2806,14 +2912,14 @@ mod tests {
             &initial_load_completed,
             async {
                 assert!(
-                    !initial_load_completed.load(Ordering::Relaxed),
+                    !*initial_load_completed.borrow(),
                     "the ready flag must stay down while invalidation is running"
                 );
                 invalidated.store(true, Ordering::Relaxed);
             },
             async {
                 assert!(
-                    initial_load_completed.load(Ordering::Relaxed),
+                    *initial_load_completed.borrow(),
                     "the ready flag must be stored before the completion is recorded"
                 );
                 assert!(
@@ -2828,7 +2934,7 @@ mod tests {
 
         assert!(invalidated.load(Ordering::Relaxed), "invalidation must run");
         assert!(
-            initial_load_completed.load(Ordering::Relaxed),
+            *initial_load_completed.borrow(),
             "successful refresh must publish the ready flag"
         );
         assert!(
@@ -2842,13 +2948,13 @@ mod tests {
     /// flag cannot be evicted by this completion.
     #[tokio::test]
     async fn after_refresh_task_completed_warmup_store_survives_invalidation() {
-        let initial_load_completed = Arc::new(AtomicBool::new(false));
+        let initial_load_completed = Arc::new(watch::Sender::new(false));
         let invalidated = Arc::new(AtomicBool::new(false));
 
         let flag = Arc::clone(&initial_load_completed);
         let inv = Arc::clone(&invalidated);
         let warmup = tokio::spawn(async move {
-            while !flag.load(Ordering::Relaxed) {
+            while !*flag.borrow() {
                 tokio::task::yield_now().await;
             }
             inv.load(Ordering::Relaxed)
@@ -2874,7 +2980,7 @@ mod tests {
 
     #[tokio::test]
     async fn after_refresh_task_completed_failed_refresh_invalidates_without_ready_flag() {
-        let initial_load_completed = AtomicBool::new(false);
+        let initial_load_completed = watch::Sender::new(false);
         let invalidated = AtomicBool::new(false);
         let recorded = AtomicBool::new(false);
 
@@ -2896,7 +3002,7 @@ mod tests {
             "a failed refresh that rewrote the accelerator must still invalidate"
         );
         assert!(
-            !initial_load_completed.load(Ordering::Relaxed),
+            !*initial_load_completed.borrow(),
             "a failed refresh must not publish the ready flag"
         );
         assert!(
@@ -2907,7 +3013,7 @@ mod tests {
 
     #[tokio::test]
     async fn after_refresh_task_completed_oneshot_failure_records_without_ready_flag() {
-        let initial_load_completed = AtomicBool::new(false);
+        let initial_load_completed = watch::Sender::new(false);
         let invalidated = AtomicBool::new(false);
         let recorded = AtomicBool::new(false);
 
@@ -2929,7 +3035,7 @@ mod tests {
             "a failed one-shot refresh must still invalidate"
         );
         assert!(
-            !initial_load_completed.load(Ordering::Relaxed),
+            !*initial_load_completed.borrow(),
             "a failed refresh must not publish the ready flag"
         );
         assert!(
@@ -3133,6 +3239,52 @@ mod tests {
         .expect("a trigger without jitter refreshes while earlier ones wait out theirs");
         if let Some(handle) = handle {
             handle.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_scheduler_stops_after_the_runner_drains_at_shutdown() {
+        for (manual, shutdown) in [(false, false), (true, false), (false, true), (true, true)] {
+            let status = status::RuntimeStatus::new();
+            let mut refresh = Refresh::new(RefreshMode::Full);
+            if !manual {
+                refresh = refresh.check_interval(Duration::from_secs(1));
+            }
+            let (mut refresher, completion, trigger, scheduler) =
+                started_refresher(Arc::clone(&status), refresh).await;
+            assert_eq!(
+                timeout(Duration::from_secs(5), completion.any().wait())
+                    .await
+                    .expect("initial load completes"),
+                crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered
+            );
+
+            if shutdown {
+                status.mark_shutdown();
+            }
+            let mut tasks = Arc::get_mut(&mut refresher)
+                .expect("unique refresher")
+                .take_background_tasks();
+            let runner = tasks.pop().expect("refresh runner");
+            runner.abort();
+            assert!(runner.await.expect_err("runner was aborted").is_cancelled());
+
+            if manual {
+                trigger.send(None).await.expect("trigger reaches scheduler");
+            }
+            let mut scheduler = scheduler.expect("scheduler");
+            let result = timeout(Duration::from_secs(2), &mut scheduler).await;
+            if shutdown {
+                result
+                    .expect("the scheduler stops when the runner has drained")
+                    .expect("the scheduler exits normally");
+            } else {
+                assert!(
+                    result.is_err(),
+                    "a live scheduler must keep accepting triggers"
+                );
+                scheduler.abort();
+            }
         }
     }
 

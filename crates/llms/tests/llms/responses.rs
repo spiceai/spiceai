@@ -43,6 +43,7 @@ async fn create_model(model_name: &str) -> Result<Arc<dyn Responses>, anyhow::Er
     match model_name {
         "openai" => create::create_openai_responses(OPENAI_MODEL).await,
         "xai" => create::create_xai_responses(XAI_MODEL),
+        "azure" => create::create_azure_responses().await,
         _ => Err(anyhow::anyhow!("no Responses model is named {model_name}")),
     }
 }
@@ -164,7 +165,7 @@ fn output_text(label: &str, response: &Response) -> String {
 #[rstest]
 #[tokio::test]
 async fn test_responses_basic(
-    #[values("openai", "xai")] model_name: &str,
+    #[values("openai", "xai", "azure")] model_name: &str,
     #[values(false, true)] as_stream: bool,
 ) {
     let req = json!({ "input": [{ "role": "user", "content": "Say Hello" }] });
@@ -181,7 +182,7 @@ async fn test_responses_basic(
 #[rstest]
 #[tokio::test]
 async fn test_responses_usage(
-    #[values("openai", "xai")] model_name: &str,
+    #[values("openai", "xai", "azure")] model_name: &str,
     #[values(false, true)] as_stream: bool,
 ) {
     let req = json!({ "input": [{ "role": "user", "content": "Say Hello" }] });
@@ -244,7 +245,7 @@ impl SystemPrompt {
 #[rstest]
 #[tokio::test]
 async fn test_responses_system_prompt(
-    #[values("openai", "xai")] model_name: &str,
+    #[values("openai", "xai", "azure")] model_name: &str,
     #[values(false, true)] as_stream: bool,
     #[values(
         SystemPrompt::Instructions,
@@ -268,7 +269,7 @@ async fn test_responses_system_prompt(
 #[rstest]
 #[tokio::test]
 async fn test_responses_supports_basic_message_roles(
-    #[values("openai", "xai")] model_name: &str,
+    #[values("openai", "xai", "azure")] model_name: &str,
     #[values(false, true)] as_stream: bool,
 ) {
     let req = json!({
@@ -302,7 +303,7 @@ async fn test_responses_supports_basic_message_roles(
 #[rstest]
 #[tokio::test]
 async fn test_responses_supports_function_call_items(
-    #[values("openai", "xai")] model_name: &str,
+    #[values("openai", "xai", "azure")] model_name: &str,
     #[values(false, true)] as_stream: bool,
 ) {
     let req = json!({
@@ -341,7 +342,7 @@ async fn test_responses_supports_function_call_items(
 #[rstest]
 #[tokio::test]
 async fn test_responses_tool_use(
-    #[values("openai", "xai")] model_name: &str,
+    #[values("openai", "xai", "azure")] model_name: &str,
     #[values(false, true)] as_stream: bool,
 ) {
     let req = json!({

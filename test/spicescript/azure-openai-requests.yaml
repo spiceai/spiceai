@@ -1,0 +1,107 @@
+name: azure-openai-requests
+duration: 5s
+description: >
+  What an Azure OpenAI model sends and reads beyond a plain chat completion.
+  The Responses API belongs to the resource, at `/openai/responses`, and its
+  `model` is the deployment, for `/v1/responses` and for a chat completion with
+  `responses_api: enabled`; the mock server answers 404 at any other path, as
+  Azure does. An `endpoint` with a slash at its end, as the Azure portal shows
+  it, works. A stream carries the messages of Azure's asynchronous content
+  filter, which have no `delta`, and ends with `finish_reason: content_filter`
+  when the filter stops it. A key with a line break at its end, as a secret read
+  from a file can have, fails its own model with an error that says so, and the
+  other models load.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: azure-openai-requests
+  models:
+    - from: azure:gpt-4o-mini
+      name: chat
+      params: &azure
+        endpoint: ${sources.api.url}/azure
+        azure_api_key: test
+        azure_deployment_name: my-deployment
+        azure_api_version: 2025-04-01-preview
+    - from: azure:gpt-4o-mini
+      name: responses
+      params: { <<: *azure, responses_api: enabled }
+    - from: azure:gpt-4o-mini
+      name: slash
+      params: { <<: *azure, endpoint: '${sources.api.url}/azure/' }
+    - from: azure:gpt-4o-mini
+      name: bad_key
+      params: { <<: *azure, azure_api_key: "marker-secret\n" }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /azure/openai/deployments/my-deployment/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"from chat"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /azure/openai/responses
+          headers: { content-type: application/json }
+          body: '{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"my-deployment","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"from responses","annotations":[]}]}],"usage":{"input_tokens":3,"input_tokens_details":{"cached_tokens":0},"output_tokens":2,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":5}}'
+  - start: { ready: false }
+
+  - http: { method: GET, path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/*/id, matches: '^(chat|responses|slash|bad_key)$', count: 4 }
+        - { pointer: /data/*/status, matches: '^(Ready|Error)$', count: 4 }
+    eventually: 60s
+
+  - http: { method: POST, path: /v1/chat/completions, headers: { content-type: application/json }, body: '{"model":"chat","messages":[{"role":"user","content":"hi"}]}' }
+    expect: { status: 200, json: [{ pointer: /choices/0/message/content, equals: from chat }] }
+  - http: { method: POST, path: /v1/chat/completions, headers: { content-type: application/json }, body: '{"model":"slash","messages":[{"role":"user","content":"hi"}]}' }
+    expect: { status: 200, json: [{ pointer: /choices/0/message/content, equals: from chat }] }
+  - http: { method: POST, path: /v1/chat/completions, headers: { content-type: application/json }, body: '{"model":"responses","messages":[{"role":"user","content":"hi"}]}' }
+    expect: { status: 200, json: [{ pointer: /choices/0/message/content, equals: from responses }] }
+  - source-query: { api: json /azure/openai/responses /model last }
+    expect: { rows: [['["my-deployment"]']] }
+  - http: { method: POST, path: /v1/responses, headers: { content-type: application/json }, body: '{"model":"chat","input":"hi"}' }
+    expect: { status: 200, json: [{ pointer: /output/0/content/0/text, equals: from responses }] }
+  - source-query: { api: json /azure/openai/responses /model last }
+    expect: { rows: [['["my-deployment"]']] }
+
+  # The asynchronous filter: an annotation between two pieces of the answer, and one after its end.
+  - source-exec:
+      api:
+        - |
+          path: /azure/openai/deployments/my-deployment/chat/completions
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"\",\"object\":\"\",\"created\":0,\"model\":\"\",\"prompt_filter_results\":[{\"prompt_index\":0,\"content_filter_results\":{}}],\"choices\":[]}\n\ndata: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"delta\":{\"role\":\"assistant\",\"content\":\"first \"}}]}\n\ndata: {\"id\":\"\",\"object\":\"\",\"created\":0,\"model\":\"\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"content_filter_results\":{\"hate\":{\"filtered\":false,\"severity\":\"safe\"}},\"content_filter_offsets\":{\"check_offset\":44,\"start_offset\":44,\"end_offset\":198}}]}\n\ndata: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"delta\":{\"content\":\"second\"}}]}\n\ndata: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{}}]}\n\ndata: {\"id\":\"\",\"object\":\"\",\"created\":0,\"model\":\"\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"content_filter_results\":{\"hate\":{\"filtered\":false,\"severity\":\"safe\"}},\"content_filter_offsets\":{\"check_offset\":506,\"start_offset\":44,\"end_offset\":571}}]}\n\ndata: [DONE]\n\n"
+  - http: { method: POST, path: /v1/chat/completions, headers: { content-type: application/json }, body: '{"model":"chat","stream":true,"messages":[{"role":"user","content":"annotated"}]}' }
+    expect:
+      status: 200
+      body-matches: '(?s)"content":"first ".*"content":"second".*"finish_reason":"stop".*data: \[DONE\]'
+      body-lacks: 'event: error'
+
+  # The filter stops the answer.
+  - source-exec:
+      api:
+        - |
+          path: /azure/openai/deployments/my-deployment/chat/completions
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c3\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"delta\":{\"role\":\"assistant\",\"content\":\"some text\"}}]}\n\ndata: {\"id\":\"\",\"object\":\"\",\"created\":0,\"model\":\"\",\"choices\":[{\"index\":0,\"finish_reason\":\"content_filter\",\"content_filter_results\":{\"protected_material_text\":{\"detected\":true,\"filtered\":true}},\"content_filter_offsets\":{\"check_offset\":65,\"start_offset\":65,\"end_offset\":1056}}]}\n\ndata: [DONE]\n\n"
+  - http: { method: POST, path: /v1/chat/completions, headers: { content-type: application/json }, body: '{"model":"chat","stream":true,"messages":[{"role":"user","content":"stopped"}]}' }
+    expect:
+      status: 200
+      body-matches: '(?s)"content":"some text".*"finish_reason":"content_filter".*data: \[DONE\]'
+      body-lacks: 'event: error'
+
+  - http: { method: POST, path: /v1/chat/completions, headers: { content-type: application/json }, body: '{"model":"bad_key","messages":[{"role":"user","content":"hi"}]}' }
+    expect:
+      status: 404
+      body-contains: The API key has a character that an HTTP header cannot carry, such as a line break at its end
+  - assert-log:
+      lacks: [panicked, marker-secret]

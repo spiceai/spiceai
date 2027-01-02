@@ -16,21 +16,34 @@ limitations under the License.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 
+use cayenne_text_search::analyzer::Analyzer;
 use cayenne_text_search::query::{
-    Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot,
-    TextSearchConfig, matches, search,
+    Error, FileVisibility, FilterError, Hit, RowFilter, RunHeaderCache, RunObject, SearchRequest,
+    Snapshot, TextSearchConfig, matches, search,
 };
 use cayenne_text_search::{Header, IndexedFile, IndexedRow, RunHeader, Token, encode_run};
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use object_store::{
     ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path,
 };
+use roaring::RoaringBitmap;
 use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, StopWordFilter, TextAnalyzer, TokenStream};
 
 // A fresh cache per search: tests reuse run paths with different bytes.
 fn headers() -> RunHeaderCache {
     RunHeaderCache::new(NonZeroU64::new(1 << 20).expect("nonzero cache size"))
+}
+
+/// Reads only a run's header before the sections that a query needs, so that the tests can
+/// count the bytes read from those sections. The default first read covers a small run whole.
+fn config() -> TextSearchConfig {
+    TextSearchConfig {
+        index_read_bytes: NonZeroUsize::MIN,
+        ..TextSearchConfig::default()
+    }
 }
 
 fn analyzer() -> TextAnalyzer {
@@ -41,7 +54,10 @@ fn analyzer() -> TextAnalyzer {
 }
 
 fn build_run(files: &[(&str, &[&str])]) -> Vec<u8> {
-    let mut pipeline = analyzer();
+    build_run_with(files, analyzer())
+}
+
+fn build_run_with(files: &[(&str, &[&str])], mut pipeline: TextAnalyzer) -> Vec<u8> {
     let analyzed = files
         .iter()
         .map(|(_, rows)| {
@@ -118,7 +134,7 @@ async fn execute(
         snapshot,
         &mut analyzer(),
         &request,
-        &TextSearchConfig::default(),
+        &config(),
     )
     .await
     .expect("execute query")
@@ -140,7 +156,7 @@ async fn execute_with_regexes(
         snapshot,
         &mut analyzer(),
         &request,
-        &TextSearchConfig::default(),
+        &config(),
     )
     .await
     .expect("execute query")
@@ -153,6 +169,60 @@ fn addresses(hits: &[Hit]) -> Vec<(&str, u64)> {
         .collect::<Vec<_>>();
     addresses.sort_unstable();
     addresses
+}
+
+#[tokio::test]
+async fn analyzer_rules_apply_to_terms_in_persisted_runs_and_queries() {
+    let store = InMemory::new();
+    let hashes = "0123456789abcdef".repeat(4);
+    let texts = ["ORDERS", "café", "cafe", hashes.as_str()];
+    let files = BTreeMap::from([(
+        "documents".to_owned(),
+        FileVisibility {
+            row_count: texts.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: texts.iter().map(|text| text.len() as u64).sum(),
+    };
+    let headers = headers();
+    let config = config();
+    for (profile, cases) in [
+        (Analyzer::English, [("order", &[0][..]), ("café", &[1])]),
+        (Analyzer::Standard, [("orders", &[0][..]), ("order", &[])]),
+        (
+            Analyzer::Ascii,
+            [("caf", &[1][..]), (hashes.as_str(), &[3])],
+        ),
+    ] {
+        let run = upload(
+            &store,
+            profile.name(),
+            build_run_with(&[("documents", &texts)], profile.build()),
+        )
+        .await;
+        let mut pipeline = profile.build();
+        for (query, expected) in cases {
+            let hits = search(
+                &store,
+                &headers,
+                std::slice::from_ref(&run),
+                &snapshot,
+                &mut pipeline,
+                &SearchRequest::new(query, "Body", texts.len()),
+                &config,
+            )
+            .await
+            .expect("query persisted analyzer terms");
+            assert_eq!(
+                &hits.iter().map(|hit| hit.row).collect::<Vec<_>>(),
+                expected,
+                "{profile:?} query {query:?}",
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -236,7 +306,7 @@ async fn query_matches_snapshot() {
                 &snapshot,
                 &mut analyzer(),
                 &request,
-                &TextSearchConfig::default(),
+                &config(),
             )
             .await
             .expect("match query");
@@ -349,7 +419,7 @@ fn red_rows(count: usize, blue_rows: &[usize]) -> Vec<String> {
 fn lazy_positions() -> TextSearchConfig {
     TextSearchConfig {
         eager_positions_bytes: std::num::NonZeroUsize::MIN,
-        ..TextSearchConfig::default()
+        ..config()
     }
 }
 
@@ -429,28 +499,14 @@ async fn term_only_queries_read_no_positions() {
     );
     assert_eq!(store.take_length_bytes(), 0, "scored terms");
     assert_eq!(
-        match_rows(
-            &store,
-            &runs,
-            &snapshot,
-            "red AND blue",
-            &TextSearchConfig::default()
-        )
-        .await,
+        match_rows(&store, &runs, &snapshot, "red AND blue", &config()).await,
         [5, 200]
     );
     assert_eq!(store.take_length_bytes(), 0, "matched terms");
     // The counter sees positions when a phrase reads them: the whole slices of "red" and
     // "blue", in the same request as their rows.
     assert_eq!(
-        match_rows(
-            &store,
-            &runs,
-            &snapshot,
-            "\"red blue\"",
-            &TextSearchConfig::default()
-        )
-        .await,
+        match_rows(&store, &runs, &snapshot, "\"red blue\"", &config()).await,
         [5, 200]
     );
     assert!(store.take_length_bytes() > 0, "phrase");
@@ -488,14 +544,7 @@ async fn phrases_read_only_the_positions_blocks_with_candidates() {
     assert_eq!(store.take_length_bytes(), 2 * 128);
     // Read with its rows, the whole slice is read once.
     assert_eq!(
-        match_rows(
-            &store,
-            &runs,
-            &snapshot,
-            "\"red red\" AND blue",
-            &TextSearchConfig::default()
-        )
-        .await,
+        match_rows(&store, &runs, &snapshot, "\"red red\" AND blue", &config()).await,
         [200]
     );
     assert_eq!(store.take_length_bytes(), 2 * 300);
@@ -521,7 +570,7 @@ async fn phrases_match_across_a_positions_block_boundary() {
         files: &files,
         total_field_bytes: rows.iter().map(|row| row.len() as u64).sum(),
     };
-    for config in [TextSearchConfig::default(), lazy_positions()] {
+    for config in [config(), lazy_positions()] {
         assert_eq!(
             match_rows(&store, &runs, &snapshot, "\"red blue\"", &config).await,
             [127, 128]
@@ -564,7 +613,7 @@ async fn listings_at_posting_block_boundaries_round_trip() {
             .copied()
             .filter(|row| row % 3 != 0)
             .collect::<Vec<_>>();
-        for config in [TextSearchConfig::default(), lazy_positions()] {
+        for config in [config(), lazy_positions()] {
             assert_eq!(
                 match_rows(&store, &runs, &snapshot, "red", &config).await,
                 live,
@@ -607,7 +656,7 @@ async fn missing_coverage_returns_an_error() {
             &snapshot,
             &mut analyzer(),
             &request,
-            &TextSearchConfig::default()
+            &config()
         )
         .await,
         Err(Error::InvalidSnapshot {
@@ -638,7 +687,7 @@ async fn truncated_file_run_disagrees_with_published_size() {
     };
     let request = SearchRequest::new("red", "body", 1);
     assert!(matches!(
-        search(&store, &headers(), &[run], &snapshot, &mut analyzer(), &request, &TextSearchConfig::default()).await,
+        search(&store, &headers(), &[run], &snapshot, &mut analyzer(), &request, &config()).await,
         Err(Error::ObjectSize { path, expected, actual })
             if path == Path::from("truncated") && expected == published_size && actual == published_size - 1
     ));
@@ -671,7 +720,7 @@ async fn malformed_fetched_row_length_returns_format_error() {
             &snapshot,
             &mut analyzer(),
             &request,
-            &TextSearchConfig::default()
+            &config()
         )
         .await,
         Err(Error::Format {
@@ -774,7 +823,22 @@ async fn maxscore_keeps_exact_top_k_and_skips_file_length_reads() {
         let exhaustive = execute(&store, &runs, &snapshot, query, max_hits).await;
         let exhaustive_bytes = store.take_length_bytes();
         assert!(exhaustive.len() >= 3, "non-vacuous top-k case {query}");
-        let limited = execute(&store, &runs, &snapshot, query, 3).await;
+        // One file and 128 rows at a time, so the first file sets the threshold for the rest.
+        let limited = search(
+            &store,
+            &headers(),
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &SearchRequest::new(query, "body", 3),
+            &TextSearchConfig {
+                search_batch_size: NonZeroUsize::new(128).expect("nonzero"),
+                read_concurrency: NonZeroUsize::MIN,
+                ..config()
+            },
+        )
+        .await
+        .expect("execute query");
         let limited_bytes = store.take_length_bytes();
         assert_eq!(limited, exhaustive[..3], "{query}");
         if query == "red blue" {
@@ -788,6 +852,8 @@ async fn maxscore_keeps_exact_top_k_and_skips_file_length_reads() {
             assert_eq!(exhaustive_bytes, 4_248);
             assert_eq!(limited_bytes, 1_040);
         }
+        let concurrent = execute(&store, &runs, &snapshot, query, 3).await;
+        assert_eq!(concurrent, limited, "{query}");
     }
 }
 
@@ -1024,7 +1090,7 @@ async fn predicates_on_other_columns_are_rejected() {
                     &snapshot,
                     &mut analyzer(),
                     &request,
-                    &TextSearchConfig::default()
+                    &config()
                 )
                 .await,
                 Err(Error::Unsupported {
@@ -1141,7 +1207,7 @@ async fn required_terms_limit_the_other_listings_across_blocks() {
             vec![],
         ),
     ] {
-        for config in [TextSearchConfig::default(), lazy_positions()] {
+        for config in [config(), lazy_positions()] {
             let mut request = SearchRequest::new(query, "body", usize::MAX);
             request.allow_regexes();
             let matched = matches(
@@ -1202,14 +1268,7 @@ async fn a_file_left_out_of_the_snapshot_reads_no_postings() {
             total_field_bytes: 1,
         };
         assert_eq!(
-            match_rows(
-                &store,
-                &runs,
-                &snapshot,
-                "red",
-                &TextSearchConfig::default()
-            )
-            .await,
+            match_rows(&store, &runs, &snapshot, "red", &config()).await,
             expected
         );
         assert_eq!(store.take_length_bytes() > 0, reads_b);
@@ -1261,7 +1320,7 @@ async fn match_limits_cut_across_files_in_path_order() {
             &snapshot,
             &mut analyzer(),
             &request,
-            &TextSearchConfig::default(),
+            &config(),
         )
         .await
         .expect("match query");
@@ -1314,7 +1373,7 @@ async fn a_term_lookup_reads_one_dictionary_block() {
     let config = TextSearchConfig {
         index_read_bytes: std::num::NonZeroUsize::new(usize::try_from(end).expect("end"))
             .expect("nonzero"),
-        ..TextSearchConfig::default()
+        ..config()
     };
     assert_eq!(
         match_rows(&store, &runs, &snapshot, "t050", &config).await,
@@ -1367,7 +1426,7 @@ async fn rows_with_every_phrase_term_out_of_order_do_not_match_the_phrase() {
         ("\"red f\"*", vec![0, 3]),
         ("big \"fox red\"", vec![1, 2, 3]),
     ] {
-        for config in [TextSearchConfig::default(), lazy_positions()] {
+        for config in [config(), lazy_positions()] {
             assert_eq!(
                 match_rows(&store, &runs, &snapshot, query, &config).await,
                 expected,
@@ -1375,4 +1434,356 @@ async fn rows_with_every_phrase_term_out_of_order_do_not_match_the_phrase() {
             );
         }
     }
+}
+
+/// Three files of 2,000 rows: `"red blue"` is in two rows of three, and every row has both
+/// words. Rows differ in length, so scores differ.
+async fn phrase_files() -> (
+    tempfile::TempDir,
+    read_store::ReadStore,
+    Vec<RunObject>,
+    BTreeMap<String, FileVisibility<'static>>,
+    u64,
+) {
+    let rows = (0..2_000)
+        .map(|row| {
+            let phrase = if row % 3 == 0 { "blue red" } else { "red blue" };
+            format!("{phrase}{}", " filler".repeat(1 + row % 37))
+        })
+        .collect::<Vec<_>>();
+    let rows = rows.iter().map(String::as_str).collect::<Vec<_>>();
+    let root = tempfile::tempdir().expect("create file store directory");
+    let store = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let mut sections = BTreeMap::new();
+    let mut runs = Vec::new();
+    let mut files = BTreeMap::new();
+    for file in ["a", "b", "c"] {
+        let bytes = build_run(&[(file, &rows)]);
+        let header = Header::decode(&bytes, bytes.len() as u64).expect("decode fixture header");
+        sections.insert(Path::from(file), header.files[0].row_lengths_bytes.clone());
+        runs.push(upload(&store, file, bytes).await);
+        files.insert(
+            file.to_owned(),
+            FileVisibility {
+                row_count: rows.len() as u64,
+                deleted_rows: &[],
+            },
+        );
+    }
+    let field_bytes = 3 * rows.iter().map(|row| row.len() as u64).sum::<u64>();
+    (
+        root,
+        read_store::ReadStore::new(store, sections),
+        runs,
+        files,
+        field_bytes,
+    )
+}
+
+/// Keeps the rows that the function returns. It rules out file "a".
+struct Filter<F>(F);
+
+impl<F> RowFilter for Filter<F>
+where
+    F: Fn(&str, RoaringBitmap) -> Result<RoaringBitmap, FilterError> + Send + Sync,
+{
+    fn may_keep(&self, file: &str) -> bool {
+        file != "a"
+    }
+
+    fn keep(
+        &self,
+        file: &str,
+        rows: RoaringBitmap,
+    ) -> BoxFuture<'static, Result<RoaringBitmap, FilterError>> {
+        std::future::ready((self.0)(file, rows)).boxed()
+    }
+}
+
+#[tokio::test]
+async fn a_row_filter_sees_every_matching_row_in_batches() {
+    let (_root, store, runs, files, total_field_bytes) = phrase_files().await;
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes,
+    };
+    // `phrase_files` puts the words of every third row in the other order.
+    for (query, per_file) in [("\"red blue\"", 1_333), ("red", 2_000)] {
+        let seen = std::sync::atomic::AtomicU64::new(0);
+        let filter = Filter(|_: &str, rows: RoaringBitmap| {
+            assert!(rows.len() <= 100, "{} rows at once", rows.len());
+            assert!(query == "red" || rows.iter().all(|row| row % 3 != 0));
+            seen.fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
+            Ok(rows)
+        });
+        let mut request = SearchRequest::new(query, "body", 1);
+        request.filter_rows(&filter);
+        let hits = search(
+            &store,
+            &headers(),
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &TextSearchConfig {
+                search_batch_size: NonZeroUsize::new(100).expect("nonzero"),
+                ..config()
+            },
+        )
+        .await
+        .expect("execute query");
+        assert_eq!(hits.len(), 1);
+        // File "a" is ruled out. A full top-k leaves no row of the others out.
+        assert_eq!(seen.into_inner(), 2 * per_file, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn a_ruled_out_file_reads_no_positions() {
+    let rows = vec!["red blue".to_owned(); 300];
+    let (_root, store, run) = counted_run(&rows, |header| header.positions_bytes.clone()).await;
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 300,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 8 * 300,
+    };
+    let filter = Filter(|_: &str, rows: RoaringBitmap| Ok(rows));
+    for (ruled_out, hits) in [(false, 5), (true, 0)] {
+        let mut request = SearchRequest::new("\"red blue\"", "body", 5);
+        if ruled_out {
+            request.filter_rows(&filter);
+        }
+        let found = search(
+            &store,
+            &headers(),
+            std::slice::from_ref(&run),
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &config(),
+        )
+        .await
+        .expect("execute query");
+        assert_eq!(found.len(), hits);
+        assert_eq!(store.take_length_bytes() == 0, ruled_out);
+    }
+}
+
+#[tokio::test]
+async fn a_row_filter_applies_before_the_limit_and_keeps_scores() {
+    let (_root, store, runs, files, total_field_bytes) = phrase_files().await;
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes,
+    };
+    // Nothing of "a", a few rows of "b", and every row of "c" past 1,000.
+    let keeps = |file: &str, row: u64| match file {
+        "a" => false,
+        "b" => row % 500 == 1,
+        _ => row > 1_000,
+    };
+    let filter = Filter(move |file: &str, rows: RoaringBitmap| {
+        assert_ne!(file, "a", "ruled out");
+        Ok(rows
+            .iter()
+            .filter(|&row| keeps(file, u64::from(row)))
+            .collect())
+    });
+    let headers = headers();
+    for query in ["\"red blue\"", "red", "red OR absent", "*"] {
+        let all = search(
+            &store,
+            &headers,
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &SearchRequest::new(query, "body", usize::MAX),
+            &config(),
+        )
+        .await
+        .expect("execute query");
+        // The header reads, which cover these small runs whole, are cached from here on.
+        store.take_length_bytes();
+        for limit in [1, 5, 100, usize::MAX] {
+            let expected = all
+                .iter()
+                .filter(|hit| keeps(&hit.file, hit.row))
+                .take(limit)
+                .collect::<Vec<_>>();
+            let mut request = SearchRequest::new(query, "body", limit);
+            request.filter_rows(&filter);
+            let hits = search(
+                &store,
+                &headers,
+                &runs,
+                &snapshot,
+                &mut analyzer(),
+                &request,
+                &config(),
+            )
+            .await
+            .expect("execute query");
+            assert_eq!(
+                hits.iter().collect::<Vec<_>>(),
+                expected,
+                "{query} limit {limit}"
+            );
+            // Rows that the filter drops do not read their lengths.
+            assert!(
+                store.take_length_bytes() <= 8 * (4 + 999),
+                "{query} limit {limit}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_or_misplaced_row_filter_is_an_error() {
+    let (_root, store, runs, files, total_field_bytes) = phrase_files().await;
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes,
+    };
+    let filter = Filter(|_: &str, _: RoaringBitmap| Err("no such column".into()));
+    let mut request = SearchRequest::new("red", "body", 5);
+    request.filter_rows(&filter);
+    let config = config();
+    let failed = search(
+        &store,
+        &headers(),
+        &runs,
+        &snapshot,
+        &mut analyzer(),
+        &request,
+        &config,
+    )
+    .await;
+    assert!(
+        matches!(&failed, Err(Error::Filter { source }) if source.to_string() == "no such column"),
+        "{failed:?}"
+    );
+    let matched = matches(
+        &store,
+        &headers(),
+        &runs,
+        &snapshot,
+        &mut analyzer(),
+        &request,
+        &config,
+    )
+    .await;
+    assert!(
+        matches!(matched, Err(Error::Unsupported { .. })),
+        "{matched:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_scored_phrase_reads_each_file_in_a_few_requests() {
+    let (_root, store, runs, files, total_field_bytes) = phrase_files().await;
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes,
+    };
+    let headers = headers();
+    let config = lazy_positions();
+    for cached in [false, true] {
+        let hits = search(
+            &store,
+            &headers,
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &SearchRequest::new("\"red blue\"", "body", 100),
+            &config,
+        )
+        .await
+        .expect("execute query");
+        assert_eq!(hits.len(), 100);
+        // Per file: its postings, positions and row lengths, and, until they are cached, the
+        // header in two reads and a dictionary block.
+        let requests = store.take_requests();
+        let per_file = if cached { 3 } else { 6 };
+        assert_eq!(requests, 3 * per_file, "cached: {cached}");
+    }
+}
+
+#[tokio::test]
+async fn field_bytes_read_only_the_lengths_of_deleted_rows_once_known() {
+    let (_root, store, runs, _, total_field_bytes) = phrase_files().await;
+    let index = headers()
+        .read(&store, &runs[0], &config())
+        .await
+        .expect("read header");
+    store.take_length_bytes();
+    let file = &index.files()[0];
+    let path = &runs[0].path;
+    // Row `i` holds `1 + i % 37` fillers of 7 bytes after an 8-byte phrase.
+    let length = |row: u64| 8 + 7 * (1 + row % 37);
+    let scattered = (0..2_000).filter(|row| row % 4 != 0).collect::<Vec<u64>>();
+    for (deleted_rows, length_bytes) in [
+        (&[0, 1, 40][..], 8 * 2_003),
+        (&[], 0),
+        (&[0, 1, 40], 8 * 3),
+        (&scattered, 8 * 1_500),
+    ] {
+        let bytes = file
+            .live_field_bytes(&store, path, deleted_rows)
+            .await
+            .expect("sum lengths");
+        let deleted = deleted_rows.iter().map(|&row| length(row)).sum::<u64>();
+        assert_eq!(bytes, total_field_bytes / 3 - deleted, "{deleted_rows:?}");
+        assert_eq!(store.take_length_bytes(), length_bytes, "{deleted_rows:?}");
+    }
+    assert!(
+        file.live_field_bytes(&store, path, &[2_000]).await.is_err(),
+        "a deleted row past the end of the file"
+    );
+}
+
+#[tokio::test]
+async fn field_bytes_read_the_whole_section_for_scattered_deletes() {
+    let rows = vec!["red".to_owned(); 3_000];
+    let (_root, store, run) =
+        counted_run(&rows, |header| header.files[0].row_lengths_bytes.clone()).await;
+    let index = headers()
+        .read(&store, &run, &config())
+        .await
+        .expect("read header");
+    store.take_length_bytes();
+    let deleted = (0..3_000).step_by(2).collect::<Vec<u64>>();
+    // The first call also reads the section for the sum over every row.
+    for reads in [2, 1] {
+        let bytes = index.files()[0]
+            .live_field_bytes(&store, &run.path, &deleted)
+            .await
+            .expect("sum lengths");
+        assert_eq!(bytes, 3 * 1_500);
+        assert_eq!(store.take_length_bytes(), reads * 8 * 3_000);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_searches_read_a_length_section_once() {
+    let (_root, store, runs, _, total_field_bytes) = phrase_files().await;
+    let index = headers()
+        .read(&store, &runs[0], &config())
+        .await
+        .expect("read header");
+    store.take_length_bytes();
+    let file = &index.files()[0];
+    let sums = futures::future::join_all(
+        (0..32).map(|_| file.live_field_bytes(&store, &runs[0].path, &[])),
+    )
+    .await;
+    for sum in sums {
+        assert_eq!(sum.expect("sum lengths"), total_field_bytes / 3);
+    }
+    assert_eq!(store.take_length_bytes(), 8 * 2_000);
 }

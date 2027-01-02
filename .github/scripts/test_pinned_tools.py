@@ -148,7 +148,7 @@ class PinnedToolsTest(unittest.TestCase):
         for key, value in (s.get("env") or {}).items():
             base[key] = "" if "${{" in str(value) else str(value)
         base.update(env or {})
-        script = s["run"]
+        script = s["run"].replace("/usr/sbin/pkgutil", str(self.planted / "pkgutil"))
         self.assertNotIn("${{", script)
         return subprocess.run(["bash", "-e", "-c", script], env=base, capture_output=True, text=True, timeout=120)
 
@@ -270,7 +270,7 @@ class PinnedToolsTest(unittest.TestCase):
     def test_setup_sccache_wraps_rustc_only_in_its_pinned_sccache(self):
         archive = tar_gz_of({"sccache-v1/sccache": (recorder(self.log, "pinned-sccache"), 0o755)})
         self.serve("sccache", archive, "x86_64-unknown-linux-musl.tar.gz")
-        r = self.run_step("setup-sccache", "Set up sccache (Linux)", {"INPUT_MINIO_ENDPOINT": "http://store:9000"})
+        r = self.run_step("setup-sccache", "Install sccache (Linux)", {})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         (bin_dir,) = self.path_dirs()
         self.assertTrue(bin_dir.is_relative_to(self.runner_temp), bin_dir)
@@ -278,6 +278,9 @@ class PinnedToolsTest(unittest.TestCase):
         self.assertEqual(self.calls(), ["pinned-sccache --version"])
         self.assertIn("installed=true", (self.tmp / "github_output").read_text())
         self.assertIn(f"RUSTC_WRAPPER={bin_dir / 'sccache'}", (self.tmp / "github_env").read_text().splitlines())
+        # The configuration follows only that install.
+        self.assertEqual(step("setup-sccache", "Set up sccache (Linux)")["if"],
+                         "runner.os == 'Linux' && steps.linux.outputs.installed == 'true'")
 
     def test_a_mac_wraps_rustc_only_in_the_pinned_sccache(self):
         archive = tar_gz_of({"sccache-v1/sccache": (recorder(self.log, "pinned-sccache"), 0o755)})
@@ -333,11 +336,7 @@ class PinnedToolsTest(unittest.TestCase):
 
     def test_setup_sccache_wraps_nothing_where_no_sccache_is_pinned(self):
         self.serve("sccache", b"unused", "x86_64-unknown-linux-musl.tar.gz")
-        r = self.run_step(
-            "setup-sccache",
-            "Set up sccache (Linux)",
-            {"INPUT_MINIO_ENDPOINT": "http://store:9000", "FAKE_UNAME_M": "aarch64"},
-        )
+        r = self.run_step("setup-sccache", "Install sccache (Linux)", {"FAKE_UNAME_M": "aarch64"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.path_dirs(), [])
         env = (self.tmp / "github_env").read_text().splitlines()
@@ -348,6 +347,34 @@ class PinnedToolsTest(unittest.TestCase):
         preflight = step("setup-sccache", "Confirm the compiler cache answers before wrapping rustc")
         self.assertIn("steps.linux.outputs.installed == 'true'", preflight["if"])
         self.assertEqual(self.calls(), [])
+
+    def test_linux_builds_without_the_cache_when_sccache_cannot_be_downloaded(self):
+        target = "x86_64-unknown-linux-musl.tar.gz"
+        archive = tar_gz_of({"sccache-v1/sccache": (recorder(self.log, "pinned-sccache"), 0o755)})
+        other = tar_gz_of({"sccache-v1/sccache": (recorder(self.log, "other-sccache"), 0o755)})
+        for label, served, env in (("no answer", None, {}), ("another file", other, {}),
+                                   ("too large", archive, {"CI_FETCH_MAX_BYTES": "32"})):
+            with self.subTest(label):
+                self.serve("sccache", archive, target)
+                for name in ("github_env", "github_output", "github_path"):
+                    (self.tmp / name).write_text("")
+                if served is None:
+                    del self.server.files[f"/sccache/{target}"]
+                else:
+                    self.server.files[f"/sccache/{target}"] = served
+                r = self.run_step("setup-sccache", "Install sccache (Linux)", env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("::warning::The pinned sccache could not be downloaded", r.stdout)
+                self.assertEqual((self.tmp / "github_env").read_text().splitlines(), ["RUSTC_WRAPPER=", "SCCACHE_SETUP=false"])
+                self.assertEqual((self.tmp / "github_output").read_text().splitlines(), ["installed=false"])
+                self.assertEqual((self.path_dirs(), self.calls()), ([], []))
+
+    def test_linux_fails_on_a_pin_it_cannot_resolve(self):
+        # A fault in this repository, not in a server.
+        self.serve("another", b"unused")
+        r = self.run_step("setup-sccache", "Install sccache (Linux)")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn("installed=", (self.tmp / "github_output").read_text())
 
     @unittest.skipUnless(shutil.which("unzip"), "the step unpacks the zip with unzip, which every runner has")
     def test_the_aws_cli_is_the_pinned_one(self):
@@ -375,6 +402,29 @@ class PinnedToolsTest(unittest.TestCase):
             text = (ROOT / path).read_text()
             self.assertIn("uses: $/.github/actions/install-aws-cli", text, path)
             self.assertNotIn("aws/install", text, path)
+
+    def test_the_macos_aws_cli_is_expanded_into_a_private_job_directory(self):
+        # Exercise the install step with a local package reader on the Linux test runner.
+        self.serve("awscli-macos", b"verified package")
+        reader = self.planted / "pkgutil"
+        reader.write_text("""#!/bin/bash
+set -eu
+[[ "$1" == --expand-full && "$(cat "$2")" == "verified package" ]] || exit 1
+bin="$3/aws-cli.pkg/Payload/aws-cli"
+mkdir -p "$bin"
+printf '%s\n' '#!/bin/bash' 'echo "pinned-mac-aws $*" >> "$GITHUB_ENV"' > "$bin/aws"
+chmod +x "$bin/aws"
+""")
+        reader.chmod(0o755)
+        result = self.run_step("install-aws-cli", "Install the AWS CLI",
+                               {"FAKE_UNAME_S": "Darwin", "FAKE_UNAME_M": "arm64"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        executable = Path((self.tmp / "github_output").read_text().strip().removeprefix("executable="))
+        self.assertTrue(executable.is_relative_to(self.runner_temp))
+        self.assertEqual(executable.name, "aws")
+        self.assertTrue(os.access(executable, os.X_OK))
+        self.assertEqual((self.tmp / "github_env").read_text().strip(), "pinned-mac-aws --version")
+        self.assertEqual((self.tmp / "github_path").read_text(), "")
 
     def test_gh_is_the_pinned_one_on_linux_and_macos(self):
         for system, machine, target in (("Linux", "x86_64", "linux_amd64.tar.gz"), ("Darwin", "arm64", "macOS_arm64.zip")):

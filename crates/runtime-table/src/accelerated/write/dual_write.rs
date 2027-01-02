@@ -366,7 +366,7 @@ async fn complete_dual_write(
         }
         let committed = staged.commit().await;
         if committed.is_ok() {
-            refresher.set_initial_load_completed(true);
+            refresher.set_written_directly();
         }
         committed
     })
@@ -708,6 +708,15 @@ pub async fn cayenne_reload_after_failed_change(table_provider: &Arc<dyn TablePr
         asked |= store.reload_after_failed_change();
     }
     asked
+}
+
+/// Make queries that start from now on read what every Cayenne instance
+/// `table_provider` serves from has applied so far
+/// ([`AcceleratedStore::retire_scan_views`]).
+pub async fn cayenne_retire_scan_views(table_provider: &Arc<dyn TableProvider>) {
+    for store in cayenne_instances(table_provider).await {
+        store.retire_scan_views();
+    }
 }
 
 /// Settle every Cayenne instance `table_provider` serves from before a table

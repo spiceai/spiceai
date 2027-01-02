@@ -18,9 +18,9 @@ limitations under the License.
 
 use std::sync::Arc;
 
+use cayenne_bloom_filter::FilteredTable;
 use datafusion_execution::{config::SessionConfig, runtime_env::RuntimeEnv};
 use tokio::sync::Semaphore;
-use vortex::file::WriteStrategyBuilder;
 use vortex_datafusion::{ProjectionPushdown, VortexFormat, VortexTableOptions, WriteShardConfig};
 
 use super::tuning::{self, ActuatorValues, IngestStats, LiveActuators, TuningBounds};
@@ -400,7 +400,7 @@ impl CayenneContext {
     }
 
     /// Build a write-only `VortexFormat` whose session carries a
-    /// [`WriteStrategyBuilder`] override — used by light delta-encoding levels
+    /// [`FilteredTable`] override — used by light delta-encoding levels
     /// (see `provider::delta_encoding`). The format mirrors the shared base
     /// format's table options and dataset label; `shard` optionally enables
     /// intra-write sharding exactly like
@@ -412,7 +412,7 @@ impl CayenneContext {
     #[must_use]
     pub(crate) fn write_format_with_strategy(
         &self,
-        strategy: WriteStrategyBuilder,
+        strategy: FilteredTable,
         shard: Option<WriteShardConfig>,
     ) -> Arc<VortexFormat> {
         let mut options = Self::vortex_table_options(&self.config);
@@ -447,13 +447,14 @@ impl CayenneContext {
         // Write-only format: it never scans, so drop the read-path cache size and
         // avoid building a private `SharedSegmentCache` per promotion.
         options.segment_cache_size_bytes = None;
-        let strategy = super::delta_encoding::write_strategy_for(
+        let strategy = super::delta_encoding::write_strategy_for_columns(
             super::delta_encoding::FULL_LEVEL,
             &self.config.compression_strategy,
             stored_columns,
+            [],
         )
         .unwrap_or_else(|| {
-            super::delta_encoding::full_strategy_builder_for(&self.config.compression_strategy)
+            super::delta_encoding::full_write_strategy(&self.config.compression_strategy)
         });
         let format =
             VortexFormat::new_with_options(super::delta_encoding::write_session(), options)
@@ -511,9 +512,32 @@ impl CayenneContext {
         usize::try_from(self.live_actuators.target_vortex_file_size_bytes().max(0)).unwrap_or(0)
     }
 
-    /// Get the sort columns if configured.
+    /// Whether the table sorts its files by its one `cluster_by` column.
+    ///
+    /// Clustering on one column is sorting by it, ascending with NULLs last (see
+    /// `clustering::single_column_ordering`), so [`Self::sort_columns`] takes
+    /// that column as the operator's sort order: compaction writes sorted runs,
+    /// and merges them instead of sorting their rows again.
+    ///
+    /// A column name with surrounding whitespace keeps its clustering: a sort
+    /// entry drops the whitespace and so could name another column.
+    pub(crate) fn sorts_by_cluster_column(&self) -> bool {
+        matches!(self.config.cluster_by.as_slice(), [column] if column.trim() == column)
+    }
+
+    /// The columns the table's files are sorted by, if any.
     #[must_use]
     pub fn sort_columns(&self) -> &[String] {
+        if self.sorts_by_cluster_column() {
+            &self.config.cluster_by
+        } else {
+            &self.config.sort_columns
+        }
+    }
+
+    /// The configured or inferred `sort_columns`, whatever the table clusters
+    /// by: the order lookups pin the primary key's columns in.
+    pub(crate) fn key_order(&self) -> &[String] {
         &self.config.sort_columns
     }
 
@@ -526,19 +550,24 @@ impl CayenneContext {
     /// must use [`Self::sort_columns_are_authoritative`] instead.
     #[must_use]
     pub fn has_sort_columns(&self) -> bool {
-        !self.config.sort_columns.is_empty()
+        !self.sort_columns().is_empty()
     }
 
-    /// Get the explicit multi-dimensional clustering columns.
+    /// The explicit clustering columns, unless they are the table's sort order
+    /// ([`Self::sorts_by_cluster_column`]).
     #[must_use]
     pub fn cluster_by(&self) -> &[String] {
-        &self.config.cluster_by
+        if self.sorts_by_cluster_column() {
+            &[]
+        } else {
+            &self.config.cluster_by
+        }
     }
 
-    /// Whether the operator configured multi-dimensional clustering.
+    /// Whether the table clusters its files, rather than sorting them.
     #[must_use]
     pub fn has_cluster_by(&self) -> bool {
-        !self.config.cluster_by.is_empty()
+        !self.cluster_by().is_empty()
     }
 
     /// Whether [`Self::sort_columns`] is an operator statement of intent rather
@@ -550,8 +579,9 @@ impl CayenneContext {
     /// default-on adaptive layout can correct the guess.
     #[must_use]
     pub fn sort_columns_are_authoritative(&self) -> bool {
-        !self.config.sort_columns.is_empty()
-            && self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::User
+        self.sorts_by_cluster_column()
+            || (!self.config.sort_columns.is_empty()
+                && self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::User)
     }
 
     /// Whether the operator asked for a file layout: explicit `cluster_by`
@@ -567,7 +597,9 @@ impl CayenneContext {
     /// Empty when the sort order is user-configured or absent.
     #[must_use]
     pub fn inferred_sort_columns(&self) -> &[String] {
-        if self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::Inferred {
+        if !self.sorts_by_cluster_column()
+            && self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::Inferred
+        {
             &self.config.sort_columns
         } else {
             &[]
@@ -1297,7 +1329,7 @@ impl CayenneContext {
         // encoding tier: the BtrBlocks cascade by default, optionally extended
         // with the Zstd string scheme when `cayenne_compression_strategy=zstd`,
         // with string and binary data blocks capped (see
-        // `delta_encoding::full_strategy_builder_for`). Maintenance writes and
+        // `delta_encoding::full_write_strategy`). Maintenance writes and
         // full-level delta writes inherit it; light delta-encoding levels
         // override it per write via `write_format_with_strategy` (see
         // `provider::delta_encoding`).
@@ -1310,7 +1342,7 @@ impl CayenneContext {
                 super::delta_encoding::write_session(),
                 Self::vortex_table_options(config),
             )
-            .with_write_strategy(super::delta_encoding::full_strategy_builder_for(
+            .with_write_strategy(super::delta_encoding::full_write_strategy(
                 &config.compression_strategy,
             )),
         )
