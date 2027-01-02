@@ -463,12 +463,15 @@ const IGNORED_SNAPSHOT_RESULT_QUERIES: &[(&str, &[&str])] = {
 /// derive their float output columns from exact aggregates in a single division,
 /// which is deterministic — a scenario belongs on this list only when its float
 /// *inputs* are summed, the signature being result snapshots that re-record with
-/// last-digit float drift on a different machine.
+/// last-digit float drift on a different machine. Spice Cloud scenarios read an app whose
+/// aggregates arrive with the same drift (`tpch_q14` `16.380778626395543` vs
+/// `16.38077862639554`).
 const FLOAT_SOURCE_SCENARIO_PREFIXES: &[&str] = &[
     "dynamodb",
     "glue[csv]",
     "iceberg[hadoop]",
     "iceberg[hadoop[catalog]]",
+    "spicecloud",
 ];
 
 /// Only snapshot query sets whose recorded rows are reproducible: the official TPC-H
@@ -678,6 +681,9 @@ mod tests {
             "glue[csv]-federated",
             "iceberg[hadoop]-federated",
             "iceberg[hadoop[catalog]]-federated",
+            "spicecloud-federated",
+            "spicecloud[catalog]-federated",
+            "spicecloud-cayenne[file]",
         ] {
             assert_eq!(
                 snapshot_predicate(scenario, "tpch_q1"),

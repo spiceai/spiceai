@@ -88,6 +88,12 @@ const CAYENNE_SCAN_COUNTERS_FILTER_PATTERN: &str =
 const CAYENNE_SCAN_COUNTERS_FILTER_REPLACEMENT: &str =
     "CayenneAccelerationExec: snapshots_scanned=<N>, files_scanned=<N>";
 
+/// Redact the deletion-set size the Cayenne deletion filters show (`filtered_keys=`).
+/// It is table state at query time, not plan structure: under CDC the same benchmark
+/// configuration and commit show different counts from run to run.
+const CAYENNE_FILTERED_KEYS_FILTER_PATTERN: &str = r"(DeletionFilterExec: filtered_keys=)\d+";
+const CAYENNE_FILTERED_KEYS_FILTER_REPLACEMENT: &str = "${1}<N>";
+
 /// Queries temporarily excluded from explain-plan snapshot validation because their
 /// plans are not yet stable enough to snapshot deterministically.
 const EXPLAIN_SNAPSHOT_SKIP_LIST: &[&str] = &["chbench_q5"];
@@ -174,6 +180,10 @@ fn build_explain_filters(temp_dir: &std::path::Path) -> Vec<(String, &'static st
         (
             CAYENNE_SCAN_COUNTERS_FILTER_PATTERN.to_string(),
             CAYENNE_SCAN_COUNTERS_FILTER_REPLACEMENT,
+        ),
+        (
+            CAYENNE_FILTERED_KEYS_FILTER_PATTERN.to_string(),
+            CAYENNE_FILTERED_KEYS_FILTER_REPLACEMENT,
         ),
         (r"required_guarantees=\[[^\]]*\]".to_string(), "required_guarantees=[N]"),
         (r"partition_sizes=\[[^\]]*\]".to_string(), "partition_sizes=[<redacted>]"),
@@ -916,6 +926,31 @@ mod tests {
         let input = "VirtualExecutionPlan name=adbc compute_context=2ccce95fe2d4 base_sql=SELECT 1";
         assert_eq!(regex.replace_all(input, replacement), input);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_cayenne_filtered_keys_filter() -> Result<(), String> {
+        let regex = regex::Regex::new(super::CAYENNE_FILTERED_KEYS_FILTER_PATTERN)
+            .map_err(|e| format!("{e}"))?;
+        let replacement = super::CAYENNE_FILTERED_KEYS_FILTER_REPLACEMENT;
+
+        let expected = "|   KeyBasedDeletionFilterExec: filtered_keys=<N>   |";
+        for input in [
+            "|   KeyBasedDeletionFilterExec: filtered_keys=3   |",
+            "|   KeyBasedDeletionFilterExec: filtered_keys=6   |",
+            expected,
+        ] {
+            assert_eq!(regex.replace_all(input, replacement), expected);
+        }
+
+        // The other deletion filters keep their remaining fields.
+        let input = "Int64PkDeletionFilterExec: filtered_keys=12, pk_col_idx=0";
+        let expected = "Int64PkDeletionFilterExec: filtered_keys=<N>, pk_col_idx=0";
+        assert_eq!(regex.replace_all(input, replacement), expected);
+        let input = "ColdDeletionFilterExec: filtered_keys=0, threshold_column=ts";
+        let expected = "ColdDeletionFilterExec: filtered_keys=<N>, threshold_column=ts";
+        assert_eq!(regex.replace_all(input, replacement), expected);
         Ok(())
     }
 
