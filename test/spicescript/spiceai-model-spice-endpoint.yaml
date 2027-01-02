@@ -272,6 +272,24 @@ steps:
       status: 400
       body-contains: "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"
       body-lacks: '127\.0\.0\.1'
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "m", "input": "down"}'
+    expect:
+      status: 500
+      json:
+        - { pointer: /error/message, equals: "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models" }
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "input": "down"}'
+    expect:
+      status: 500
+      json:
+        - { pointer: /error/message, equals: "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models" }
   - start: { ready: false }
     on: upstream
   - http:

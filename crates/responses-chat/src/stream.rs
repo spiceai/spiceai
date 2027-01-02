@@ -280,7 +280,7 @@ impl Translator {
     fn fail_with(&mut self, error: &OpenAIError) {
         let mut response = self.response.clone();
         response.status = Status::Failed;
-        response.error = Some(error_object(error));
+        response.error = Some(error_object(&self.context.model, error));
         response.output = std::mem::take(&mut self.output);
         response.usage = self.usage.as_ref().map(response_usage);
         self.emit(|sequence_number| {

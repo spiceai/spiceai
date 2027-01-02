@@ -23,7 +23,7 @@ limitations under the License.
 use std::pin::Pin;
 
 use async_openai::{
-    error::{ApiError, OpenAIError},
+    error::{ApiError, OpenAIError, StreamError},
     types::chat::{
         ChatChoice, ChatCompletionRequestAssistantMessage,
         ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestDeveloperMessage,
@@ -361,6 +361,10 @@ impl ApiErrorKind {
     }
 }
 
+const ANSWER_CUT_SHORT: &str =
+    "the connection to the model's endpoint failed before its answer was complete";
+const UNREADABLE_ANSWER: &str = "the model's endpoint sent a response that Spice could not read";
+
 /// What a client is told when `model`'s endpoint gave no answer to pass on, or `None` when
 /// `error` is not such a failure.
 ///
@@ -371,12 +375,12 @@ pub fn endpoint_failure_message(model: &str, error: &OpenAIError) -> Option<Stri
     let cause = match error {
         OpenAIError::Reqwest(e) if e.is_timeout() => "the model's endpoint did not answer in time",
         OpenAIError::Reqwest(e) if e.is_connect() => "Spice could not reach the model's endpoint",
-        OpenAIError::Reqwest(_) => {
-            "the connection to the model's endpoint failed before its answer was complete"
-        }
-        OpenAIError::JSONDeserialize(..) => {
-            "the model's endpoint sent a response that Spice could not read"
-        }
+        OpenAIError::Reqwest(_) => ANSWER_CUT_SHORT,
+        OpenAIError::JSONDeserialize(..) => UNREADABLE_ANSWER,
+        OpenAIError::StreamError(e) => match **e {
+            StreamError::EventStream(_) => ANSWER_CUT_SHORT,
+            StreamError::UnknownEvent(_) => UNREADABLE_ANSWER,
+        },
         _ => return None,
     };
     Some(format!(

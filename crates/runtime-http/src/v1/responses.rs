@@ -22,6 +22,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 use tracing::{Instrument, Span};
 
+use llms::chat::endpoint_failure_message;
 use llms::responses::{Responses, stream_event_failure};
 use model_capabilities::Refusal;
 use runtime::{Runtime, status::RuntimeStatus};
@@ -68,7 +69,7 @@ fn api_error_envelope(status: StatusCode, error: ApiError) -> Response {
 /// A model's error, in the `OpenAI` API's envelope. An error that is not the provider's own
 /// answer is reported without its detail, which can name the provider's address; it is in
 /// the runtime's log.
-fn openai_error_envelope(error: OpenAIError) -> Response {
+fn openai_error_envelope(model: &str, error: OpenAIError) -> Response {
     match error {
         OpenAIError::ApiError(api_error) => {
             api_error_envelope(api_error_status(&api_error), api_error)
@@ -80,9 +81,11 @@ fn openai_error_envelope(error: OpenAIError) -> Response {
             None,
             None,
         ),
-        _ => error_envelope(
+        error => error_envelope(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "The model failed to answer. The runtime's log has the cause.",
+            endpoint_failure_message(model, &error).unwrap_or_else(|| {
+                "The model failed to answer. The runtime's log has the cause.".to_string()
+            }),
             "server_error",
             None,
             None,
@@ -314,7 +317,7 @@ pub(crate) async fn post(
 
         if stream {
             // Streaming response
-            create_response_sse_response(model, req, span_clone).await
+            create_response_sse_response(&model_id, model, req, span_clone).await
         } else {
             // Non-streaming response
             match model.responses_request(req).await {
@@ -330,7 +333,7 @@ pub(crate) async fn post(
                 Err(e) => {
                     tracing::error!(target: "task_history", parent: &span_clone, "{e}");
 
-                    openai_error_envelope(e)
+                    openai_error_envelope(&model_id, e)
                 }
             }
         }
@@ -348,6 +351,7 @@ fn to_openai_error_event(err: impl Into<String>) -> Event {
 
 /// Create a SSE [`axum::response::Response`] from a [`ResponseStream`].
 async fn create_response_sse_response(
+    model_id: &str,
     model: Arc<dyn Responses>,
     req: CreateResponse,
     span: Span,
@@ -356,15 +360,21 @@ async fn create_response_sse_response(
         Ok(stream) => stream,
         Err(e) => {
             tracing::error!(target: "task_history", parent: &span, "{e}");
-            return openai_error_envelope(e);
+            return openai_error_envelope(model_id, e);
         }
     };
 
     let sse_stream = {
         let span_clone = span.clone();
         futures::stream::unfold(
-            (strm, String::new(), None::<u64>, span_clone),
-            move |(mut strm, mut captured_output, mut id, span)| async move {
+            (
+                strm,
+                String::new(),
+                None::<u64>,
+                span_clone,
+                model_id.to_string(),
+            ),
+            move |(mut strm, mut captured_output, mut id, span, model_id)| async move {
                 if let Some(msg) = strm.next().instrument(span.clone()).await {
                     match msg {
                         Ok(response_event) => {
@@ -408,19 +418,24 @@ async fn create_response_sse_response(
                                 if let Some(id) = id {
                                     tracing::info!(target: "task_history", parent: &span, id = %id, "labels");
                                 }
-                                Some((event, (strm, captured_output, id, span)))
+                                Some((event, (strm, captured_output, id, span, model_id)))
                             } else {
-                                Some((event, (strm, captured_output, id, span)))
+                                Some((event, (strm, captured_output, id, span, model_id)))
                             }
                         }
                         Err(e) => {
                             tracing::error!(target: "task_history", parent: &span, "{e}");
-                            let event = Ok(to_openai_error_event(e.to_string()));
+                            let event = Ok(to_openai_error_event(
+                                endpoint_failure_message(&model_id, &e)
+                                    .unwrap_or_else(|| e.to_string()),
+                            ));
                             tracing::info!(target: "task_history", parent: &span, captured_output = %captured_output);
                             if let Some(id) = id {
                                 tracing::info!(target: "task_history", parent: &span, id = %id, "labels");
                             }
-                            Some((event, (strm, captured_output, id, span)))
+                            // The failure ends the answer; nothing the endpoint sends after it is passed on.
+                            strm = Box::pin(futures::stream::empty());
+                            Some((event, (strm, captured_output, id, span, model_id)))
                         }
                     }
                 } else {
@@ -502,7 +517,7 @@ mod tests {
         }))
         .expect("request should deserialize");
 
-        let response = create_response_sse_response(model, req, Span::none()).await;
+        let response = create_response_sse_response("test-model", model, req, Span::none()).await;
         let body_bytes = response
             .into_body()
             .collect()
