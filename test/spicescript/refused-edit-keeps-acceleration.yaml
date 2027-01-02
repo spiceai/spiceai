@@ -1,0 +1,144 @@
+name: refused-edit-keeps-acceleration
+duration: 5s
+description: >
+  A Spicepod edit whose connector cannot be built leaves a `mode: file_create`
+  dataset as it was: its data files stay, it and the view over it answer with every
+  row, and it still refreshes. An edit that loads then recreates the acceleration. The
+  dataset the edits leave alone is the control. A `localpod` reader whose edit is
+  refused follows a parent that the same change replaces.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refused-edit-keeps-acceleration
+  runtime: { caching: { sql_results: { enabled: false } } }
+  datasets:
+    - from: 'file:${sources.lake.path}/a.csv'
+      name: edited
+      params: &csv { file_format: csv }
+      # Every row goes to a data file, not to the metastore.
+      acceleration: &recreated
+        enabled: true
+        engine: cayenne
+        mode: file_create
+        refresh_mode: full
+        params: { cayenne_inline_max_rows: '0' }
+    - from: 'file:${sources.lake.path}/a.csv'
+      name: untouched
+      params: *csv
+      acceleration: *recreated
+    - from: 'file:${sources.lake.path}/a.csv'
+      name: parent
+      params: *csv
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+    - { from: 'localpod:parent', name: reader }
+  views:
+    - { name: seen, sql: 'SELECT id, v FROM edited' }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      lake: |
+        a.csv: "id,v\n1,a1\n2,a2\n"
+        b.csv: "id,v\n10,b10\n"
+  - start: {}
+  # Reads no column, so the later queries cannot be answered from memory.
+  - query: SELECT count(*) AS n FROM edited
+    expect: { rows: [['2']] }
+  - mark-files: { id: loaded, matching: ['/data/(edited|untouched)/.*\.vortex$'] }
+
+  # The connector does not exist.
+  - edit-spicepod:
+      datasets:
+        edited: { from: 'unknownconnector:a' }
+  - assert-log: { contains: "Unknown data connector 'unknownconnector'" }
+    eventually: 15s
+  - assert-status: { dataset: edited, status: Error, message-contains: "Unknown data connector 'unknownconnector'" }
+    eventually: 15s
+  - http: { path: '/v1/datasets?status=true' }
+    expect: { status: 200, body-lacks: ['Not served'] }
+  - assert-files: { unchanged-since: loaded }
+  - query: SELECT id, v FROM edited ORDER BY id
+    expect: { rows: [['1', a1], ['2', a2]] }
+  - query: SELECT id, v FROM seen ORDER BY id
+    expect: { rows: [['1', a1], ['2', a2]] }
+
+  # The connector refuses a setting.
+  - edit-spicepod:
+      datasets:
+        edited:
+          from: 's3://bucket/a.csv'
+          params: { file_format: csv, s3_auth: unknownauth }
+  - assert-log: { contains: 'unknownauth' }
+    eventually: 15s
+  - assert-files: { unchanged-since: loaded }
+  - query: SELECT v FROM edited ORDER BY id DESC
+    expect: { rows: [[a2], [a1]] }
+
+  # The source loads, but what forwards its changes cannot be set up.
+  - edit-spicepod:
+      datasets:
+        edited:
+          from: 'file:${sources.lake.path}/b.csv'
+          params: *csv
+          drasi: { forwarding: enabled, source_id: lake, transport: http }
+  - assert-log: { contains: 'drasi_http_endpoint' }
+    eventually: 15s
+  - assert-files: { unchanged-since: loaded }
+  - query: SELECT id, v FROM edited ORDER BY id
+    expect: { rows: [['1', a1], ['2', a2]] }
+
+  # The table that stands still refreshes from the source it was loaded from.
+  - source-exec:
+      lake: |
+        a.csv: "id,v\n1,a1\n2,a2\n3,a3\n"
+  - refresh: edited
+  - query: SELECT id, v FROM edited ORDER BY id
+    expect: { rows: [['1', a1], ['2', a2], ['3', a3]] }
+
+  - edit-spicepod:
+      datasets:
+        edited: { drasi: { forwarding: disabled } }
+  - query: SELECT id, v FROM edited ORDER BY id
+    expect: { rows: [['10', b10]] }
+    eventually: 30s
+  - assert-status: { dataset: edited, status: Ready }
+    eventually: 15s
+  - query: SELECT id, v FROM untouched ORDER BY id
+    expect: { rows: [['1', a1], ['2', a2]] }
+
+  - edit-spicepod:
+      datasets:
+        parent: { from: 'file:${sources.lake.path}/b.csv' }
+        reader:
+          from: 'unknownparent:a'
+          acceleration: { enabled: true, engine: cayenne, mode: file_create, refresh_mode: full }
+  - query: SELECT id, v FROM parent
+    expect: { rows: [['10', b10]] }
+    eventually: 30s
+  - query: SELECT id, v FROM reader
+    expect: { rows: [['10', b10]] }
+    eventually: 15s
+  - assert-log: { contains: "Unknown data connector 'unknownparent'" }
+
+  # A sink stores no rows of the source it replaces, and takes the schema of its first write.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: sink:untouched
+            name: untouched
+            access: read_write
+            acceleration: { enabled: true, engine: cayenne, mode: file_create }
+  - assert-log: { contains: 'Dataset untouched registered .sink:untouched' }
+    eventually: 15s
+  - flight-put:
+      dataset: untouched
+      columns: [{ other: Int64 }]
+      rows: [[7]]
+  - query: SELECT * FROM untouched
+    expect: { rows: [['7']] }

@@ -67,8 +67,34 @@ pub(crate) async fn sink_for_dataset(
     spec: &DrasiSpec,
 ) -> runtime_drasi::Result<DeliveryMode> {
     let name = dataset.name.to_string();
-    let sink = build_sink(
-        name.clone(),
+    let sink = delivery_sink(dataset, spec)?;
+
+    Ok(match spec.delivery {
+        spicepod::drasi::DrasiDelivery::Acknowledged => DeliveryMode::Acknowledged(sink),
+        spicepod::drasi::DrasiDelivery::Queued => {
+            let store = open_dead_letter_store(&name, transport_name(spec.transport)).await;
+            DeliveryMode::Queued(Arc::new(DeliveryQueue::spawn(
+                sink,
+                name,
+                DEFAULT_QUEUE_DEPTH,
+                store,
+            )))
+        }
+    })
+}
+
+/// Builds the sink for `dataset`, and starts no delivery: a queue replays what an earlier
+/// one retained as soon as it is spawned.
+///
+/// # Errors
+///
+/// Returns an error if a required transport parameter is missing or unusable.
+pub(crate) fn delivery_sink(
+    dataset: &Dataset,
+    spec: &DrasiSpec,
+) -> runtime_drasi::Result<Arc<DrasiSink>> {
+    build_sink(
+        dataset.name.to_string(),
         &spec.source_id,
         labels_for(dataset, spec),
         spec.transport,
@@ -89,20 +115,7 @@ pub(crate) async fn sink_for_dataset(
             spicepod::drasi::DrasiDelivery::Queued => QUEUED_SINK_POLICY,
         },
         spec.params.as_ref(),
-    )?;
-
-    Ok(match spec.delivery {
-        spicepod::drasi::DrasiDelivery::Acknowledged => DeliveryMode::Acknowledged(sink),
-        spicepod::drasi::DrasiDelivery::Queued => {
-            let store = open_dead_letter_store(&name, transport_name(spec.transport)).await;
-            DeliveryMode::Queued(Arc::new(DeliveryQueue::spawn(
-                sink,
-                name,
-                DEFAULT_QUEUE_DEPTH,
-                store,
-            )))
-        }
-    })
+    )
 }
 
 /// The directory a component's dead-letter store lives in.

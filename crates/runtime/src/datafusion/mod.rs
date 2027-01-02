@@ -1217,6 +1217,8 @@ struct BootstrapOwnerState {
     revoked: bool,
     /// The accelerator was initialized for this owner, whatever became of it since.
     initialized: bool,
+    /// The connector built before the initialization, for the load that follows it.
+    connector: Option<Arc<dyn DataConnector>>,
 }
 
 impl BootstrapOwner {
@@ -1224,6 +1226,7 @@ impl BootstrapOwner {
         let mut state = self.state.lock();
         state.revoked = true;
         state.generation.take();
+        state.connector.take();
     }
 }
 
@@ -1257,6 +1260,30 @@ impl AcceleratorBootstrap {
         self.owner
             .as_ref()
             .is_some_and(|owner| owner.state.lock().revoked)
+    }
+
+    /// Keeps `connector` for the load this bootstrap is for.
+    pub(crate) fn keep_connector(&self, connector: Arc<dyn DataConnector>) {
+        if let Some(owner) = &self.owner {
+            let mut state = owner.state.lock();
+            if !state.revoked {
+                state.connector = Some(connector);
+            }
+        }
+    }
+
+    /// Whether [`Self::take_connector`] has a connector to give.
+    pub(crate) fn has_connector(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.state.lock().connector.is_some())
+    }
+
+    /// Takes the connector of [`Self::keep_connector`], which only one load uses.
+    pub(crate) fn take_connector(&self) -> Option<Arc<dyn DataConnector>> {
+        self.owner
+            .as_ref()
+            .and_then(|owner| owner.state.lock().connector.take())
     }
 
     pub(crate) fn was_initialized(&self) -> bool {
@@ -3430,6 +3457,17 @@ impl DataFusion {
                 .read()
                 .await
                 .contains_key(dataset_name)
+    }
+
+    /// Whether the table registered for `dataset_name` is the placeholder of a deferred
+    /// dataset. Unlike [`Self::awaits_initialization`], it is `false` as soon as a first
+    /// query has registered the loaded table, before that query clears the pending entry.
+    pub(crate) async fn registers_placeholder(&self, dataset_name: &TableReference) -> bool {
+        self.get_table(dataset_name).await.is_some_and(|table| {
+            table
+                .downcast_ref::<table::dataset_table_provider::DatasetTableProvider>()
+                .is_some()
+        })
     }
 
     /// Whether `dataset_name` is registered with its loaded provider: registered,

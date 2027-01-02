@@ -850,9 +850,10 @@ impl Runtime {
 
     async fn load_dataset_connector(&self, ds: Arc<Dataset>) -> Result<Arc<dyn DataConnector>> {
         self.dataset_loads.attempting(&ds.name);
-        self.build_dataset_connector(Arc::clone(&ds))
-            .await
-            .map_err(|err| self.report_connector_failure(&ds, err))
+        match self.build_dataset_connector(Arc::clone(&ds)).await {
+            Ok(connector) => Ok(connector),
+            Err(err) => Err(self.report_connector_failure(&ds, err).await),
+        }
     }
 
     /// Builds `ds`'s connector and registers the component metrics it offers.
@@ -860,6 +861,146 @@ impl Runtime {
         let data_connector = self.get_dataconnector_from_dataset(Arc::clone(&ds)).await?;
         Self::register_connector_metrics(&ds, &data_connector);
         Ok(data_connector)
+    }
+
+    /// The connector `bootstrap` was initialized with, or a new one.
+    async fn connector_for(
+        &self,
+        ds: &Arc<Dataset>,
+        bootstrap: &AcceleratorBootstrap,
+    ) -> Result<Arc<dyn DataConnector>> {
+        let Some(connector) = bootstrap.take_connector() else {
+            return self.load_dataset_connector(Arc::clone(ds)).await;
+        };
+        Self::register_connector_metrics(ds, &connector);
+        Ok(connector)
+    }
+
+    /// Whether initializing the accelerator of an edited `ds` takes away what its
+    /// registration needs: the files that its table reads, or, before the first query, the
+    /// bootstrap that its previous definition loads with.
+    async fn recreates_registered_acceleration(&self, ds: &Dataset) -> bool {
+        let Some(acceleration) = ds.acceleration.as_ref().filter(|a| a.enabled) else {
+            return false;
+        };
+        (acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
+            && self.df.table_exists(&ds.name))
+            || self.df.awaits_initialization(&ds.name).await
+    }
+
+    /// Whether an edited `ds` recreates its acceleration and loads from its source, once
+    /// its accelerator has accepted it. Changes nothing.
+    async fn validate_recreate(&self, ds: &Arc<Dataset>) -> Result<bool> {
+        // The initialization skips a replica, which loads no source, and reports a lookup
+        // that fails. It deletes nothing for either.
+        if !self.recreates_registered_acceleration(ds).await {
+            return Ok(false);
+        }
+        let Some(acceleration) = ds.acceleration.as_ref() else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.stored_replica_table(ds).await,
+            Ok(data_accelerator_api::StoredReplicaTable::NotReplicated)
+        ) {
+            return Ok(false);
+        }
+        let Some(accelerator) = self
+            .accelerator_engine_registry
+            .get_accelerator_engine(acceleration.engine)
+            .await
+        else {
+            return Ok(false);
+        };
+        let Err(source) = accelerator.validate_init(ds.as_ref()).await else {
+            return Ok(true);
+        };
+        let err = Error::AcceleratorInitializationFailed {
+            name: acceleration.engine.to_string(),
+            source,
+        };
+        self.status.update_dataset(
+            &ds.name,
+            status::ComponentStatus::error_with_message(err.to_string()),
+        );
+        metrics::datasets::LOAD_ERROR.add(1, &[]);
+        let spaced_tracer = Arc::clone(&self.spaced_tracer);
+        warn_spaced!(spaced_tracer, "{} {err}", ds.name.table());
+        Err(err)
+    }
+
+    /// Builds the connector of an edited `ds` before initializing its accelerator deletes
+    /// the files that its registered table reads, so an edit that cannot load leaves that
+    /// table whole. Returns the connector to load with, or `None` when it has to be built
+    /// again once the previous acceleration is gone.
+    async fn connector_before_recreate(
+        &self,
+        ds: &Arc<Dataset>,
+    ) -> Result<Option<Arc<dyn DataConnector>>> {
+        // A connector can start work of its own when it is built, so the accelerator
+        // accepts the edit first.
+        if !self.validate_recreate(ds).await? {
+            return Ok(None);
+        }
+        self.dataset_loads.attempting(&ds.name);
+        match self.connector_for_edit(ds).await {
+            Ok(connector) => Ok(connector),
+            Err(err) => {
+                let err = self.report_connector_failure(ds, err).await;
+                tracing::error!("Unable to update dataset {}: {err}", ds.name);
+                Err(err)
+            }
+        }
+    }
+
+    /// The connector to load an edited `ds` with, built while its previous table serves.
+    /// `None` when it can be built, but not kept:
+    /// - a sink takes its schema from the stored acceleration;
+    /// - a queue that delivers to Drasi continues where the one of the previous table
+    ///   stops;
+    /// - a `localpod` reader that waits for its first query waits again, and a connector
+    ///   it already holds would bind it to a parent that has not loaded.
+    async fn connector_for_edit(
+        &self,
+        ds: &Arc<Dataset>,
+    ) -> Result<Option<Arc<dyn DataConnector>>> {
+        if let Some(drasi) = ds.drasi.as_ref().filter(|drasi| is_drasi_forwarding(drasi)) {
+            crate::drasi::delivery_sink(ds, drasi).map_err(|source| {
+                Error::UnableToInitializeDataConnector {
+                    source: Box::new(source),
+                }
+            })?;
+            let mut without_delivery = Dataset::clone(ds);
+            without_delivery.drasi = None;
+            self.get_dataconnector_from_dataset(Arc::new(without_delivery))
+                .await?;
+            return Ok(None);
+        }
+        let connector = self.get_dataconnector_from_dataset(Arc::clone(ds)).await?;
+        let rebuilt = runtime_acceleration::acceleration::is_sink_connector(ds.source())
+            || (localpod_parent(ds).is_some() && self.df.awaits_initialization(&ds.name).await);
+        Ok((!rebuilt).then_some(connector))
+    }
+
+    /// [`Self::initialize_datasets_accelerators`] for an edited `ds` whose previous table
+    /// serves. Deletes nothing that table reads unless `ds` can be loaded.
+    async fn initialize_edited_accelerator(
+        &self,
+        ds: &Arc<Dataset>,
+    ) -> HashMap<TableReference, Result<AcceleratorBootstrap>> {
+        let connector = match self.connector_before_recreate(ds).await {
+            Ok(connector) => connector,
+            Err(err) => return HashMap::from([(ds.name.clone(), Err(err))]),
+        };
+        let results = self
+            .initialize_datasets_accelerators(std::slice::from_ref(ds))
+            .await;
+        if let Some(connector) = connector
+            && let Some(Ok(bootstrap)) = results.get(&ds.name)
+        {
+            bootstrap.keep_connector(connector);
+        }
+        results
     }
 
     /// Reports a dataset's connector construction failure and returns the error to
@@ -871,10 +1012,15 @@ impl Runtime {
     /// `try_load_dataset_once` and the hot-reload path in `update_dataset` --
     /// propagate it without reporting it again, so one failure is counted once and
     /// writes one status. See #12365.
-    fn report_connector_failure(&self, ds: &Dataset, err: Error) -> Error {
+    async fn report_connector_failure(&self, ds: &Dataset, err: Error) -> Error {
         let spaced_tracer = Arc::clone(&self.spaced_tracer);
         let ds_name = &ds.name;
-        let message = load_failure_status(ds, &err.to_string());
+        // A table that loaded before goes on serving.
+        let message = if self.df.serves_loaded_dataset(ds_name).await {
+            err.to_string()
+        } else {
+            load_failure_status(ds, &err.to_string())
+        };
         let permanent = is_permanent_dataset_failure(&err);
         if permanent {
             self.refuse_dataset(ds, message);
@@ -1113,6 +1259,7 @@ impl Runtime {
         // resolver hook in `datafusion::create_logical_plan` will
         // trigger `ensure_ready` on first reference.
         if bootstrap_status.is_none()
+            && !bootstrap_status.has_connector()
             && self.is_deferral_eligible(&ds)
             && let Some(deferred_schema) = self.try_static_schema_for_dataset(&ds).await
         {
@@ -1170,7 +1317,7 @@ impl Runtime {
                 // unreported leaves nothing unreported (#12365). Its reporting is
                 // unconditional, including during teardown, so this path needs no
                 // `is_shutdown()` guard of its own to keep the count at one.
-                self.load_dataset_connector(Arc::clone(&ds)).await?
+                self.connector_for(&ds, &bootstrap_status).await?
             };
         tracing::debug!(dataset = %ds.name, duration_ms = connector_start.elapsed().as_millis(), "Dataset connector created");
 
@@ -2363,7 +2510,9 @@ impl Runtime {
         cause: CacheInvalidation,
         bootstrap: &AcceleratorBootstrap,
     ) -> bool {
-        let was_registered = self.df.table_exists(&ds_name);
+        // A dataset still waiting for its first query was never counted or monitored.
+        let was_registered =
+            self.df.table_exists(&ds_name) && !self.df.registers_placeholder(&ds_name).await;
         if was_registered && let Some(datasets_health_monitor) = &self.datasets_health_monitor {
             datasets_health_monitor
                 .deregister_dataset(&ds_name.to_string())
@@ -3082,20 +3231,18 @@ impl Runtime {
                 .await
                 .is_some();
 
-        match Arc::clone(&self)
-            .load_dataset_connector(Arc::clone(&ds))
-            .await
-        {
+        match Arc::clone(&self).connector_for(&ds, &bootstrap).await {
             Ok(connector) => {
                 // File accelerated datasets don't support hot reload. A hot reload keeps the
                 // registered table serving until its replacement has loaded, so a dataset with
                 // no registered table loads in place instead, and its views find it registered.
+                // So does one still waiting for its first query, whose placeholder has to go.
                 // A change of writer reopens the same committed state of an
                 // acceleration shared through one location, which the table it
                 // replaces has stopped writing: the replacement is built while
                 // that table keeps serving queries.
                 if !recreate
-                    && self.df.table_exists(&ds.name)
+                    && self.df.serves_loaded_dataset(&ds.name).await
                     && (cause == ReloadCause::WriterChanged
                         || Self::accelerated_dataset_supports_hot_reload(&ds, &*connector))
                 {
@@ -4250,7 +4397,50 @@ impl Runtime {
         // the edits before walking dependencies: a refused parent must not
         // recreate a child's `file_create` acceleration, and a refused child
         // may still have to follow a parent replaced by this same apply.
+        //
+        // An edit that recreates an acceleration in use is only checked here, and so is one
+        // of a dataset still waiting for its first query. The files are deleted in its turn
+        // below, just before its own replacement loads. A load that had not finished is
+        // replaced like an added dataset's, which unregisters the table.
+        let mut recreates = Vec::new();
+        let mut others = Vec::with_capacity(edits.len());
+        for ds in edits {
+            if !still_loading.contains(&ds.name)
+                && self.recreates_registered_acceleration(&ds).await
+            {
+                recreates.push(ds);
+            } else {
+                others.push(ds);
+            }
+        }
+        let edits = others;
         let mut init_results = self.initialize_datasets_accelerators(&edits).await;
+        let mut recreating = HashSet::with_capacity(recreates.len());
+        for ds in &recreates {
+            let previous = match self.dataset_loads.standing(&ds.name) {
+                Some(app) => self.standing_dataset(&app, &ds.name),
+                None => existing_datasets.get(&ds.name).map(Arc::clone),
+            };
+            let checked =
+                match preflight_dataset(ds, self.role(), &self.status, &self.spaced_tracer) {
+                    // A reader that is refused still follows its parent, so the walk below
+                    // has to know whether it is.
+                    Ok(()) if previous.is_some_and(|ds| localpod_parent(&ds).is_some()) => {
+                        init_results.extend(self.initialize_edited_accelerator(ds).await);
+                        continue;
+                    }
+                    Ok(()) => self.validate_recreate(ds).await,
+                    Err(err) => Err(err),
+                };
+            match checked {
+                Ok(_) => {
+                    recreating.insert(ds.name.clone());
+                }
+                Err(err) => {
+                    init_results.insert(ds.name.clone(), Err(err));
+                }
+            }
+        }
         let changed_embeddings = crate::init::embedding::changed_embeddings(current_app, new_app);
         let mut changed_datasets = Vec::new();
         let mut dependents = Vec::with_capacity(new_app.datasets.len());
@@ -4285,11 +4475,12 @@ impl Runtime {
                     .dataset_will_not_open(&name)
                     .await;
             }
+            let edited = init.is_some() || recreating.contains(&name);
             let (ds, edited) = if let Some(ds) = requested.get(&name)
                 && !refused
-                && (init.is_some() || standing.is_none())
+                && (edited || standing.is_none())
             {
-                (Arc::clone(ds), init.is_some())
+                (Arc::clone(ds), edited)
             } else {
                 if refused || (standing.is_none() && existing_datasets.contains_key(&name)) {
                     self.dataset_loads.stands(
@@ -4357,6 +4548,20 @@ impl Runtime {
             if parents.contains(&name) && self.df.table_exists(&ds.name) {
                 previous_tables
                     .insert(name.clone(), self.df.capture_table_instance(&ds.name).await);
+            }
+            if recreating.contains(&ds.name) {
+                init_results.extend(self.initialize_edited_accelerator(ds).await);
+                // The previous table stays, and so does what reads it.
+                if let Some(Err(err)) = init_results.get(&ds.name)
+                    && !retries_initialization(err)
+                {
+                    self.dataset_loads.stands(
+                        &ds.name,
+                        current_app,
+                        matches!(err, Error::PermanentDatasetFailure { .. }),
+                    );
+                    continue;
+                }
             }
             // A retained child needs its own bootstrap, never the refused
             // edit's. Wait for the parent's turn before initializing it:
@@ -9101,6 +9306,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
     #[derive(Debug, Default)]
     struct RecordingAccelerator {
         initialized: std::sync::atomic::AtomicBool,
+        /// Makes the next `validate_init` fail, and only that one.
+        fails_validation: std::sync::atomic::AtomicBool,
     }
 
     impl RecordingAccelerator {
@@ -9111,6 +9318,19 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
     #[async_trait::async_trait]
     impl data_accelerator_api::DataAccelerator for RecordingAccelerator {
+        async fn validate_init(
+            &self,
+            _source: &dyn AccelerationSource,
+        ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            if self
+                .fails_validation
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("the test accelerator refuses this once".into());
+            }
+            Ok(())
+        }
+
         async fn stored_replica_table(
             &self,
             _source: &dyn runtime_acceleration::AccelerationSource,
@@ -9569,6 +9789,105 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         fn parameters(&self) -> &'static [ParameterSpec] {
             &[]
         }
+    }
+
+    /// An edit of a serving `mode: file_create` dataset builds its connector once. A
+    /// second build could fail after `init` deleted what the serving table reads.
+    #[tokio::test]
+    async fn an_edit_that_recreates_the_acceleration_builds_one_connector() {
+        // Each build takes a permit for good, so only one can succeed.
+        struct OnceConnectorFactory(Arc<tokio::sync::Semaphore>);
+
+        impl DataConnectorFactory for OnceConnectorFactory {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn create<'a>(
+                &'a self,
+                _params: ConnectorParams,
+                _context: &'a dyn crate::dataconnector::ConnectorContext,
+            ) -> Pin<Box<dyn Future<Output = NewDataConnectorResult> + Send + 'a>> {
+                let permit = self.0.try_acquire();
+                Box::pin(async move {
+                    permit.map_err(Box::new)?.forget();
+                    Ok(Arc::new(SchemaOnlyConnector) as Arc<dyn DataConnector>)
+                })
+            }
+
+            fn prefix(&self) -> &'static str {
+                "built_once"
+            }
+
+            fn parameters(&self) -> &'static [ParameterSpec] {
+                &[]
+            }
+        }
+
+        let builds = Arc::new(tokio::sync::Semaphore::new(1));
+        register_connector_factory(
+            "built_once",
+            Arc::new(OnceConnectorFactory(Arc::clone(&builds))),
+        )
+        .await;
+        let (runtime, accelerator) = runtime_with_recording_accelerator().await;
+        let mut spec = spicepod::component::dataset::Dataset::new("built_once:any", "edited");
+        spec.acceleration = Some(spicepod::acceleration::Acceleration {
+            enabled: true,
+            engine: Some("cayenne".to_string()),
+            mode: Some(spicepod::acceleration::Mode::FileCreate),
+            ..Default::default()
+        });
+        let app = app::AppBuilder::new("one_connector_per_edit")
+            .with_dataset(spec.clone())
+            .build();
+        let ds = Arc::new(
+            DatasetBuilder::try_from(spec)
+                .expect("valid dataset builder")
+                .with_app(Arc::new(app))
+                .with_runtime(Arc::clone(&runtime))
+                .build()
+                .expect("valid runtime dataset"),
+        );
+        runtime
+            .df
+            .ctx
+            .register_table(ds.name.clone(), empty_table())
+            .expect("to register the serving table");
+
+        // Refused before the connector is built. Validated again, the accelerator would
+        // accept the edit.
+        accelerator
+            .fails_validation
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            runtime
+                .initialize_edited_accelerator(&ds)
+                .await
+                .remove(&ds.name)
+                .expect("a result for the edit")
+                .is_err()
+        );
+        assert!(!accelerator.was_initialized(), "nothing was deleted");
+        assert_eq!(builds.available_permits(), 1, "and no connector was built");
+
+        let bootstrap = runtime
+            .initialize_edited_accelerator(&ds)
+            .await
+            .remove(&ds.name)
+            .expect("a result for the edit")
+            .expect("the connector can be built, so the edit is accepted");
+        assert!(accelerator.was_initialized());
+        assert_eq!(builds.available_permits(), 0);
+
+        runtime
+            .connector_for(&ds, &bootstrap)
+            .await
+            .expect("the reload uses the connector that was built");
+        assert!(
+            runtime.connector_for(&ds, &bootstrap).await.is_err(),
+            "so a second build is what fails"
+        );
     }
 
     /// The reload marks the table again once the registration has been replaced.

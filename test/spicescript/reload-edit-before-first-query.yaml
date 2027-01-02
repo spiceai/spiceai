@@ -1,0 +1,115 @@
+name: reload-edit-before-first-query
+duration: 20s
+description: >
+  A dataset with declared column types and `ready_state: on_registration` is
+  registered without contacting its source, and loads at its first query. An
+  edit to a watched spicepod made before that query takes effect: the dataset
+  answers with the edited source's rows and can be refreshed. An edit its
+  connector refuses leaves it with its previous definition, and correcting
+  that edit applies it, without a restart.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: reload-edit-before-first-query
+  runtime: { caching: { sql_results: { enabled: false } } }
+  datasets:
+    - &edited
+      from: 'file://${sources.lake.path}/a.csv'
+      name: edited
+      ready_state: on_registration
+      params: { file_format: csv }
+      columns: [{ name: id, type: bigint }, { name: v, type: varchar }]
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+    - <<: *edited
+      name: refused
+    - <<: *edited
+      name: corrected
+    - <<: *edited
+      name: untouched
+    - &reader
+      <<: *edited
+      name: reader
+
+variants:
+  memory: cayenne-memory
+  file: cayenne-file
+  file_create: { datasets: { '*': { acceleration: { mode: file_create } } } }
+  not_accelerated: { datasets: { '*': { acceleration: null } } }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      lake: |
+        a.csv: "id,v\n1,a1\n2,a2\n"
+        b.csv: "id,v\n10,b10\n20,b20\n30,b30\n"
+  - start: {}
+  # None of them has contacted its source.
+  - assert-log: { count: { 'Registering dataset as deferred': 5 } }
+
+  # The file connector refuses an `unsupported_type_action`.
+  - edit-spicepod:
+      datasets:
+        edited: { from: 'file://${sources.lake.path}/b.csv' }
+        refused: { from: 'file://${sources.lake.path}/b.csv', unsupported_type_action: ignore }
+        corrected: { unsupported_type_action: ignore, params: { csv_has_header: 'true' } }
+  - assert-log: { count: { 'Unable to update dataset (refused|corrected): .*Unsupported type action is not enabled for the file Data Connector': 2 } }
+    eventually: 30s
+  - query: SELECT id, v FROM edited ORDER BY id
+    expect: { rows: [['10', b10], ['20', b20], ['30', b30]] }
+    eventually: 30s
+  - query: SELECT id, v FROM refused ORDER BY id
+    expect: { rows: [['1', a1], ['2', a2]] }
+  - assert-status: { dataset: refused, status: Ready }
+    eventually: 30s
+
+  # Both loaded datasets refresh from the source of their own definition.
+  - source-exec:
+      lake: |
+        a.csv: "id,v\n1,a1\n3,a3\n"
+        b.csv: "id,v\n10,b10\n40,b40\n"
+  - refresh: edited
+    except: not_accelerated
+  - refresh: refused
+    except: not_accelerated
+  - query: SELECT id, v FROM edited ORDER BY id
+    expect: { rows: [['10', b10], ['40', b40]] }
+  - query: SELECT id, v FROM refused ORDER BY id
+    expect: { rows: [['1', a1], ['3', a3]] }
+
+  - edit-spicepod:
+      datasets:
+        corrected: { from: 'file://${sources.lake.path}/b.csv', unsupported_type_action: null }
+  - query: SELECT id, v FROM corrected ORDER BY id
+    expect: { rows: [['10', b10], ['40', b40]] }
+    eventually: 30s
+
+  # A dataset no edit named still loads at its first query.
+  - query: SELECT id, v FROM untouched ORDER BY id
+    expect: { rows: [['1', a1], ['3', a3]] }
+  # `reader` still waits for its first query. A reload of a loaded `mode: memory` dataset counts
+  # it once more, so only the file modes have an exact count.
+  - wait-metric: { name: dataset_active_count, labels: { engine: cayenne }, above: 3, timeout: 20s }
+    only: [file, file_create]
+  - wait-metric: { name: dataset_active_count, labels: { engine: cayenne }, below: 5, timeout: 20s }
+    only: [file, file_create]
+
+  # It becomes a reader of a dataset that the same edit adds, which waits for its first query too.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - <<: *edited
+            name: parent
+          - <<: *reader
+            from: localpod:parent
+  - query: SELECT id, v FROM parent ORDER BY id
+    expect: { rows: [['1', a1], ['3', a3]] }
+    eventually: 30s
+  - query: SELECT id, v FROM reader ORDER BY id
+    expect: { rows: [['1', a1], ['3', a3]] }
+    eventually: 30s
