@@ -24,7 +24,10 @@ use spicepod::component::tool::Tool;
 use crate::catalog::SpiceToolCatalog;
 use crate::factory::ToolCatalogFactory;
 
-use super::{MCPConfig, MCPType, McpCallTimeout, access::McpToolAccess, catalog::McpToolCatalog};
+use super::{
+    MCPConfig, MCPType, McpCallTimeout, McpToolFilter, access::McpToolAccess,
+    catalog::McpToolCatalog,
+};
 
 pub struct McpCatalogFactory {}
 
@@ -51,12 +54,14 @@ impl ToolCatalogFactory for McpCatalogFactory {
             &params_with_secrets,
             &env,
         )?;
+        let filter = McpToolFilter::from_params(&params_with_secrets)?;
         let call_timeout = McpCallTimeout::from_params(&params_with_secrets)?;
 
         let access =
             McpToolAccess::from_spicepod(component.access.as_ref(), &component.read_only_tools);
         let ctlg = McpToolCatalog::try_new(
             cfg,
+            filter,
             call_timeout,
             component.name.as_str(),
             component.description.clone(),
