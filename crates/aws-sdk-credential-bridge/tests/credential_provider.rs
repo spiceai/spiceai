@@ -23,10 +23,20 @@ use aws_sdk_credential_bridge::{S3CredentialProvider, get_or_init_sdk_config};
 use iceberg::io::AwsCredentialLoad;
 use object_store::CredentialProvider;
 use std::io::Write;
+use std::sync::LazyLock;
 use tempfile::{NamedTempFile, TempDir};
+
+// Read before `setup` points the variable at its own Cognito token file.
+static WEB_IDENTITY_TOKEN_FILE_PROVIDED: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var_os("AWS_WEB_IDENTITY_TOKEN_FILE").is_some_and(|path| !path.is_empty())
+});
 
 #[expect(clippy::expect_used)]
 async fn setup(file: &mut NamedTempFile) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if *WEB_IDENTITY_TOKEN_FILE_PROVIDED {
+        return Ok(());
+    }
+
     let client_id = std::env::var("AWS_S3_CLIENT_ID").expect("AWS_S3_CLIENT_ID must be set");
     let identity_pool_id =
         std::env::var("AWS_S3_IDENTITY_POOL_ID").expect("AWS_S3_IDENTITY_POOL_ID must be set");
@@ -170,6 +180,7 @@ async fn aws_sdk_config_allows_unauthenticated_access() {
         "AWS_SHARED_CREDENTIALS_FILE",
         "AWS_CONFIG_FILE",
         "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ROLE_ARN",
         "AWS_EC2_METADATA_DISABLED",
     ];
 

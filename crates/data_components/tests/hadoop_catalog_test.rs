@@ -25,7 +25,9 @@ use arrow_array::RecordBatch;
 use ctor::{ctor, dtor};
 use data_components::iceberg::catalog::hadoop::{HadoopCatalog, HadoopCatalogBuilder};
 use futures::TryStreamExt;
-use iceberg::io::{S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_REGION, S3_SECRET_ACCESS_KEY};
+use iceberg::io::{
+    S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_REGION, S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN,
+};
 use iceberg::{Catalog, NamespaceIdent};
 #[cfg(feature = "test_hadoop_catalog_docker")]
 use iceberg_test_utils::docker::DockerCompose;
@@ -62,13 +64,20 @@ fn get_s3a_hadoop_catalog() -> HadoopCatalogBuilder {
 
     let access_key = std::env::var("MINIO_ACCESS_KEY_ID").unwrap_or("admin".to_string());
     let secret_key = std::env::var("MINIO_SECRET_ACCESS_KEY").unwrap_or("password".to_string());
+    let session_token = std::env::var("MINIO_SESSION_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
 
-    HadoopCatalogBuilder::default()
+    let builder = HadoopCatalogBuilder::default()
         .with_warehouse_root("s3a://hadoop/")
         .set_property(S3_REGION, "us-east-1")
         .set_property(S3_ENDPOINT, minio_endpoint)
         .set_property(S3_ACCESS_KEY_ID, access_key)
-        .set_property(S3_SECRET_ACCESS_KEY, secret_key)
+        .set_property(S3_SECRET_ACCESS_KEY, secret_key);
+    match session_token {
+        Some(token) => builder.set_property(S3_SESSION_TOKEN, token),
+        None => builder,
+    }
 }
 
 #[cfg(feature = "test_hadoop_catalog_docker")]

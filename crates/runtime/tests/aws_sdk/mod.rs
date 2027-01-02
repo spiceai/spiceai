@@ -102,11 +102,16 @@ fn ensure_aws_profile() {
 region = us-east-1
 output = json
 ";
+    let session_token_line = std::env::var("AWS_DATABRICKS_DELTA_SESSION_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+        .map(|token| format!("aws_session_token = {token}\n"))
+        .unwrap_or_default();
     let credentials_content = format!(
         "[default]
 aws_access_key_id = {access_key_id}
 aws_secret_access_key = {secret_access_key}
-"
+{session_token_line}"
     );
 
     // Create the .aws directory if it doesn't exist
