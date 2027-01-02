@@ -71,6 +71,7 @@ use crate::metadata::RecordedFileStatistics;
 use crate::provider::delete::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
 use crate::provider::file_pruning::{build_listing_pruning_predicate, should_prune_statistics};
 use crate::provider::on_conflict::PkDeletionSnapshot;
+use crate::provider::scan::ReadDeadline;
 
 /// Where a test holds every native text query: after it captured its scan
 /// view, before it reads the manifest rows and index runs for that view. See
@@ -501,7 +502,9 @@ impl NativeTextQuery {
         live
     }
 
-    /// The scan view and what a search reads under it: the live files and the index runs.
+    /// The scan view and what a search reads under it: the live files and the index runs,
+    /// as the view captured them. Every object of the view is read through the returned
+    /// [`DataFiles::store`], which starts no read past the view's read deadline.
     async fn prepare(&self, state: &dyn Session) -> Result<Prepared> {
         let table = &self.table;
         if table
@@ -515,23 +518,57 @@ impl NativeTextQuery {
             ));
         }
         let store_config = table.require_object_store().map_err(external)?;
-        let store = &store_config.store;
-        let mut data = DataFiles {
-            held: None,
-            format: Arc::clone(&table.snapshot_format),
-            runtime_env: Arc::clone(state.runtime_env()),
-            store: Arc::clone(store),
-            url: ListingTableUrl::parse(store_config.url.as_str())?.object_store(),
-        };
+        let url = ListingTableUrl::parse(store_config.url.as_str())?.object_store();
+        // The view pins the files it captured until it is dropped, after the
+        // hits are read back.
         let input = table.query_input(state, &[]).await?;
         let view = input.scan_view;
+        let read_deadline = input.read_deadline;
         table.text_query_gate.pass().await;
-        let (mut live, runs) = self.live_files(state, &view, store).await?;
-        let root = table
+        let guard = &view.raw.scan_guard;
+        let store = match &read_deadline {
+            Some(deadline) if deadline.passed_for(guard) => return Err(deadline.error()),
+            Some(deadline) => {
+                deadline.limit_store(Arc::clone(&store_config.store), Arc::clone(guard))
+            }
+            None => Arc::clone(&store_config.store),
+        };
+        let read = self.view_files(state, &view, &store).await;
+        let (mut live, mut runs) = within_deadline(read_deadline.as_ref(), &view, read)?;
+        let held =
+            held::HeldIndex::prepare(table, input.held, Arc::clone(&store), &mut live, &mut runs)
+                .await?;
+        let data = DataFiles {
+            held,
+            format: Arc::clone(&table.snapshot_format),
+            runtime_env: Arc::clone(state.runtime_env()),
+            store,
+            url,
+        };
+        Ok(Prepared {
+            data,
+            live,
+            runs,
+            view,
+            read_deadline,
+        })
+    }
+
+    /// The live files and index runs of `view`, from the files, runs and row counts it
+    /// captured, every object read through `store`.
+    async fn view_files(
+        &self,
+        state: &dyn Session,
+        view: &super::ScanView,
+        store: &Arc<dyn ObjectStore>,
+    ) -> Result<(BTreeMap<String, LiveFile>, Vec<RunObject>)> {
+        let (live, runs) = self.live_files(state, view, store).await?;
+        let root = self
+            .table
             .data_files_prefix(&view.raw.current_snapshot_id)
             .map_err(external)?
             .ok_or_else(|| invalid("Native text search needs object-native file storage"))?;
-        let mut runs: Vec<_> = runs
+        let runs = runs
             .into_iter()
             .filter(|run| run.index_key == self.index_key)
             .map(|run| RunObject {
@@ -539,15 +576,7 @@ impl NativeTextQuery {
                 size_bytes: run.size_bytes,
             })
             .collect();
-        data.held =
-            held::HeldIndex::prepare(table, input.held, Arc::clone(store), &mut live, &mut runs)
-                .await?;
-        Ok(Prepared {
-            data,
-            live,
-            runs,
-            view,
-        })
+        Ok((live, runs))
     }
 
     /// `text_search`: the best hits by score, read back in score order.
@@ -561,16 +590,31 @@ impl NativeTextQuery {
             live,
             runs,
             view,
+            read_deadline,
         } = self.prepare(state).await?;
+        let batches = self.search_live(&data, &live, &runs, projection).await;
+        let batches = within_deadline(read_deadline.as_ref(), &view, batches);
+        drop(view);
+        batches
+    }
+
+    /// The `text_search` output rows over `live` and `runs`.
+    async fn search_live(
+        &self,
+        data: &DataFiles,
+        live: &BTreeMap<String, LiveFile>,
+        runs: &[RunObject],
+        projection: Option<&[usize]>,
+    ) -> Result<Vec<RecordBatch>> {
         let table = &self.table;
         let store = data.index_store();
         // Every live file feeds the BM25 statistics.
-        let visibility = visibility(&live);
+        let visibility = visibility(live);
         let run_headers = table.context.full_text_index().run_headers();
         let total_field_bytes = live_field_bytes(
             store,
             run_headers,
-            &runs,
+            runs,
             &visibility,
             &self.config.text_search,
         )
@@ -579,7 +623,7 @@ impl NativeTextQuery {
         let found = search(
             store,
             run_headers,
-            &runs,
+            runs,
             &Snapshot {
                 files: &visibility,
                 total_field_bytes,
@@ -598,9 +642,7 @@ impl NativeTextQuery {
             hits = hits.len(),
             "Executed native Cayenne full-text search"
         );
-        let batches = self.hydrate(&data, &live, &hits, projection).await?;
-        drop(view);
-        Ok(batches)
+        self.hydrate(data, live, &hits, projection).await
     }
 
     /// `text_match` as a lazy plan over the files that `filters` do not rule out by their
@@ -617,6 +659,7 @@ impl NativeTextQuery {
             live,
             runs,
             view,
+            read_deadline,
         } = self.prepare(state).await?;
         let live = self.prune_files(state, live, filters);
         let table_schema = self.table.table_schema();
@@ -639,7 +682,7 @@ impl NativeTextQuery {
         let request = self.query.request(&self.text, &self.column);
         let plan = {
             let visibility = visibility(&live);
-            plan_matches(
+            let plan = plan_matches(
                 data.index_store(),
                 self.table.context.full_text_index().run_headers(),
                 &runs,
@@ -652,7 +695,8 @@ impl NativeTextQuery {
                 &self.config.text_search,
             )
             .await
-            .map_err(external)?
+            .map_err(external);
+            within_deadline(read_deadline.as_ref(), &view, plan)?
         };
         let files: Arc<[String]> = plan.as_ref().map_or_else(Arc::default, |plan| {
             plan.files().map(str::to_owned).collect()
@@ -668,7 +712,8 @@ impl NativeTextQuery {
             table_schema,
             live,
             runs,
-            _view: view,
+            view,
+            read_deadline,
             predicate,
             partitions,
             limit,
@@ -771,6 +816,22 @@ struct Prepared {
     live: BTreeMap<String, LiveFile>,
     runs: Vec<RunObject>,
     view: Arc<super::ScanView>,
+    read_deadline: Option<ReadDeadline>,
+}
+
+/// `result`, or the read deadline's error when it failed after `view`'s deadline passed, as a
+/// scan reports it.
+fn within_deadline<T>(
+    deadline: Option<&ReadDeadline>,
+    view: &super::ScanView,
+    result: Result<T>,
+) -> Result<T> {
+    match (result, deadline) {
+        (Err(_), Some(deadline)) if deadline.passed_for(&view.raw.scan_guard) => {
+            Err(deadline.error())
+        }
+        (result, _) => result,
+    }
 }
 
 /// Each live file's physical rows and deleted rows, as the search snapshot takes them.
@@ -1288,7 +1349,9 @@ struct MatchInputs {
     live: BTreeMap<String, LiveFile>,
     runs: Vec<RunObject>,
     /// Pins the files of `live` until the plan is dropped.
-    _view: Arc<super::ScanView>,
+    view: Arc<super::ScanView>,
+    /// The read deadline of `view`'s files; `data` reads through a store that enforces it.
+    read_deadline: Option<ReadDeadline>,
     /// The scan's `Exact` filters, on `table_schema`.
     predicate: Option<Arc<dyn PhysicalExpr>>,
     /// Partition `p` reads files `p`, `p + partitions`, ... of the exec's file order.
@@ -1573,7 +1636,11 @@ impl ExecutionPlan for NativeMatchExec {
         let keep = self.keep_check();
         let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
         let tx = builder.tx();
-        builder.spawn(async move { match_partition(inputs, files, keep, schema, check, tx).await });
+        builder.spawn(async move {
+            let matched =
+                match_partition(Arc::clone(&inputs), files, keep, schema, check, tx).await;
+            within_deadline(inputs.read_deadline.as_ref(), &inputs.view, matched)
+        });
         Ok(builder.build())
     }
 }

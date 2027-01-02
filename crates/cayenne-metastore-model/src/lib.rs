@@ -49,6 +49,7 @@ mod staged_files;
 mod staged_stamps;
 mod standby;
 mod state_rules;
+mod text_search_reads;
 mod transactions;
 mod unknown_outcome;
 mod window;
@@ -4708,6 +4709,32 @@ fn additional_runs() -> Vec<Run> {
             failure,
         });
     }
+    // A native text search over a scan view: the runs it reads with its
+    // files, and its read deadline.
+    for (name, failure) in [
+        ("text-search-reads", ""),
+        (
+            "text-search-reads-runs-at-read",
+            "every file a text search reads has a run in its view",
+        ),
+        (
+            "text-search-reads-no-deadline",
+            "a text search reads only objects that exist",
+        ),
+        (
+            "text-search-reads-confirm-ignores-runs",
+            "a text search reads only objects that exist",
+        ),
+    ] {
+        runs.push(Run {
+            name,
+            family: "text-search-reads",
+            mode: name,
+            bound: 0,
+            seed: None,
+            failure,
+        });
+    }
     runs
 }
 
@@ -5133,6 +5160,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             | "reads"
             | "data-files"
             | "unknown-outcome"
+            | "text-search-reads"
             | "held-update"
     ) && run.failure.is_empty()
         && *expectation == Expectation::Sometimes;
@@ -5605,6 +5633,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "reads" => v.visit(reads::Protocol::new(r.mode, r.bound), r, None),
         "data-files" => v.visit(data_files::Protocol::new(r.mode, r.bound), r, None),
         "index-runs" => v.visit(index_runs::Protocol::new(r.mode), r, None),
+        "text-search-reads" => v.visit(text_search_reads::Protocol::new(r.mode), r, None),
         "action-compatibility" => v.visit(action_compatibility::Protocol::new(r.mode), r, None),
         "checkpoint-packs" => v.visit(checkpoint_packs::Protocol::new(r.mode), r, None),
         "retention" if r.mode.contains("deadline") => {
@@ -5987,7 +6016,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 23] = [
+    const TEXT_ONLY: [&str; 24] = [
         "held-update",
         "action-compatibility",
         "checkpoint-packs",
@@ -6010,6 +6039,7 @@ mod explorer_tests {
         "rewrite-statistics",
         "schema",
         "state-rules",
+        "text-search-reads",
         "unknown-outcome",
     ];
 
@@ -6112,7 +6142,7 @@ mod explorer_tests {
         assert!(render.families.contains("ingest-log"));
         assert!(render.families.contains("ingest-update"));
         assert!(render.families.contains("held-update"));
-        assert_eq!(render.families.len(), 51, "{:?}", render.families);
+        assert_eq!(render.families.len(), 52, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

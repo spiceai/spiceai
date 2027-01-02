@@ -4450,7 +4450,8 @@ pub struct CayenneTableProvider {
     /// before its counters are. Consumed on first fire.
     #[cfg(test)]
     test_followed_inline_entries_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
-    /// Test-only seam after selecting a scan view, before building its file plan.
+    /// Test-only seam after selecting a scan view, before building its file plan
+    /// or, for a native text search, before reading anything.
     /// Consumed on first fire, outside the listing fence.
     #[cfg(test)]
     pub(crate) test_post_scan_view_selection_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
@@ -51905,6 +51906,16 @@ impl CayenneTableProvider {
         self.reload_from_catalog().await.map(|_| ())
     }
 
+    /// A read deadline counted from now when `limited`, else none.
+    fn read_deadline_if(&self, limited: bool) -> Option<crate::provider::scan::ReadDeadline> {
+        limited.then(|| {
+            crate::provider::scan::ReadDeadline::new(
+                crate::metastore_layout::data_file_retention(),
+                Arc::from(self.table_metadata.table_name.as_str()),
+            )
+        })
+    }
+
     /// Whether this table serves writes made elsewhere: its data is in an
     /// object-native location and it may not write it (a replica, a table
     /// whose instance stopped writing the dataset since it opened, or one that
@@ -71218,12 +71229,7 @@ impl CayenneTableProvider {
         // are reused until a write replaces them, and its sweep is its own.
         // Decided for this scan alone: the view may be cached across a change
         // of role, and a scan planned earlier keeps the deadline it got.
-        let read_deadline = (follows || overtaken).then(|| {
-            crate::provider::scan::ReadDeadline::new(
-                crate::metastore_layout::data_file_retention(),
-                Arc::from(self.table_metadata.table_name.as_str()),
-            )
-        });
+        let read_deadline = self.read_deadline_if(follows || overtaken);
         let held = match held {
             // A receiver can lose its lease after admitting an export.
             // Until the followed version covers it, it is still readable here.
@@ -124032,6 +124038,7 @@ mod tests {
     mod inline_backlog_drain;
     mod inline_json_keys;
     mod layered_upsert_state;
+    mod native_text_read_contract;
     mod ndv_publish;
     mod object_native_append_during_compaction;
     mod object_native_follow_during_capture;
