@@ -3101,6 +3101,47 @@ cp "$EXPECTED_KEY" "$4"
             self.assertIn("SHA-256 mismatch for spiced", result.stdout)
             self.assertEqual((root / "build/spiced").read_bytes(), data)
 
+    def test_the_merge_queue_reaper_starts_with_every_merge_group(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        reaper = yaml.safe_load((workflows / "merge_queue_reaper.yml").read_text())
+        # Exactly this: a `branches` filter would match the merge group's own branch.
+        started_by = reaper[True]["workflow_run"]
+        self.assertEqual(started_by, {"workflows": ["Workflow Environment Check"], "types": ["requested"]})
+        # And a schedule, for what no new batch announces.
+        self.assertEqual(reaper[True]["schedule"], [{"cron": "7,17,27,37,47,57 * * * *"}])
+        # The workflow it names starts for every merge group of trunk and of the release branches,
+        # whatever the group changes.
+        [watched] = [w for w in (yaml.safe_load(f.read_text()) for f in sorted(workflows.glob("*.yml")))
+                     if w.get("name") == started_by["workflows"][0]]
+        merge_group = watched[True]["merge_group"] or {}
+        self.assertEqual(set(merge_group) - {"branches", "types"}, set(), merge_group)
+        bases = {"trunk", "release-*", "release/*"}
+        self.assertEqual(bases - set(merge_group.get("branches", bases)), set())
+        self.assertEqual(merge_group.get("types", ["checks_requested"]), ["checks_requested"])
+        for job in watched["jobs"].values():
+            self.assertNotIn("merge_group", str(job.get("if", "")), job.get("name"))
+        # Only a merge group's run starts a pass, passes share one group, and nothing cancels one.
+        reap = reaper["jobs"]["reap"]
+        self.assertEqual(
+            " ".join(reap["if"].split()),
+            "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || "
+            "(github.event_name == 'workflow_run' && github.event.workflow_run.event == 'merge_group')",
+        )
+        self.assertEqual(reaper["concurrency"], {
+            "group": "${{ github.workflow }}-${{ (github.event_name == 'schedule' "
+                     "|| (github.event_name == 'workflow_dispatch' && !inputs.dry_run) "
+                     "|| github.event.workflow_run.event == 'merge_group') && 'pass' "
+                     "|| format('{0}-{1}', github.event_name, github.ref_name) }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request' || github.event_name == 'push' }}",
+        })
+        self.assertEqual(reap["permissions"], {"actions": "write", "contents": "read", "pull-requests": "read"})
+        self.assertEqual(reap["environment"], "secret-free")
+        [step] = [step for step in reap["steps"] if "run" in step]
+        self.assertEqual(
+            step["run"].strip(), "python .github/scripts/reap_superseded_merge_queue_runs.py --wait ${DRY_RUN}"
+        )
+        self.assertEqual(step["env"]["DRY_RUN"], "${{ inputs.dry_run && '--dry-run' || '' }}")
+
     def test_merge_queue_binary_handoffs(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
         jobs = yaml.safe_load((workflows / "e2e_test_ci.yml").read_text())["jobs"]
