@@ -5872,6 +5872,10 @@ pub enum IndexPersistence {
     Disabled,
     #[default]
     Enabled,
+    /// Enabled, with runs paged out: only a directory of their pages stays in
+    /// memory. Applies to tables on a local disk outside the object-native
+    /// location.
+    Paged(super::lookup_index::IndexPaging),
 }
 
 /// Whether a table in the object-native location carries a small deletion
@@ -19079,7 +19083,7 @@ impl CayenneTableProvider {
         if table_writes.is_read_only() {
             options.automatic_primary_key_index = PrimaryKeyIndex::Declared;
         }
-        let replica_view = if options.index_persistence == IndexPersistence::Enabled
+        let replica_view = if options.index_persistence != IndexPersistence::Disabled
             && !metadata.vortex_config.memory_mode
             && crate::metastore_layout::is_object_native_data_path(&metadata.path)
             && !table_writes.allows()
@@ -20181,8 +20185,12 @@ impl CayenneTableProvider {
         // deduplicates concurrent scans on it). The first scan therefore pays one
         // build; every subsequent scan of the same state hits `latest_complete`.
 
-        if index_persistence == IndexPersistence::Enabled {
-            provider.open_persisted_lookup_index().await;
+        if index_persistence != IndexPersistence::Disabled {
+            let paging = match index_persistence {
+                IndexPersistence::Paged(paging) => Some(paging),
+                IndexPersistence::Disabled | IndexPersistence::Enabled => None,
+            };
+            provider.open_persisted_lookup_index(paging).await;
         } else if provider.table_writes.allows()
             && let Ok(url) = ListingTableUrl::parse(Self::snapshot_dir_url(
                 provider.data_root(),
@@ -20201,7 +20209,7 @@ impl CayenneTableProvider {
     /// Loads the secondary index runs persisted beside the table, and persists
     /// every later change to them. Best-effort: the files no loaded run covers
     /// are indexed as usual.
-    async fn open_persisted_lookup_index(&self) {
+    async fn open_persisted_lookup_index(&self, paging: Option<super::lookup_index::IndexPaging>) {
         let Ok(url) = ListingTableUrl::parse(Self::snapshot_dir_url(
             self.data_root(),
             &self.table_metadata.table_id,
@@ -20220,6 +20228,13 @@ impl CayenneTableProvider {
             table_id: self.table_metadata.table_id.clone(),
             in_flight: Arc::clone(&self.uncommitted_files),
             writes: self.table_writes.clone(),
+            paging: paging.filter(|_| {
+                let shared = self
+                    .catalog
+                    .as_any()
+                    .is::<crate::metastore::object_native::ObjectNativeCatalog>();
+                url.scheme() == "file" && !shared
+            }),
         };
         let Some(state) = &self.lookup_index else {
             if !self.table_writes.allows() {
@@ -21601,6 +21616,21 @@ impl CayenneTableProvider {
             let commit_key = (lookup_runs == super::delta_encoding::LookupRunCommit::WithData)
                 .then_some(snapshot_id);
             state.finish_write(&observer, commit_key).await;
+            if state.settling_due() {
+                // A provider that was never registered has no weak handle.
+                let registered = self.weak_self.get().cloned();
+                let unregistered = registered.is_none().then(|| self.shared_handle());
+                state.settle_later(move || {
+                    let provider = (registered.as_ref())
+                        .and_then(std::sync::Weak::upgrade)
+                        .or_else(|| unregistered.clone());
+                    async move {
+                        if let Some(provider) = provider {
+                            provider.reconcile_lookup_index_now(true).await;
+                        }
+                    }
+                });
+            }
         }
 
         Ok((total_rows, writer_ops, stats_accumulator))
@@ -51366,29 +51396,39 @@ impl CayenneTableProvider {
             return;
         };
         let provider = self.shared_handle();
-        handle.spawn(async move {
-            let Some(state) = &provider.lookup_index else {
-                return;
-            };
-            let _fence = provider.listing_fence.read().await;
-            let snapshot_id = provider.get_current_snapshot_id();
-            let protected_map = provider.protected_snapshots.load_full();
-            let listed = match provider.capture_warm_files(&snapshot_id).await {
-                Ok(files) => provider
-                    .lookup_index_protected_files(&protected_map)
-                    .await
-                    .map(|protected| (files, protected)),
-                Err(error) => Err(error),
-            };
-            match listed {
-                Ok((files, (protected, protected_files))) => {
-                    reconcile_lookup_index(state, &snapshot_id, &files, protected, &protected_files);
-                }
-                Err(error) => {
-                    tracing::debug!(table = %provider.table_metadata.table_name, %error, "Secondary index runs were not reconciled after a snapshot change; the next scan does it");
-                }
+        handle.spawn(async move { provider.reconcile_lookup_index_now(false).await });
+    }
+
+    /// Reconciles the secondary index with the files a scan would read, or only
+    /// `settle`s the runs over them, which leaves those of writes that are not
+    /// visible yet as they are.
+    async fn reconcile_lookup_index_now(&self, settle: bool) {
+        let Some(state) = &self.lookup_index else {
+            return;
+        };
+        let _fence = self.listing_fence.read().await;
+        let snapshot_id = self.get_current_snapshot_id();
+        let protected_map = self.protected_snapshots.load_full();
+        let listed = match self.capture_warm_files(&snapshot_id).await {
+            Ok(files) => self
+                .lookup_index_protected_files(&protected_map)
+                .await
+                .map(|protected| (files, protected)),
+            Err(error) => Err(error),
+        };
+        match listed {
+            Ok((files, (_, protected_files))) if settle => {
+                let files = files.files.iter().map(|file| &file.object_meta);
+                let files = files.chain(&protected_files);
+                state.settle_visible(files.map(|file| file.location.as_ref()));
             }
-        });
+            Ok((files, (protected, protected_files))) => {
+                reconcile_lookup_index(state, &snapshot_id, &files, protected, &protected_files);
+            }
+            Err(error) => {
+                tracing::debug!(table = %self.table_metadata.table_name, %error, "Secondary index runs were not reconciled; the next scan does it");
+            }
+        }
     }
 
     /// Fire (and consume) the test-only post-keyset-capture hook, if one is
@@ -66630,7 +66670,7 @@ impl CayenneTableProvider {
             }
             let indexed_candidate_rows = explain
                 .candidate_rows
-                .filter(|_| !uncovered)
+                .filter(|_| explain.uncovered_files.is_none_or(|files| files == 0))
                 .and_then(|rows| usize::try_from(rows).ok());
             partitioned_file_lists = restricted_files;
             lookup_plan_provider = provider;
@@ -69294,7 +69334,7 @@ impl CayenneTableProvider {
             .into_iter()
             .chain(protected_files)
             .filter(|file| {
-                !view.covers(file.location.as_ref()) && seen.insert(file.location.clone())
+                !view.indexes(file.location.as_ref()) && seen.insert(file.location.clone())
             })
             .collect();
         Some((store, uncovered))
@@ -69343,7 +69383,7 @@ impl CayenneTableProvider {
     /// file to the file list the plan resolves. The outer `None` means the
     /// table declares no file-mode index; an indexed table always returns an
     /// explain decision.
-    fn resolve_lookup_index_selection(
+    async fn resolve_lookup_index_selection(
         &self,
         filters: &[Expr],
         pinned_index: Option<&Arc<super::lookup_index::LookupIndexView>>,
@@ -69354,13 +69394,25 @@ impl CayenneTableProvider {
         let index_state = self.lookup_index.as_ref()?;
         // An indexed table's scan always pins its published view.
         let pinned_index = pinned_index?;
-        let column_type = |column: &str| self.lookup_column_type(column);
-        let values_for = |column: &str| {
-            filters
-                .iter()
-                .find_map(|filter| bare_column_values_for(filter, column, column_type(column)))
+        let keys = {
+            let column_type = |column: &str| self.lookup_column_type(column);
+            let values_for = |column: &str| {
+                filters
+                    .iter()
+                    .find_map(|filter| bare_column_values_for(filter, column, column_type(column)))
+            };
+            index_state.pinned_keys(pinned_index, &values_for)
         };
-        let (selection, explain) = match index_state.probe(pinned_index, &values_for) {
+        let keys = match keys {
+            Ok(keys) => keys,
+            Err(explain) => return Some((None, *explain)),
+        };
+        let pages = if pinned_index.has_paged(keys.shape) {
+            Box::pin(index_state.probe_pages(pinned_index, keys.shape, &keys.encoded)).await
+        } else {
+            None
+        };
+        let (selection, explain) = match index_state.probe(pinned_index, &keys, pages.as_ref()) {
             super::lookup_index::LookupProbe::Selection(selection) => {
                 let explain = super::lookup_index::LookupIndexExplain::not_applicable(Some(
                     selection.shape().to_string(),
@@ -70363,8 +70415,9 @@ impl CayenneTableProvider {
         // Secondary index: candidate row addresses for an exact equality key
         // over indexed columns. `None` keeps the ordinary scan, which is what a
         // table without `indexes` and every other predicate shape resolve to.
-        let lookup_resolution =
-            self.resolve_lookup_index_selection(scan_filters, pinned_lookup_index.as_ref());
+        let lookup_resolution = self
+            .resolve_lookup_index_selection(scan_filters, pinned_lookup_index.as_ref())
+            .await;
 
         // A PK point lookup (e.g. `WHERE pk_col = K`), small IN / tight BETWEEN,
         // or an index-restricted file set is selective: each file that survives
