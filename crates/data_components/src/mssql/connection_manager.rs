@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -111,6 +112,40 @@ fn stalled(addr: &str, bound: Duration) -> TiberiusError {
             bound.as_secs(),
             as_one_line(addr)
         ),
+    }
+}
+
+/// A pooled connection.
+///
+/// A connection whose response was not read to its end would first read the rest of it for its next
+/// query, however long that takes, so the pool closes it instead of handing it out again.
+pub struct SqlServerConnection {
+    client: Client<Compat<TcpStream>>,
+    response_pending: bool,
+}
+
+impl SqlServerConnection {
+    /// Marks a response as being read, until [`Self::finish_response`].
+    pub(crate) fn start_response(&mut self) {
+        self.response_pending = true;
+    }
+
+    pub(crate) fn finish_response(&mut self) {
+        self.response_pending = false;
+    }
+}
+
+impl Deref for SqlServerConnection {
+    type Target = Client<Compat<TcpStream>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl DerefMut for SqlServerConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.client
     }
 }
 
@@ -221,15 +256,18 @@ impl ErrorSink<TiberiusError> for LogConnectionErrors {
 }
 
 /// Opens a TDS connection to the address `config` names.
-async fn connect_over_tcp(config: Config) -> Result<Client<Compat<TcpStream>>, TiberiusError> {
+async fn connect_over_tcp(config: Config) -> Result<SqlServerConnection, TiberiusError> {
     let tcp = TcpStream::connect(config.get_addr()).await?;
     tcp.set_nodelay(true)?;
-    Client::connect(config, tcp.compat_write()).await
+    Ok(SqlServerConnection {
+        client: Client::connect(config, tcp.compat_write()).await?,
+        response_pending: false,
+    })
 }
 
 #[async_trait]
 impl bb8::ManageConnection for SqlServerConnectionManager {
-    type Connection = Client<Compat<TcpStream>>;
+    type Connection = SqlServerConnection;
     type Error = tiberius::error::Error;
 
     fn connect(&self) -> impl Future<Output = Result<Self::Connection, Self::Error>> + Send {
@@ -241,13 +279,15 @@ impl bb8::ManageConnection for SqlServerConnectionManager {
         conn: &mut Self::Connection,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         Box::pin(async move {
+            conn.start_response();
             conn.simple_query("SELECT 1").await?.into_row().await?;
+            conn.finish_response();
             Ok(())
         })
     }
 
-    fn has_broken(&self, _: &mut Self::Connection) -> bool {
-        false
+    fn has_broken(&self, conn: &mut Self::Connection) -> bool {
+        conn.response_pending
     }
 }
 

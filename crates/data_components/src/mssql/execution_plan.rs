@@ -30,14 +30,13 @@ use datafusion::{
         execution_plan::{Boundedness, EmissionType},
         stream::RecordBatchStreamAdapter,
     },
-    sql::unparser::Unparser,
 };
 use futures::StreamExt;
 use snafu::ResultExt;
 
 use super::{
     connection_manager::SqlServerConnectionPool,
-    dialect::{MsSqlDialect, quote_identifier, quote_table_reference},
+    dialect::{filter_to_sql, quote_identifier, quote_table_reference},
     is_text_type,
 };
 
@@ -114,19 +113,13 @@ impl SqlServerExecPlan {
             None => String::new(),
         };
 
-        let dialect = MsSqlDialect::new();
-
         let where_expr = if self.filters.is_empty() {
             String::new()
         } else {
             let filter_expr = self
                 .filters
                 .iter()
-                .map(|f| {
-                    Unparser::new(&dialect)
-                        .expr_to_sql(f)
-                        .map(|e| format!("({e})"))
-                })
+                .map(|f| filter_to_sql(f).map(|sql| format!("({sql})")))
                 .collect::<DataFusionResult<Vec<String>>>()?
                 .join(" AND ");
             format!("WHERE {filter_expr}")
@@ -344,6 +337,8 @@ impl ExecutionPlan for SqlServerExecPlan {
     }
 }
 
+const ROWS_PER_BATCH: usize = 4_000;
+
 fn query_arrow(
     pool: Arc<SqlServerConnectionPool>,
     sql: String,
@@ -355,16 +350,17 @@ fn query_arrow(
 
     let stream = try_stream! {
         let mut conn = pool.get().await.boxed().context(ConnectionPoolSnafu).map_err(to_datafusion_err)?;
+        conn.start_response();
         let query_res = conn
             .simple_query(sql)
             .await
-            .boxed()
-            .context(ConnectionPoolSnafu)
+            .context(QuerySnafu)
             .map_err(to_datafusion_err)?
             .into_row_stream();
 
-        let mut chunked_stream = query_res.chunks(4_000).boxed();
+        let mut chunked_stream = query_res.chunks(ROWS_PER_BATCH).boxed();
 
+        let mut last_rows = None;
         while let Some(chunk) = chunked_stream.next().await {
             let rows = chunk
                 .into_iter()
@@ -372,6 +368,20 @@ fn query_arrow(
                 .context(QuerySnafu)
                 .map_err(to_datafusion_err)?;
 
+            // A chunk is only short at the end of the response.
+            if rows.len() < ROWS_PER_BATCH {
+                last_rows = Some(rows);
+                break;
+            }
+
+            yield rows_to_arrow(&rows, &schema)
+                .map_err(to_datafusion_err)?;
+        }
+        drop(chunked_stream);
+        // Before the last batch: a `LIMIT` that it completes does not read on.
+        conn.finish_response();
+
+        if let Some(rows) = last_rows {
             yield rows_to_arrow(&rows, &schema)
                 .map_err(to_datafusion_err)?;
         }

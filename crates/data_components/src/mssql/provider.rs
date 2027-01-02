@@ -126,6 +126,7 @@ impl MssqlCatalogProvider {
 
     async fn list_schemas(&self) -> Result<Vec<String>> {
         let mut conn = self.pool.get().await?;
+        conn.start_response();
 
         let mut stream = conn
             .simple_query(
@@ -145,6 +146,8 @@ impl MssqlCatalogProvider {
                 names.push(name.to_string());
             }
         }
+        drop(stream);
+        conn.finish_response();
 
         Ok(names)
     }
@@ -265,6 +268,7 @@ impl MssqlSchemaProvider {
              ORDER BY TABLE_NAME";
 
         let mut conn = self.pool.get().await?;
+        conn.start_response();
 
         let mut stream = conn
             .query(query, &[&self.schema_name.as_str()])
@@ -279,6 +283,8 @@ impl MssqlSchemaProvider {
                 names.push(name.to_string());
             }
         }
+        drop(stream);
+        conn.finish_response();
 
         Ok(names)
     }

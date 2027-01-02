@@ -132,7 +132,7 @@ pub(crate) fn rows_to_arrow(rows: &[Row], schema: &SchemaRef) -> super::Result<R
                     };
                     let v = row.get::<NaiveDateTime, usize>(i);
                     match v {
-                        Some(v) => builder.append_value(v.and_utc().timestamp_millis()),
+                        Some(v) => builder.append_value(datetime_to_millis(v)),
                         None => builder.append_null(),
                     }
                 }
@@ -283,9 +283,11 @@ pub(crate) fn rows_to_arrow(rows: &[Row], schema: &SchemaRef) -> super::Result<R
                     let v = row.get::<&str, usize>(i);
                     match v {
                         Some(v) => {
+                            // MS SQL returns space-padded chars to the length of the char.
+                            // Memory execution does not trim them in WHERE clauses, but MS SQL
+                            // does - trim incoming CHARs to replicate this behavior.
                             if matches!(mssql_type, ColumnType::BigChar | ColumnType::NChar) {
-                                builder.append_value(v.trim_end()); // MS SQL returns space-padded chars to the length of the char
-                            // memory execution does not trim space-padded chars in WHERE clauses, but MS SQL does - trim incoming CHARs to replicate this behavior
+                                builder.append_value(v.trim_end_matches(' '));
                             } else {
                                 builder.append_value(v);
                             }
@@ -311,6 +313,13 @@ pub(crate) fn rows_to_arrow(rows: &[Row], schema: &SchemaRef) -> super::Result<R
     let options = &RecordBatchOptions::new().with_row_count(Some(rows.len()));
     RecordBatch::try_new_with_options(Arc::clone(schema), columns, options)
         .map_err(|err| super::Error::FailedToBuildRecordBatch { source: err })
+}
+
+/// Milliseconds since epoch, rounded: SQL Server stores a `DATETIME` in 1/300 s and shows it
+/// as .000, .003 or .007, so 2/300 s is 7 ms, not 6.
+fn datetime_to_millis(v: NaiveDateTime) -> i64 {
+    let v = v.and_utc();
+    v.timestamp_millis() + i64::from(v.timestamp_subsec_nanos() % 1_000_000 >= 500_000)
 }
 
 /// Convert a [`NaiveDateTime`] (interpreted as UTC) to nanoseconds since epoch.
@@ -426,6 +435,24 @@ fn get_column_precision_and_scale(
 mod tests {
     use super::*;
     use chrono::{FixedOffset, NaiveDate, TimeZone};
+
+    #[test]
+    fn a_datetime_is_rounded_to_the_millisecond_sql_server_shows() {
+        // 1/300 s ticks as the driver decodes them, before and after 1970.
+        for (year, base) in [(1970, 0), (1969, -31_536_000_000_i64)] {
+            for (ticks, millis) in [(0_i64, 0), (1, 3), (2, 7), (299, 997), (300, 1000)] {
+                let v = NaiveDate::from_ymd_opt(year, 1, 1)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                    .expect("valid datetime")
+                    + chrono::Duration::nanoseconds(ticks * 1_000_000_000 / 300);
+                assert_eq!(
+                    datetime_to_millis(v),
+                    base + millis,
+                    "{ticks} ticks in {year}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_naive_datetime_to_nanos_in_range() {

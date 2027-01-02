@@ -1,8 +1,3 @@
-# Known failing: these filters are sent to SQL Server, which rejects them, so
-# the query fails instead of being answered by Spice's own evaluation. SQL
-# Server cannot compare `TEXT`, `NTEXT` or `XML` with a string, converts a
-# string compared with a `UNIQUEIDENTIFIER` to one, and accepts no number of
-# more than 128 digits (a float literal is sent without an exponent).
 name: mssql-filters
 duration: 40s
 description: >
