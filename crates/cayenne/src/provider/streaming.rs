@@ -612,10 +612,9 @@ mod tests {
             let ids = drain_ids(source.next_chunk(ChunkCap::ExactRows(250))).await;
             assert_eq!(ids, (start..start + 250).collect::<Vec<_>>());
         }
-        assert!(
-            drain_ids(source.next_chunk(ChunkCap::ExactRows(1)))
-                .await
-                .is_empty()
+        assert_eq!(
+            drain_ids(source.next_chunk(ChunkCap::ExactRows(1))).await,
+            Vec::<i64>::new()
         );
     }
 
