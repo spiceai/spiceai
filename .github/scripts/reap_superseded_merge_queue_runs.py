@@ -345,6 +345,7 @@ class Pass:
         self.dry_run = dry_run
         self.now = now
         self.sleep = sleep
+        self.attempts = 0
         self.cancelled = []
         self.left = []
         self.failures = []
@@ -355,7 +356,7 @@ class Pass:
             self._reap()
         except RequestsUsedUp as error:
             print(f"::warning::Stopped before the end of the pass: {error}. The next pass takes up the rest.")
-        if self.left and len(self.cancelled) >= self.max_cancellations:
+        if self.left and self.attempts >= self.max_cancellations:
             print(f"::warning::Stopped at the --max-cancellations limit of {self.max_cancellations}.")
         return self
 
@@ -406,7 +407,7 @@ class Pass:
         branch = branch_runs[0][0]["head_branch"]
         asked = {BRANCH_DELETED, BRANCH_REPLACED} & {why for _, why in branch_runs}
         head = None
-        if asked and len(self.cancelled) < self.max_cancellations:
+        if asked and self.attempts < self.max_cancellations:
             try:
                 head = self.api.branch_head(branch)
             except RequestsUsedUp:
@@ -415,7 +416,7 @@ class Pass:
                 self._fail(f"left the runs on {branch} alone: {error}")
                 return
         for run, why in branch_runs:
-            if len(self.cancelled) >= self.max_cancellations:
+            if self.attempts >= self.max_cancellations:
                 return
             if why != PULL_CLOSED:
                 why = branch_verdict(head, run)
@@ -427,6 +428,7 @@ class Pass:
 
     def _cancel(self, run, why):
         what = f"{describe(run)}: {why}"
+        self.attempts += 1
         if self.dry_run:
             print(f"would cancel {what}")
         else:
@@ -478,7 +480,7 @@ def main(argv=None):
         "--max-cancellations",
         type=int,
         default=DEFAULT_MAX_CANCELLATIONS,
-        help="stop after cancelling this many runs",
+        help="stop after asking to cancel this many runs",
     )
     parser.add_argument(
         "--wait",

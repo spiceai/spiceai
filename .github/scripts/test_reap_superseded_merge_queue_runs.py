@@ -435,6 +435,14 @@ class PassTests(unittest.TestCase):
         self.assertEqual((api.cancelled, ids(run for run, _ in done.left)), ([1, 2], [3, 4]))
         self.assertIn("::warning::Stopped at the --max-cancellations limit of 2.", self.stdout.getvalue())
 
+    def test_the_cap_counts_runs_that_were_not_cancelled(self):
+        api = QueueApi([make_run(run_id) for run_id in range(1, 6)], finished=[1], broken=[2])
+
+        done = api.reap(max_cancellations=3)
+
+        self.assertEqual([call for call in api.calls if call[0] == "cancel"], [("cancel", 1), ("cancel", 2), ("cancel", 3)])
+        self.assertEqual((api.cancelled, ids(run for run, _ in done.left)), ([3], [2, 4, 5]))
+
     def test_a_dry_run_cancels_nothing(self):
         api = QueueApi([make_run(1), make_run(2, minutes_old=1)])
 
