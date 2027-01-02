@@ -151,6 +151,24 @@ async fn decide(
     )))
 }
 
+/// The outcome of `txn`, aborting it once its deadline has passed with none
+/// recorded, which anyone may ([`decide`] keeps the first outcome).
+pub(super) async fn outcome_past_deadline(
+    store: &Arc<dyn ObjectStore>,
+    transactions: &Path,
+    txn: &str,
+) -> CatalogResult<Option<bool>> {
+    if let Some(outcome) = read_decision(store, transactions, txn).await? {
+        return Ok(Some(outcome));
+    }
+    match read_intent(store, transactions, txn).await? {
+        Some(intent) if intent.deadline_unix_millis < chrono::Utc::now().timestamp_millis() => {
+            decide(store, transactions, txn, false).await.map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Whether `txn`'s intent exists.
 async fn intent_exists(
     store: &Arc<dyn ObjectStore>,
@@ -451,14 +469,19 @@ impl ObjectNativeCatalog {
         for (domain, _) in &groups {
             reservations.push(HeldReservation::take(domain).await);
         }
+        let mut generations = Vec::with_capacity(groups.len());
+        for (domain, _) in &groups {
+            generations.push(domain.preparing_generation().await?);
+        }
         let txn = uuid::Uuid::now_v7().to_string();
         let deadline = tokio::time::Instant::now() + self.config.transaction_deadline;
         let intent = proto::Intent {
             participants: groups
                 .iter()
-                .map(|(domain, _)| proto::Participant {
+                .zip(&generations)
+                .map(|((domain, _), lease)| proto::Participant {
                     folder: domain.folder.clone(),
-                    lease: domain.opened.lease,
+                    lease: *lease,
                 })
                 .collect(),
             deadline_unix_millis: (chrono::Utc::now()
@@ -473,11 +496,9 @@ impl ObjectNativeCatalog {
             )
             .await
             .map_err(invalid)?;
-        let prepared = futures::future::join_all(
-            groups
-                .iter()
-                .map(|(domain, publications)| domain.prepare(&txn, publications)),
-        )
+        let prepared = futures::future::join_all(groups.iter().zip(&generations).map(
+            |((domain, publications), generation)| domain.prepare(&txn, *generation, publications),
+        ))
         .await;
         let all_prepared = prepared.iter().all(Result::is_ok);
         let mut prepare_error = None;
@@ -911,9 +932,11 @@ impl ObjectNativeCatalog {
     ) -> CatalogResult<Vec<String>> {
         let domain = self.for_table(table_id);
         let _reservation = domain.inner.reserve().await;
+        let generation = domain.preparing_generation().await?;
         domain
             .prepare(
                 txn,
+                generation,
                 &[crate::catalog::CatalogPublication {
                     table_id,
                     snapshot_id: txn,
@@ -1066,7 +1089,7 @@ impl ObjectNativeCatalog {
             .map_err(invalid)?
             .unwrap_or(0);
         let generation = stored + 1;
-        domain.take_over_at(generation).await?;
+        domain.take_over_at(generation, false).await?;
         domain.data_writes.set(true);
         Ok(generation)
     }

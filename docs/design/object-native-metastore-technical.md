@@ -381,6 +381,11 @@ a **new attempt** has a fresh id and may carry re-planned bytes.
   *Consistency* in the direction document). Model:
   `unknown-outcome-wait-2-exhaust`; resuming without moving the head lets a
   copy still in flight land afterwards: `unknown-outcome-no-fence-2-exhaust`.
+  The head that shows the attempt accepted may already be a later writer's. The
+  commit then stands and is acknowledged, and the log follows what committed as
+  a replica before it answers a query, since asking the store whether that head changed would not
+  show the commits after the attempt. Model: `standby-reads-lost-response`, and
+  its control `standby-reads-lost-response-unchecked`.
 - **Evidence expires at the horizon.** Checkpoints keep each accepted attempt
   id with the store time of the batch that first carried it, and drop ids
   older than the evidence horizon, which bounds their size. Past it, resolution
@@ -518,6 +523,41 @@ source follows three rules:
 - *replay after takeover:* PostgreSQL resumes from the committed position; SQS
   redelivers undeleted messages, so the new holder skips files the log already
   records.
+
+A replica keeps answering while it takes a dataset over: it opens the log as
+its writer beside the state it serves, and installs that writer in a second
+step. So does a dataset already taken over when another one on its consumer could
+not be, and every one is taken over again: it answers as a replica in between,
+by confirming the head. An attempt that waits for the store to open the log, or
+fails to, therefore holds up no query that the store can answer. Queries do wait
+for a takeover in two cases: a log with a change of its own to settle, one
+buffered or one whose outcome is unknown, and an instance that takes back every
+dataset of a consumer it already writes, as after a lapse, so that changes to
+them wait too instead of being refused. Opening the log includes applying the transactions across datasets
+decided before it took over, so a decision that cannot be read or applied leaves
+the instance as it was, and it tries again. At the install it compares the head the replica has
+followed with the head the writer opened, and installs the writer only on the
+same incarnation of the log, at a generation and commit that are no lower. A
+replica that has meanwhile followed a later writer has served commits the writer
+it opened lacks, so it discards that writer, reports the takeover as fenced, and
+stays a replica; it takes the log over again once it holds the lease. Model:
+`standby-reads-install`, and its control `standby-reads-install-unchecked`
+(installing without the comparison, so the instance's state goes back).
+
+A lease taken for an operation on one dataset alone, or for a whole consumer, is
+handed back only between takeovers: one in progress first installs its writer,
+which the handback then stops, so the instance goes on writing no log whose
+lease it handed back. Model: `write-units-grouping-declined`, and its
+control `write-units-grouping-declined-handback-while-opening`.
+
+Another incarnation means that the log was deleted and an independent one
+created at its path. A new writer never causes that, and neither do drop and
+create, since [a folder holds one log ever](#data-files-retirement-and-orphans).
+It takes deleting state while instances run, which is not supported: stop every
+instance on the location before deleting or replacing its state. An instance
+left running may refuse to take such a log over for as long as it runs, while it
+holds the writer lease of the dataset and of every dataset on the same consumer,
+so none of them ingests until it is restarted.
 
 The name registry is a unit of its own, never balanced, and only its holder
 registers a dataset. Instances started together with one Spicepod all load
@@ -1122,10 +1162,11 @@ commit, each participant's records written by its own head CAS
 (`metastore/object_native/transactions.rs`):
 
 1. Write `transactions/<id>/intent`, listing each participant with the lease
-   generation the coordinator holds on it, and a deadline.
+   generation the coordinator writes it at, and a deadline.
 2. **Prepare:** a record on each participant, written only by the coordinator
    under the generation the intent names. A takeover fences it, so no other
-   process ever prepares the transaction.
+   process ever prepares the transaction. A coordinator that has taken a
+   participant over again since, at a later generation, does not prepare on it.
 3. **Decide** by create-if-absent of `transactions/<id>/decision`: `commit`
    from the coordinator, or `abort` from the coordinator when its deadline
    passes with no commit recorded, from anyone after the deadline, or once
@@ -1214,7 +1255,12 @@ The rules each record follows:
   open longer than T may fail and is retried.
 - **Ownership changes** do not invalidate an accepted `Prepare`. The new owner
   inherits every unresolved one, resolves each from its decision, and may abort
-  one past its deadline or once every participant has been taken over.
+  one past its deadline or once every participant has been taken over. It
+  resolves those already decided before it writes the log. At each lease renewal
+  it looks for an outcome of the others, since a fenced coordinator reports its
+  commit but can no longer apply it, and aborts one past its deadline. It then
+  takes the consumer's datasets over again, which applies the outcome and has
+  every open table read its state again.
 
 CDC applies each dataset separately, and this path serves SQL
 `BEGIN … COMMIT`. Making a CDC transaction that spans datasets atomic is an
@@ -1827,9 +1873,10 @@ write, the object-native placement did not show the file. The same test counted
   sequence through that table's write gate, which allows a write only while
   the instance writes at the generation the table opened at, and records the
   files only if the gate still allows the write, checked under the log. A
-  takeover by this instance holds the log while it closes the gate and drops
-  every change buffered before it, so a recorded batch saw no takeover since
-  its check. Model: `staged-stamps-gate-2-exhaust`, and its controls
+  takeover by this instance closes the gate under the log, opens the log as its
+  writer, and drops every change buffered before it in the step that installs
+  that writer. The gate stays closed in between, so nothing is recorded until
+  then, and a recorded batch saw no takeover since its check. Model: `staged-stamps-gate-2-exhaust`, and its controls
   `staged-stamps-reservation-gate-only-2-exhaust` (the gate checked only at
   the reservation), `staged-stamps-gate-unbound-2-exhaust` (the record checks
   only that the instance writes, not its generation),

@@ -539,6 +539,13 @@ impl Inner {
         self.committed_record(commit, &record);
         // The record landed with every change it carried.
         self.unconfirmed = None;
+        // Reading back whether the commit landed found a later writer's head.
+        // The commit stands, but this state lacks what followed it: queries
+        // read it again first, and no change commits from it.
+        if self.overtaken() {
+            self.data_writes.set(false);
+            return;
+        }
         self.since_floor.push((commit, vec![record]));
         if let Err(error) = self.maybe_checkpoint().await {
             tracing::warn!(

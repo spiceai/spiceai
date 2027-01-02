@@ -940,6 +940,38 @@ pub fn runs() -> Vec<Run> {
             failure: "",
         },
         Run {
+            name: "standby-reads-install",
+            family: "standby",
+            mode: "standby-reads-install",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-install-unchecked",
+            family: "standby",
+            mode: "standby-reads-install-unchecked",
+            bound: 0,
+            seed: None,
+            failure: "an instance's local state never goes back",
+        },
+        Run {
+            name: "standby-reads-lost-response",
+            family: "standby",
+            mode: "standby-reads-lost-response",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-lost-response-unchecked",
+            family: "standby",
+            mode: "standby-reads-lost-response-unchecked",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
             name: "standby-reads-response-time",
             family: "standby",
             mode: "standby-reads-response-time",
@@ -4662,6 +4694,10 @@ fn additional_runs() -> Vec<Run> {
         ("write-units-grouping-declined", ""),
         (
             "write-units-grouping-declined-no-own-lease",
+            "a dataset operated on alone has no data writes open elsewhere",
+        ),
+        (
+            "write-units-grouping-declined-handback-while-opening",
             "a dataset operated on alone has no data writes open elsewhere",
         ),
     ] {

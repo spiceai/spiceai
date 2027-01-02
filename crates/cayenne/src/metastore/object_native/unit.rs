@@ -315,6 +315,7 @@ impl Units {
             own_requests: Mutex::new(BTreeSet::new()),
             last_handoff: Mutex::new(None),
             keeper: AtomicBool::new(false),
+            retake: AtomicBool::new(false),
             deadline: Mutex::new(None),
             renewal_started_boot_ns: Mutex::new(None),
             lapsed_at_boot_ns: Mutex::new(None),
@@ -793,6 +794,9 @@ pub(super) struct UnitLease {
     /// When this process last handed the unit over.
     last_handoff: Mutex<Option<Instant>>,
     keeper: AtomicBool,
+    /// The next renewal takes every member over again, although each is
+    /// written here ([`Self::inherits_an_outcome`]).
+    retake: AtomicBool,
     /// When the members' data writes close unless the lease this process
     /// holds is renewed, on the boot clock, read without waiting for a
     /// renewal in flight.
@@ -1382,17 +1386,38 @@ impl UnitLease {
         })
     }
 
-    /// Take the own lease of the member log at `prefix` alone, at a
-    /// generation above every member head, for one operation on that dataset
-    /// while another member keeps the unit declined here
-    /// ([`Domain::write_alone`]). Returns the generation, or `None` when the
-    /// unit is not a shared one declined by a member, or another instance
-    /// holds that lease.
-    pub(super) async fn take_alone(&self, prefix: &Path) -> CatalogResult<Option<u64>> {
+    /// Take the member `domain`, the log at `prefix`, over alone under its own
+    /// lease, for one operation on that dataset while another member keeps the
+    /// unit declined here ([`Domain::write_alone`]). Returns whether it did:
+    /// `false` when the unit is not a shared one declined by a member, or
+    /// another instance holds that lease.
+    ///
+    /// The lease state stays locked until the log is written, so no decline
+    /// hands the lease back between the two and leaves a writer without one.
+    pub(super) async fn take_alone(&self, domain: &Domain, prefix: &Path) -> CatalogResult<bool> {
         let _held = self.held.lock().await;
         if !self.shared || !self.declined() {
-            return Ok(None);
+            return Ok(false);
         }
+        let Some(generation) = self.take_member_lease_alone(prefix).await? else {
+            return Ok(false);
+        };
+        if let Err(error) = domain.take_over_at(generation, false).await {
+            if self.declined() {
+                domain.hand_over(Handoff::Transfer(None)).await;
+                self.release_member_lease(prefix.as_ref()).await;
+            }
+            return Err(error);
+        }
+        // Named although the unit is declined: the instance writes this member.
+        domain.name_writer(Some(Arc::from(self.identity())));
+        Ok(true)
+    }
+
+    /// Take the own lease of the member log at `prefix`, at a generation above
+    /// every member head. Returns the generation, or `None` when another
+    /// instance holds that lease.
+    async fn take_member_lease_alone(&self, prefix: &Path) -> CatalogResult<Option<u64>> {
         let key = prefix.to_string();
         self.prefixes.lock().insert(key.clone());
         let path = stored_prefix(&key).join("leases").join("writer.json");
@@ -1887,7 +1912,8 @@ impl UnitLease {
                         self.subject()
                     );
                 }
-                if !fresh && self.written_at(generation) {
+                let retake = self.retake.swap(false, Ordering::AcqRel);
+                if !fresh && !retake && self.written_at(generation) {
                     // Every member is written here: name this instance their
                     // writer again, in case a decline that was taken back
                     // before it handed anything over stopped naming it.
@@ -1928,6 +1954,17 @@ impl UnitLease {
                         }
                     }
                     drop(held);
+                    // Given up when the next renewal is due, which it must
+                    // not hold up; the renewal after looks again.
+                    if tokio::time::timeout_at(next, self.inherits_an_outcome())
+                        .await
+                        .unwrap_or(false)
+                    {
+                        // Taking the unit over again applies it, and has the
+                        // open tables read their state again.
+                        self.retake.store(true, Ordering::Release);
+                        return tokio::time::Instant::now();
+                    }
                     self.answer_handoff_request(generation).await;
                     return next;
                 }
@@ -1947,10 +1984,34 @@ impl UnitLease {
                         }
                     }
                 };
+                // Taken over in part before, when no member's writes were open.
+                let members = self.members();
+                let mut generations = members
+                    .iter()
+                    .map(|member| member.published_writer_generation());
+                let first = generations.next().flatten();
+                let partial = members.iter().all(|member| !member.data_writes.allows())
+                    && (first.is_none() || generations.any(|generation| generation != first));
                 self.close_writes();
-                self.take_members_over(&mut held, generation).await
+                self.take_members_over(&mut held, generation, partial).await
             }
         }
+    }
+
+    /// Whether a member holds a decided transaction across datasets that no
+    /// coordinator of this process will apply.
+    async fn inherits_an_outcome(&self) -> bool {
+        for member in self.members() {
+            match member.inherited_outcome().await {
+                Ok(false) => {}
+                Ok(true) => return true,
+                Err(error) => tracing::debug!(
+                    "{} could not read the outcome of a transaction across datasets yet, and retries at its next lease renewal: {error}",
+                    subject(member.dataset_name())
+                ),
+            }
+        }
+        false
     }
 
     /// Take every member over at `generation`. Each log loads again, which
@@ -1960,12 +2021,18 @@ impl UnitLease {
     /// once every member is taken over, if the lease is still held at
     /// `generation`, its deadline has not passed, and no member declined it.
     /// Returns when the next renewal is due.
-    async fn take_members_over(&self, held: &mut Held, generation: u64) -> tokio::time::Instant {
+    /// `partial` as in [`Domain::take_over_at`].
+    async fn take_members_over(
+        &self,
+        held: &mut Held,
+        generation: u64,
+        partial: bool,
+    ) -> tokio::time::Instant {
         let members = self.members();
         let (loaded, mut loading) = tokio::sync::oneshot::channel::<()>();
         let takeover = async move {
             for member in &members {
-                match member.take_over_at(generation).await {
+                match member.take_over_at(generation, partial).await {
                     Ok(true) => tracing::info!(
                         "{}",
                         super::took_over_message(member.dataset_name(), &member.location().await)
@@ -3437,6 +3504,347 @@ mod tests {
             let _ = (own, shared);
         }
 
+        /// While a shared unit's takeover waits for the store on one of its
+        /// datasets, every dataset of the unit answers reads.
+        #[tokio::test]
+        async fn a_unit_serves_reads_of_every_member_while_one_waits_for_the_store() {
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+
+            let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+            let groups = WriteUnits::default().with_consumer("s", &["a", "b"]);
+            let writer_units = units(&store, "w", groups.clone());
+            let standby_units = units(&store, "r", groups);
+            let writer_a = open(&store, &writer_units, "w", "a", true).await;
+            let writer_b = open(&store, &writer_units, "w", "b", true).await;
+            let a = open(&store, &standby_units, "r", "a", false).await;
+            let b = open(&store, &standby_units, "r", "b", false).await;
+            // Committed after the standby opened, so a read has to follow it.
+            for (writer, value) in [(&writer_a, 1), (&writer_b, 2)] {
+                writer
+                    .set_sidecar_value("k", Some(vec![value]))
+                    .await
+                    .expect("commit to a member");
+            }
+            writer_a
+                .unit
+                .as_ref()
+                .expect("a leased log has a unit")
+                .hand_over(Handoff::Transfer(None))
+                .await;
+
+            for path in ["a/head", "b/head"] {
+                faults.arm(Op::Cas, move |p| p.as_ref() == path, Fault::Hold);
+            }
+            let taking = tokio::spawn({
+                let a = Arc::clone(&a);
+                async move { keep(&a).await }
+            });
+            let mut held = None;
+            for _ in 0..2 {
+                let write = faults.wait_held(held).await;
+                for (name, member, value) in [("a", &a, 1), ("b", &b, 2)] {
+                    let read = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        member.sidecar_value("k"),
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("a read of {name} waited for write {write}"));
+                    assert_eq!(
+                        read.expect("read a member"),
+                        Some(vec![value]),
+                        "a read of {name}"
+                    );
+                }
+                assert!(!taking.is_finished(), "precondition: the takeover waits");
+                faults.deliver(write).await.expect("apply the head write");
+                faults.answer(write).expect("answer the head write");
+                held = Some(write);
+            }
+            taking.await.expect("the takeover ends");
+            assert_eq!(
+                (a.data_writes.allows(), b.data_writes.allows()),
+                (true, true),
+                "the unit writes both datasets"
+            );
+        }
+
+        /// A member that declines while another is being taken over alone hands
+        /// back no lease that takeover then writes under.
+        #[tokio::test]
+        async fn a_dataset_is_never_written_alone_after_its_lease_was_handed_back() {
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+
+            let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+            let units = units(
+                &store,
+                "w",
+                WriteUnits::default().with_consumer("s", &["a", "b", "c"]),
+            );
+            let a = open(&store, &units, "w", "a", true).await;
+            let b = open(&store, &units, "w", "b", true).await;
+            let c = open(&store, &units, "w", "c", true).await;
+            b.decline_lease().await;
+            assert_eq!(a.writer_generation().await, None, "precondition");
+
+            faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::Hold);
+            let alone = tokio::spawn({
+                let a = Arc::clone(&a);
+                async move { a.write_alone().await }
+            });
+            let write = faults.wait_held(None).await;
+            let lease = || async {
+                let read = store.get(&Path::from("a/leases/writer.json")).await;
+                String::from_utf8(read.expect("lease").bytes().await.expect("body").to_vec())
+                    .expect("utf-8")
+            };
+            let declining = tokio::spawn({
+                let c = Arc::clone(&c);
+                async move { c.decline_lease().await }
+            });
+            let handed_back = || async {
+                let lease: serde_json::Value = serde_json::from_str(&lease().await).expect("json");
+                lease["lease-duration-ms"].as_u64().expect("duration") == 0
+            };
+            let within = |limit: u64| {
+                let handed_back = &handed_back;
+                tokio::time::timeout(std::time::Duration::from_millis(limit), async move {
+                    while !handed_back().await {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+            };
+            assert!(
+                within(500).await.is_err(),
+                "handed back while a takeover under it was in progress"
+            );
+            faults.deliver(write).await.expect("apply the head write");
+            faults.answer(write).expect("answer the head write");
+            assert!(alone.await.expect("join").expect("write alone"));
+            declining.await.expect("join");
+            within(10_000)
+                .await
+                .expect("handed back after the takeover");
+            assert_eq!(a.writer_generation().await, None);
+            a.set_sidecar_value("k", Some(vec![1]))
+                .await
+                .expect_err("a dataset whose lease was handed back takes no change");
+        }
+
+        /// A member already taken over answers queries while the unit's retry
+        /// takes it over again, as one still a replica does.
+        #[tokio::test]
+        async fn a_unit_serves_reads_while_a_partial_takeover_is_retried() {
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+
+            // Whether each member was taken over once, at its own generation.
+            for each_once in [false, true] {
+                let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+                let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+                let groups = WriteUnits::default().with_consumer("s", &["a", "b"]);
+                let writer_units = units(&store, "w", groups.clone());
+                let standby_units = units(&store, "r", groups);
+                let writer_a = open(&store, &writer_units, "w", "a", true).await;
+                let writer_b = open(&store, &writer_units, "w", "b", true).await;
+                let a = open(&store, &standby_units, "r", "a", false).await;
+                let b = open(&store, &standby_units, "r", "b", false).await;
+                for (writer, value) in [(&writer_a, 1), (&writer_b, 2)] {
+                    writer
+                        .set_sidecar_value("k", Some(vec![value]))
+                        .await
+                        .expect("commit");
+                }
+                writer_a
+                    .unit
+                    .as_ref()
+                    .expect("a leased log has a unit")
+                    .hand_over(Handoff::Transfer(None))
+                    .await;
+                faults.fail_while(Op::Cas, |p| p.as_ref() == "b/head");
+                keep(&a).await;
+                faults.clear_rules();
+                if each_once {
+                    faults.fail_while(Op::Cas, |p| p.as_ref() == "a/head");
+                    keep(&a).await;
+                    faults.clear_rules();
+                }
+                let taken = (a.writer_generation().await, b.writer_generation().await);
+                assert!(taken.0.is_some(), "premise: a is taken over");
+                assert_eq!(taken.1.is_some(), each_once, "premise: b");
+                assert_ne!(taken.0, taken.1, "premise: not at one generation");
+
+                faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::Hold);
+                let taking = tokio::spawn({
+                    let a = Arc::clone(&a);
+                    async move { keep(&a).await }
+                });
+                let write = faults.wait_held(None).await;
+                for (member, value) in [(&a, 1), (&b, 2)] {
+                    let view = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        member.follow_replica_view(0),
+                    )
+                    .await
+                    .expect("a query does not wait for the takeover")
+                    .expect("read");
+                    assert_eq!(
+                        view.reader
+                            .state
+                            .positions
+                            .get(&("k".to_string(), String::new())),
+                        Some(&vec![value])
+                    );
+                }
+                faults.deliver(write).await.expect("apply the head write");
+                faults.answer(write).expect("answer the head write");
+                taking.await.expect("the takeover ends");
+                assert!(
+                    a.data_writes.allows() && b.data_writes.allows(),
+                    "the retry takes the whole unit over"
+                );
+            }
+        }
+
+        /// A writer that reads back a commit whose response was lost, and finds
+        /// a later writer's head, serves that writer's commits too.
+        #[tokio::test]
+        async fn a_resolved_commit_does_not_hide_a_later_writers_commit() {
+            use super::super::super::ValueChange;
+            use super::super::super::group_commit::Flush;
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+
+            // Whether its unit takes the log over again before a query reads it.
+            for retaken in [false, true] {
+                let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let faults = Arc::new(FaultStore::new(Arc::clone(&objects)));
+                let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+                let units = units(&store, "w", WriteUnits::default());
+                let a = open(&store, &units, "w", "a", true).await;
+                keep(&a).await;
+                a.inner.take().await.immediate = false;
+                faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::DropResponse);
+                faults.gate_reads(|p| p.as_ref() == "a/head");
+                let mut committing = tokio::spawn({
+                    let a = Arc::clone(&a);
+                    crate::catalog::with_deferred_commits(async move {
+                        a.set_sidecar_value("k1", Some(vec![1])).await?;
+                        a.group_flush(Some("t"), Flush::All).await
+                    })
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(10), faults.wait_gated(1))
+                    .await
+                    .expect("the commit reads the head back");
+                a.data_writes.set(false);
+                let later = Domain::open_with_config(
+                    Arc::clone(&objects),
+                    Path::from("a"),
+                    NativeCatalogConfig::default(),
+                    true,
+                    None,
+                    "a",
+                    None,
+                )
+                .await
+                .expect("another instance takes the log over");
+                assert_eq!(
+                    later.sidecar_value("k1").await.expect("read"),
+                    Some(vec![1]),
+                    "premise: the first commit landed"
+                );
+                later
+                    .set_sidecar_value("k2", Some(vec![2]))
+                    .await
+                    .expect("the later writer commits");
+                later
+                    .set_sidecar_value("k1", Some(vec![3]))
+                    .await
+                    .expect("the later writer commits");
+                later
+                    .set_sidecar_value_and_counters(
+                        "k1",
+                        ValueChange::Keep,
+                        &[("c".to_string(), 1)],
+                    )
+                    .await
+                    .expect("the later writer commits");
+                let returned = Arc::new(tokio::sync::Notify::new());
+                let resume = Arc::new(tokio::sync::Notify::new());
+                *a.inner.after_commit_return.lock() = Some({
+                    let (returned, resume) = (Arc::clone(&returned), Arc::clone(&resume));
+                    Box::pin(async move {
+                        returned.notify_one();
+                        resume.notified().await;
+                    })
+                });
+                faults.open_reads();
+                tokio::time::timeout(std::time::Duration::from_secs(30), returned.notified())
+                    .await
+                    .expect("the commit is read back");
+                a.set_sidecar_value("k1", Some(vec![1]))
+                    .await
+                    .expect_err("a value the later writer replaced is not unchanged");
+                a.clear_sidecar_counters("k1", &["c".to_string()])
+                    .await
+                    .expect_err("a counter the later writer added is not absent");
+                let mut resume = Some(resume);
+                let mut taking = None;
+                if retaken {
+                    resume.take().expect("paused").notify_one();
+                    (&mut committing)
+                        .await
+                        .expect("join")
+                        .expect("a commit that landed is acknowledged");
+                    {
+                        let inner = a.inner.take().await;
+                        assert!(inner.overtaken(), "premise: still a writer's state");
+                    }
+                    faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::Hold);
+                    let member = Arc::clone(&a);
+                    let takeover = tokio::spawn(async move { keep(&member).await });
+                    let held = faults.wait_held(None);
+                    let write = tokio::time::timeout(std::time::Duration::from_secs(10), held)
+                        .await
+                        .expect("the takeover writes the head");
+                    taking = Some((takeover, write));
+                }
+                let view = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    a.follow_replica_view(0),
+                )
+                .await
+                .expect("a query does not wait for the takeover");
+                let seen = view.map(|view| {
+                    let position = |key: &str| {
+                        let key = (key.to_string(), String::new());
+                        view.reader.state.positions.get(&key).cloned()
+                    };
+                    (position("k1"), position("k2"))
+                });
+                let seen = seen.map_err(|e| e.to_string());
+                if let Some(resume) = resume {
+                    resume.notify_one();
+                    let committed = committing.await.expect("join").map_err(|e| e.to_string());
+                    assert_eq!(committed, Ok(()), "a commit that landed is acknowledged");
+                }
+                assert_eq!(
+                    seen,
+                    Ok((Some(vec![3]), Some(vec![2]))),
+                    "a query sees every commit acknowledged before it started"
+                );
+                if let Some((takeover, write)) = taking {
+                    faults.deliver(write).await.expect("apply the head write");
+                    faults.answer(write).expect("answer the head write");
+                    takeover.await.expect("the takeover ends");
+                    assert!(a.data_writes.allows(), "the unit is taken over again");
+                }
+            }
+        }
+
         /// A member a shared unit's instance opened as a replica (another
         /// instance held the unit) counts toward its next generation, so its
         /// first takeover exceeds a head another lease raised meanwhile.
@@ -3457,7 +3865,7 @@ mod tests {
                 ),
                 (None, None)
             );
-            alone.take_over_at(50).await.expect("raise the head");
+            alone.take_over_at(50, false).await.expect("raise the head");
             alone
                 .unit
                 .as_ref()

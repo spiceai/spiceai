@@ -289,6 +289,12 @@ impl Model for Protocol {
 /// `-groups-unopened` groups the dataset that never opens, so a unit can
 /// never complete, and `-no-own-lease` writes a unit's members under the
 /// unit lease alone, so two instances write one dataset.
+///
+/// A `declined` instance operating on a dataset alone takes that dataset's own
+/// lease, then installs the log's writer. Declining another member meanwhile
+/// has it hand every lease back, which waits for that install. In
+/// `-handback-while-opening` it does not wait, so the instance installs a
+/// writer under a lease it no longer holds.
 pub(crate) mod grouping {
     use stateright::{Model, Property};
 
@@ -319,7 +325,12 @@ pub(crate) mod grouping {
         /// Whether instance 0, declined in a `declined` mode, is operating on
         /// each dataset alone: it writes that dataset's log, not its data.
         alone: [bool; DATASETS],
+        /// Whether instance 0 took each dataset's own lease for such an
+        /// operation and has not installed the log's writer yet.
+        opening: [bool; DATASETS],
         operations: u8,
+        /// Instance 0 declined another member and handed its leases back.
+        handed_back: bool,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -330,9 +341,14 @@ pub(crate) mod grouping {
         Renew(usize, usize),
         /// Instance `.0` gives up every lease it holds.
         Release(usize),
-        /// Declined instance 0 starts an operation on dataset `.0` alone, under
-        /// that dataset's own lease.
+        /// Declined instance 0 starts an operation on dataset `.0` alone: it
+        /// takes that dataset's own lease.
         Alone(usize),
+        /// Instance 0 installs the writer of dataset `.0`'s log.
+        Install(usize),
+        /// Instance 0 declines another member, so it stops operating and hands
+        /// every lease back.
+        HandBack,
         /// Instance 0 ends its operation on dataset `.0` and releases the
         /// dataset's own lease.
         EndAlone(usize),
@@ -401,7 +417,9 @@ pub(crate) mod grouping {
                         own: [None; DATASETS],
                         releases: 0,
                         alone: [false; DATASETS],
+                        opening: [false; DATASETS],
                         operations: 0,
+                        handed_back: false,
                     });
                 }
             }
@@ -418,8 +436,10 @@ pub(crate) mod grouping {
             if self.declined() {
                 for d in 0..DATASETS {
                     a.push(Action::Alone(d));
+                    a.push(Action::Install(d));
                     a.push(Action::EndAlone(d));
                 }
+                a.push(Action::HandBack);
             }
             crate::prune_for_simulation(self, s, a);
         }
@@ -483,12 +503,13 @@ pub(crate) mod grouping {
                             // A write after the lease is gone is fenced by
                             // the log's head, which the next holder advances.
                             next.alone[d] = false;
+                            next.opening[d] = false;
                         }
                     }
                     next.releases += 1;
                 }
                 Action::Alone(d) => {
-                    if s.alone[d] || s.operations >= ALONE || !Self::opened(s, d) {
+                    if s.alone[d] || s.opening[d] || s.operations >= ALONE || !Self::opened(s, d) {
                         return None;
                     }
                     if self.own_lease() {
@@ -497,8 +518,31 @@ pub(crate) mod grouping {
                         }
                         next.own[d] = Some(0);
                     }
-                    next.alone[d] = true;
+                    next.opening[d] = true;
                     next.operations += 1;
+                }
+                Action::Install(d) => {
+                    if !s.opening[d] {
+                        return None;
+                    }
+                    next.opening[d] = false;
+                    next.alone[d] = true;
+                }
+                Action::HandBack => {
+                    let waits = !self.mode.contains("handback-while-opening");
+                    if s.handed_back
+                        || !s.own.contains(&Some(0))
+                        || waits && s.opening.contains(&true)
+                    {
+                        return None;
+                    }
+                    for (d, holder) in next.own.iter_mut().enumerate() {
+                        if *holder == Some(0) {
+                            *holder = None;
+                            next.alone[d] = false;
+                        }
+                    }
+                    next.handed_back = true;
                 }
                 Action::EndAlone(d) => {
                     if !s.alone[d] {
@@ -519,7 +563,11 @@ pub(crate) mod grouping {
                     format!("instance {i} renews (its unit, or dataset {d}'s own lease)")
                 }
                 Action::Release(i) => format!("instance {i} releases every lease it holds"),
-                Action::Alone(d) => format!("instance 0 operates on dataset {d} alone"),
+                Action::Alone(d) => {
+                    format!("instance 0 takes dataset {d}'s own lease to operate on it alone")
+                }
+                Action::Install(d) => format!("instance 0 installs dataset {d}'s writer"),
+                Action::HandBack => "instance 0 hands every lease back".into(),
                 Action::EndAlone(d) => format!("instance 0 ends its operation on dataset {d}"),
             }
         }
@@ -551,7 +599,9 @@ pub(crate) mod grouping {
                         Event::on(i, format!("renew; writes datasets [{}]", writing(i)))
                     }
                     Action::Release(i) => Event::on(i, "release every lease").tone(Tone::Gone),
-                    Action::Alone(d) => Event::on(0, format!("operate on dataset {d} alone")),
+                    Action::Alone(d) => Event::on(0, format!("lease dataset {d} alone")),
+                    Action::Install(d) => Event::on(0, format!("operate on dataset {d} alone")),
+                    Action::HandBack => Event::on(0, "hand every lease back").tone(Tone::Gone),
                     Action::EndAlone(d) => Event::on(0, format!("end operation on dataset {d}")),
                 };
                 events.push(ev.breaking(&crate::explorer::broken(self, &before, &after)));
