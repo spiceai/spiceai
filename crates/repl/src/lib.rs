@@ -50,7 +50,7 @@ use futures::{StreamExt, TryStreamExt};
 use prost::Message;
 use reqwest::Client;
 use rustyline::error::ReadlineError;
-use rustyline::highlight::Highlighter;
+use rustyline::highlight::{CmdKind, Highlighter};
 use rustyline::{
     CompletionType, ConditionalEventHandler, Config, Helper, Hinter, KeyEvent, Validator,
 };
@@ -67,6 +67,7 @@ use tonic::{Code, IntoRequest, Status};
 pub mod cache_control;
 mod completer;
 mod config;
+mod highlight;
 pub mod pretty;
 pub mod util;
 
@@ -323,6 +324,14 @@ impl Drop for EditorHelper {
 }
 
 impl Highlighter for EditorHelper {
+    fn highlight<'l>(&self, line: &'l str, pos: usize) -> Cow<'l, str> {
+        highlight::highlight_sql(line, pos)
+    }
+
+    fn highlight_char(&self, _line: &str, _pos: usize, _kind: CmdKind) -> bool {
+        ansi_colors::colors_enabled()
+    }
+
     fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
         &'s self,
         prompt: &'p str,
