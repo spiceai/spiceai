@@ -27,7 +27,9 @@ use datafusion_physical_expr::conjunction;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr::split_conjunction;
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::utils::reassign_expr_columns;
+use datafusion_physical_expr::utils::split_disjunction;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::replace_columns_with_literals;
 use datafusion_physical_plan::expressions as df_expr;
@@ -53,6 +55,7 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
+use vortex::expr::and_collect;
 use vortex::expr::col;
 use vortex::expr::pack;
 use vortex::expr::root;
@@ -94,6 +97,7 @@ use crate::persistent::conjunct_evaluator::FileConjunctEvaluator;
 use crate::persistent::deferred_projection::DeferredProjectionReader;
 use crate::persistent::format::file_with_footer_bounds_for_pruning;
 use crate::persistent::key_blocks;
+use crate::persistent::live_filter;
 use crate::persistent::proven_true::FileFacts;
 use crate::persistent::proven_true::ProvenTrue;
 use crate::persistent::reader::VortexReaderFactory;
@@ -108,6 +112,7 @@ use crate::persistent::stream::PrunableStream;
 #[derive(Default)]
 pub(super) struct BoundFilters {
     entries: RwLock<FilterEntries>,
+    live_sources: live_filter::Sources,
 }
 
 #[derive(Default)]
@@ -578,6 +583,7 @@ impl FileOpener for VortexOpener {
             // still engages under position-delete scans. Filters Vortex can't translate
             // (`skipped_dynamic`) are dropped here but still feed the coarser per-file
             // `FilePruner`/`PrunableStream` above.
+            let mut followed = Vec::new();
             let filter = filter
                 .and_then(|f| {
                     // Verify that all filters we've accepted from DataFusion get pushed down.
@@ -590,6 +596,7 @@ impl FileOpener for VortexOpener {
                         pushed_from_dynamic,
                         unpushed,
                         skipped_dynamic,
+                        dynamic_filters,
                     } = match split_vortex_pushdown_conjuncts(
                         expr_convertor.as_ref(),
                         &f,
@@ -639,15 +646,26 @@ impl FileOpener for VortexOpener {
                             Err(err) => return Some(Err(err)),
                         };
                     }
+                    followed = dynamic_filters
+                        .iter()
+                        .filter_map(|dynamic_filter| {
+                            bound_filters.live_sources.first_key_bound(&expr_convertor, dynamic_filter, &this_file_schema)
+                        })
+                        .collect();
                     match make_vortex_predicate(expr_convertor.as_ref(), &pushed, &this_file_schema) {
-                        Ok(predicate) => predicate.map(|predicate| {
-                            bound_filters.bind(predicate, vxf.dtype(), &session)
-                                .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file's type: {e}"))
-                        }),
+                        Ok(predicate) => predicate.map(Ok),
                         Err(err) => Some(Err(err)),
                     }
                 })
                 .transpose()?;
+            // The scan takes the filter bound to the file's type, and with it each dynamic
+            // filter to follow; a point read splits and optimizes the unbound filter before
+            // binding each conjunct, and takes what a dynamic filter said at the open.
+            let bound_filter = and_collect(filter.iter().cloned().chain(followed))
+                .map(|predicate| bound_filters.bind(predicate, vxf.dtype(), &session))
+                .transpose()
+                .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file's type: {e}"))?;
+            let filter = bound_filter;
 
             // A point read needs the whole filter in Vortex form and no row selection: a
             // planning-time or runtime access plan (deleted rows, say) is applied by the
@@ -1150,6 +1168,8 @@ struct PushdownConjuncts {
     pushed_from_dynamic: Vec<bool>,
     unpushed: Vec<PhysicalExprRef>,
     skipped_dynamic: Vec<PhysicalExprRef>,
+    /// The dynamic filters themselves, which the scan follows while it reads the file.
+    dynamic_filters: Vec<PhysicalExprRef>,
 }
 
 fn split_vortex_pushdown_conjuncts(
@@ -1162,6 +1182,7 @@ fn split_vortex_pushdown_conjuncts(
         pushed_from_dynamic: Vec::new(),
         unpushed: Vec::new(),
         skipped_dynamic: Vec::new(),
+        dynamic_filters: Vec::new(),
     };
 
     for conjunct in split_conjunction(expr).into_iter().cloned() {
@@ -1179,6 +1200,7 @@ fn collect_vortex_pushdown_conjunct(
     conjuncts: &mut PushdownConjuncts,
 ) -> DFResult<()> {
     if let Some(dynamic_filter) = expr.downcast_ref::<df_expr::DynamicFilterPhysicalExpr>() {
+        conjuncts.dynamic_filters.push(Arc::clone(&expr));
         let current = match dynamic_filter.current() {
             Ok(current) => current,
             Err(err) => {
@@ -1188,6 +1210,9 @@ fn collect_vortex_pushdown_conjunct(
             }
         };
         for conjunct in split_conjunction(&current).into_iter().cloned() {
+            if let Some(bound) = implied_single_column_bound(&conjunct) {
+                collect_vortex_pushdown_conjunct(expr_convertor, bound, schema, true, conjuncts)?;
+            }
             collect_vortex_pushdown_conjunct(expr_convertor, conjunct, schema, true, conjuncts)?;
         }
         return Ok(());
@@ -1213,6 +1238,67 @@ fn collect_vortex_pushdown_conjunct(
     }
 
     Ok(())
+}
+
+/// The bound a disjunction implies on one column, when every alternative of it restricts
+/// that column: each alternative's conditions on the column alone, joined by `OR`.
+///
+/// A top-K over several sort keys filters with `a > x OR (a = x AND b < y) OR ...`. The scan
+/// evaluates that on the rows of every key column. `a > x OR a = x` follows from it, reads one
+/// column, and lets the scan skip the zones whose statistics rule it out before it reads the
+/// others.
+///
+/// `None` when an alternative does not restrict the column, and when the disjunction is the
+/// bound already.
+pub(super) fn implied_single_column_bound(expr: &PhysicalExprRef) -> Option<PhysicalExprRef> {
+    let alternatives = split_disjunction(expr);
+    if alternatives.len() < 2 {
+        return None;
+    }
+    // The strict comparison on the leading key can follow the tie
+    // cases. A single-column alternative determines the only possible
+    // common key, even if a tie compares the secondary column first.
+    let column = alternatives
+        .iter()
+        .find_map(|part| only_column_of(part))
+        .or_else(|| {
+            split_conjunction(alternatives[0])
+                .into_iter()
+                .find_map(only_column_of)
+        })?;
+    let mut bound: Vec<PhysicalExprRef> = Vec::new();
+    let mut narrows = false;
+    for alternative in alternatives {
+        let conditions = split_conjunction(alternative);
+        let on_column: Vec<PhysicalExprRef> = conditions
+            .iter()
+            .filter(|condition| only_column_of(condition).as_ref() == Some(&column))
+            .map(|condition| Arc::clone(condition))
+            .collect();
+        if on_column.is_empty() {
+            return None;
+        }
+        narrows |= on_column.len() < conditions.len();
+        let part = conjunction(on_column);
+        if !bound.iter().any(|kept| kept.as_ref() == part.as_ref()) {
+            bound.push(part);
+        }
+    }
+    if !narrows {
+        return None;
+    }
+    bound.into_iter().reduce(|left, right| {
+        Arc::new(df_expr::BinaryExpr::new(left, Operator::Or, right)) as PhysicalExprRef
+    })
+}
+
+/// The column `expr` reads, when it reads exactly one.
+pub(super) fn only_column_of(expr: &PhysicalExprRef) -> Option<df_expr::Column> {
+    let mut columns = collect_columns(expr).into_iter();
+    match (columns.next(), columns.next()) {
+        (Some(column), None) => Some(column),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -1636,6 +1722,7 @@ mod tests {
         };
         let scan = plan(Arc::clone(&dynamic) as PhysicalExprRef)?;
         let other_scan = plan(predicate(3))?;
+        let sibling = plan(Arc::clone(&dynamic) as PhysicalExprRef)?;
         let mut filters = Vec::new();
         for (config, partition, update, expected) in [
             (&scan, 0, None, &[1, 2][..]),
@@ -1644,6 +1731,7 @@ mod tests {
             (&scan, 3, None, &[1, 2, ROWS - 2]),
             (&scan, 2, Some(2), &[1, ROWS - 2]),
             (&other_scan, 2, None, &[1, 2, ROWS - 2]),
+            (&sibling, 2, None, &[1, ROWS - 2]),
         ] {
             if let Some(limit) = update {
                 dynamic.update(predicate(limit))?;
@@ -1697,6 +1785,10 @@ mod tests {
             "a changed snapshot needs a new tree"
         );
         assert_ne!(filters[2], filters[5], "separate scans own their bindings");
+        assert_ne!(
+            filters[4], filters[6],
+            "separate scans of the same dynamic filter own their bindings"
+        );
         Ok(())
     }
 
@@ -3499,6 +3591,55 @@ mod tests {
         Ok(())
     }
 
+    /// A selected-row scan evaluates a fallible filter on the retained rows.
+    /// The excluded first row would overflow if the filter read the whole column.
+    #[tokio::test]
+    async fn selected_rows_filter_two_columns_without_evaluating_excluded_rows()
+    -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "/selected-filter.vortex";
+        let batch = record_batch!(
+            ("a", Int32, vec![i32::MAX, 1, 7]),
+            ("b", Int32, vec![1, 1, 3])
+        )?;
+        let size = write_arrow_to_vortex(object_store.clone(), path, batch.clone()).await?;
+        let vortex_file = SESSION
+            .open_options()
+            .open_object_store(&object_store, Path::parse(path)?)
+            .await?;
+        let reader = vortex_file.layout_reader()?;
+        let predicate = vortex::expr::lt(
+            vortex::expr::checked_add(vortex::expr::col("a"), vortex::expr::col("b")),
+            vortex::expr::lit(9_i32),
+        )
+        .bind(reader.dtype())?;
+        let selected = Mask::from_iter([false, true, true]);
+        let filtered = reader
+            .filter_evaluation(&(0..3), &predicate, MaskFuture::ready(selected.clone()))?
+            .await?;
+        assert_eq!(filtered, Mask::from_iter([false, true, false]));
+
+        let schema = batch.schema();
+        let mut file = PartitionedFile::new(path.to_string(), size);
+        file.extensions.insert(
+            VortexAccessPlan::default()
+                .with_selection(crate::include_by_index(&Buffer::from_iter(vec![1, 2]))),
+        );
+
+        let mut opener = make_test_opener(
+            object_store,
+            Arc::clone(&schema),
+            ProjectionExprs::from_indices(&[0, 1], &schema),
+        );
+        opener.filter = Some(logical2physical(&(col("a") + col("b")).lt(lit(9)), &schema));
+        let actual = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+        assert_eq!(
+            actual,
+            [record_batch!(("a", Int32, vec![1]), ("b", Int32, vec![1]))?]
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     // Test that Selection::ExcludeByIndex excludes specific row indices.
     async fn test_selection_exclude_by_index() -> anyhow::Result<()> {
@@ -3796,6 +3937,96 @@ mod tests {
         assert!(conjuncts.skipped_dynamic[0].is::<df_expr::InListExpr>());
     }
 
+    /// A dynamic filter over `d`, `t` and `s` whose current value is `current`.
+    fn dynamic_filter_of(current: &datafusion_expr::Expr, schema: &Schema) -> PhysicalExprRef {
+        let columns = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                Arc::new(df_expr::Column::new(field.name(), index)) as PhysicalExprRef
+            })
+            .collect();
+        let dynamic_filter = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+            columns,
+            Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(true)))),
+        ));
+        dynamic_filter
+            .update(logical2physical(current, schema))
+            .expect("dynamic filter update should succeed");
+        dynamic_filter as PhysicalExprRef
+    }
+
+    fn pushed_as_text(filter: &PhysicalExprRef, schema: &Schema) -> Vec<String> {
+        let convertor = DefaultExpressionConvertor::default();
+        let conjuncts = split_vortex_pushdown_conjuncts(&convertor, filter, schema)
+            .expect("split should succeed");
+        assert_eq!(
+            conjuncts.unpushed,
+            [] as [Arc<dyn datafusion_physical_expr::PhysicalExpr>; 0]
+        );
+        assert_eq!(
+            conjuncts.skipped_dynamic,
+            [] as [Arc<dyn datafusion_physical_expr::PhysicalExpr>; 0]
+        );
+        assert!(conjuncts.pushed_from_dynamic.iter().all(|dynamic| *dynamic));
+        assert_eq!(conjuncts.pushed_from_dynamic.len(), conjuncts.pushed.len());
+        conjuncts.pushed.iter().map(ToString::to_string).collect()
+    }
+
+    /// The filter of a top-K over several sort keys enters the scan behind the bound it
+    /// implies on its first key, which the scan can skip zones by. A top-K over one key,
+    /// whose filter is that bound, enters alone, and so does a disjunction with an
+    /// alternative that leaves the first key free.
+    #[test]
+    fn a_top_k_filter_over_several_keys_is_pushed_behind_its_first_keys_bound() {
+        let schema = Schema::new(vec![
+            Field::new("d", DataType::Int64, true),
+            Field::new("t", DataType::Utf8, true),
+            Field::new("s", DataType::Utf8, true),
+        ]);
+        let first_key = col("d").is_null().or(col("d").gt(lit(5_i64)));
+        let tied = col("d").eq(lit(5_i64));
+
+        let three_keys = first_key
+            .clone()
+            .or(tied.clone().and(col("t").lt(lit("m"))))
+            .or(tied
+                .clone()
+                .and(col("t").eq(lit("m")))
+                .and(col("s").lt(lit("k"))));
+        assert_eq!(
+            pushed_as_text(&dynamic_filter_of(&three_keys, &schema), &schema),
+            [
+                "d@0 IS NULL OR d@0 > 5 OR d@0 = 5",
+                "d@0 IS NULL OR d@0 > 5 OR d@0 = 5 AND t@1 < m OR d@0 = 5 AND t@1 = m AND s@2 < k",
+            ]
+        );
+
+        // A second key that sorts nulls first compares under an `OR` of its own.
+        let nulls_first = first_key
+            .clone()
+            .or(tied.and(col("t").is_null().or(col("t").lt(lit("m")))));
+        assert_eq!(
+            pushed_as_text(&dynamic_filter_of(&nulls_first, &schema), &schema),
+            [
+                "d@0 IS NULL OR d@0 > 5 OR d@0 = 5",
+                "d@0 IS NULL OR d@0 > 5 OR d@0 = 5 AND (t@1 IS NULL OR t@1 < m)",
+            ]
+        );
+
+        assert_eq!(
+            pushed_as_text(&dynamic_filter_of(&first_key, &schema), &schema),
+            ["d@0 IS NULL OR d@0 > 5"]
+        );
+
+        let leaves_the_key_free = first_key.or(col("t").lt(lit("m")));
+        assert_eq!(
+            pushed_as_text(&dynamic_filter_of(&leaves_the_key_free, &schema), &schema),
+            ["d@0 IS NULL OR d@0 > 5 OR t@1 < m"]
+        );
+    }
+
     /// A dynamic filter over the columns of `bounds`, each `(name, index, lo,
     /// hi)` naming a column at `index` of the scanned table. Its current value
     /// is `lo <= name AND name <= hi` for every column, as a hash join builds
@@ -3831,6 +4062,239 @@ mod tests {
             .update(current)
             .expect("dynamic filter update should succeed");
         dynamic_filter as PhysicalExprRef
+    }
+
+    /// A dynamic filter that says nothing when a file is opened and gets its threshold before
+    /// the file is read. The scan reads the file by that threshold, where a filter read once at
+    /// the open passes on every row.
+    #[tokio::test]
+    async fn a_threshold_set_after_a_files_open_filters_its_rows() -> anyhow::Result<()> {
+        use datafusion::logical_expr::lit as df_lit;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_datasource::file::FileSource;
+        use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+        use datafusion_execution::object_store::ObjectStoreUrl;
+
+        use crate::VortexSource;
+
+        // The leading sort key is the second column of the file.
+        let batch = record_batch!(
+            (
+                "TieKey",
+                Utf8,
+                vec![
+                    Some("a"),
+                    Some("b"),
+                    Some("c"),
+                    Some("x"),
+                    Some("d"),
+                    Some("k"),
+                    Some("z"),
+                    None
+                ]
+            ),
+            (
+                "SortKey",
+                Int64,
+                vec![
+                    Some(1),
+                    Some(9),
+                    Some(5),
+                    Some(5),
+                    Some(7),
+                    Some(5),
+                    None,
+                    Some(5)
+                ]
+            )
+        )
+        .expect("top-K test batch should build");
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "/path/top_k.vortex";
+        let data_size =
+            write_arrow_to_vortex(Arc::clone(&object_store), file_path, batch.clone()).await?;
+        let schema = batch.schema();
+
+        let top_k = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+            vec![
+                Arc::new(df_expr::Column::new("SortKey", 1)) as PhysicalExprRef,
+                Arc::new(df_expr::Column::new("TieKey", 0)) as PhysicalExprRef,
+            ],
+            Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(true)))),
+        ));
+        let planned = VortexSource::new(
+            TableSchema::builder(Arc::clone(&schema)).build(),
+            SESSION.clone(),
+        )
+        .try_pushdown_filters(
+            vec![Arc::clone(&top_k) as PhysicalExprRef],
+            &ConfigOptions::default(),
+        )?;
+        let source = planned
+            .updated_node
+            .expect("pushing a filter should update the source")
+            .with_batch_size(100);
+        let file = PartitionedFile::new(file_path.to_string(), data_size);
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::parse("memory:///")?, Arc::clone(&source))
+                .with_file(file.clone())
+                .build();
+        let opened = source
+            .create_file_opener(Arc::clone(&object_store), &config, 0)?
+            .open(file.clone())?
+            .await?;
+
+        // `ORDER BY "SortKey" DESC NULLS FIRST, "TieKey" NULLS LAST LIMIT k` with the threshold (5, "m").
+        let tied = col(r#""SortKey""#).eq(df_lit(5_i64));
+        top_k.update(logical2physical(
+            &col(r#""TieKey""#)
+                .lt(df_lit("m"))
+                .and(tied)
+                .or(col(r#""SortKey""#).is_null())
+                .or(col(r#""SortKey""#).gt(df_lit(5_i64))),
+            &schema,
+        ))?;
+
+        let batches = opened.try_collect::<Vec<_>>().await?;
+        let read = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+        // At scan time the leading bound retains all ties, even (5, "x"). Only
+        // the row below the bound is eliminated. The sort still decides the ties.
+        let candidates = record_batch!(
+            (
+                "TieKey",
+                Utf8,
+                vec![
+                    Some("b"),
+                    Some("c"),
+                    Some("x"),
+                    Some("d"),
+                    Some("k"),
+                    Some("z"),
+                    None
+                ]
+            ),
+            (
+                "SortKey",
+                Int64,
+                vec![Some(9), Some(5), Some(5), Some(7), Some(5), None, Some(5)]
+            )
+        )
+        .expect("candidate rows should build");
+        assert_eq!(read, candidates);
+
+        // With the same threshold already known at open, the scan can apply
+        // the entire predicate, including the comparison on the second key.
+        let opened = source
+            .create_file_opener(Arc::clone(&object_store), &config, 0)?
+            .open(file)?
+            .await?;
+        let batches = opened.try_collect::<Vec<_>>().await?;
+        let read = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+        let expected = record_batch!(
+            (
+                "TieKey",
+                Utf8,
+                vec![Some("b"), Some("c"), Some("d"), Some("k"), Some("z")]
+            ),
+            (
+                "SortKey",
+                Int64,
+                vec![Some(9), Some(5), Some(7), Some(5), None]
+            )
+        )
+        .expect("expected rows should build");
+        assert_eq!(read, expected);
+        Ok(())
+    }
+
+    /// A threshold set between batches may leave a contiguous prefix of
+    /// already scheduled rows. Later splits must keep the exact matching tail.
+    #[tokio::test]
+    async fn a_late_threshold_filters_later_splits_and_counts_only_matches_toward_a_limit()
+    -> anyhow::Result<()> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int32Type;
+
+        const ROWS: i32 = 16 * 8192;
+        const MID: i32 = ROWS / 2;
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "/path/multiple_splits.vortex";
+        let size = write_chunked_ascending(Arc::clone(&store), path, 16, 8192).await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("p", DataType::Utf8, false),
+        ]));
+        for (limit, ordered, concurrency) in
+            [(None, true, 1), (Some(5), true, 1), (Some(5), false, 4)]
+        {
+            let filter = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+                vec![
+                    Arc::new(df_expr::Column::new("a", 0)) as PhysicalExprRef,
+                    Arc::new(df_expr::Column::new("p", 1)) as PhysicalExprRef,
+                ],
+                Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(true)))),
+            ));
+            // At open the two-key threshold excludes row 0 because its
+            // payload starts with "0". All later payloads sort after "!".
+            if limit.is_none() {
+                filter.update(logical2physical(
+                    &col("a")
+                        .gt(lit(0_i32))
+                        .or(col("a").eq(lit(0_i32)).and(col("p").lt(lit("!")))),
+                    &schema,
+                ))?;
+            }
+            let mut opener = make_opener(
+                Arc::clone(&store),
+                TableSchema::from(Arc::clone(&schema)),
+                Some(Arc::clone(&filter) as PhysicalExprRef),
+            );
+            opener.projection = ProjectionExprs::from_indices(&[0, 1], &schema);
+            opener.has_output_ordering = ordered;
+            opener.scan_concurrency = Some(concurrency);
+            opener.limit = limit;
+            let mut stream = opener
+                .open(PartitionedFile::new(path.to_string(), size))?
+                .await?;
+            let mut rows = Vec::new();
+            if limit.is_none() {
+                let batch = stream.try_next().await?.expect("first split");
+                rows.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+                assert_eq!(rows.first(), Some(&1));
+                filter.update(logical2physical(&col("a").gt_eq(lit(MID)), &schema))?;
+                while rows.last().is_some_and(|&row| row < MID) {
+                    let batch = stream.try_next().await?.expect("middle split");
+                    rows.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+                }
+            }
+            filter.update(logical2physical(&col("a").gt(lit(ROWS - 6)), &schema))?;
+            while let Some(batch) = stream.try_next().await? {
+                rows.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+            }
+            if !ordered {
+                rows.sort_unstable();
+            }
+            let tail = rows.partition_point(|&row| row < ROWS - 5);
+            if limit.is_some() {
+                assert_eq!(tail, 0);
+            } else {
+                // Readahead may finish a contiguous prefix at each old
+                // threshold. Each update must skip a gap before the next.
+                let mid = rows.partition_point(|&row| row < MID);
+                let first_end = 1 + i32::try_from(mid)?;
+                let middle_end = MID + i32::try_from(tail - mid)?;
+                assert!(first_end < MID, "no split followed the first update");
+                assert!(middle_end < ROWS - 5, "no split followed the second update");
+                assert!(rows[..mid].iter().copied().eq(1..first_end));
+                assert_eq!(rows[mid], MID);
+                assert!(rows[mid..tail].iter().copied().eq(MID..middle_end));
+            }
+            assert_eq!(
+                &rows[tail..],
+                &[ROWS - 5, ROWS - 4, ROWS - 3, ROWS - 2, ROWS - 1]
+            );
+        }
+        Ok(())
     }
 
     /// A hash-join dynamic filter on a partition column, scanned through the

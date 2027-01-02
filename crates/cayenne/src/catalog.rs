@@ -1997,7 +1997,7 @@ impl HeldChanges {
         self.stale.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn reached_log(&self) -> bool {
+    pub(crate) fn reached_log(&self) -> bool {
         self.reached_log.load(std::sync::atomic::Ordering::Acquire)
     }
 
