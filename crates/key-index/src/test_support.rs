@@ -24,6 +24,9 @@ use arrow_schema::DataType;
 use crate::tiered::{IndexRun, RunBuilder};
 use crate::{KeyEncoder, KeyField};
 
+/// The index the tests' paged runs are written for.
+pub(crate) const INDEX: u128 = 0x1D;
+
 pub(crate) fn encoder() -> KeyEncoder {
     KeyEncoder::new(vec![KeyField::new(DataType::Int64, false)]).expect("int64 key")
 }

@@ -87,6 +87,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use super::lookup_index_pages::PagedRunFile;
 use super::memory_account::{CayenneMemoryAccount, IndexBuildReservation, LookupIndexReservation};
 use crate::catalog::{DataWriteGate, MetadataCatalog};
 use crate::metadata::IndexRunRecord;
@@ -97,7 +98,7 @@ use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, FieldRef};
 use async_trait::async_trait;
 use bytes::Bytes;
-use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_common::{ScalarValue, Statistics};
 use datafusion_datasource::{PartitionedFile, file_groups::FileGroup};
 use datafusion_physical_expr::expressions::{
@@ -107,8 +108,8 @@ use datafusion_physical_expr::utils::split_conjunction;
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use futures::StreamExt;
 use key_index::tiered::{
-    Candidate, IndexRun, IndexView, MergeBudget, Prefilled, PreparedFollowed, RunBuilder,
-    TieredIndex,
+    Candidate, IndexRun, IndexView, LoadedPages, MergeBudget, PagedRun, Prefilled,
+    PreparedFollowed, RunBuilder, TieredIndex,
 };
 use key_index::{KeyEncoder, KeyField};
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, WriteMultipart};
@@ -124,6 +125,12 @@ use vortex_datafusion::{
     VortexRuntimeAccessPlanProvider, include_by_index,
 };
 use vortex_session::VortexSession;
+
+mod paging;
+
+use paging::Answer;
+pub use paging::IndexPaging;
+pub(crate) use paging::ProbePages;
 
 /// Runtime index scans accept only small exact build-side key sets, and a
 /// literal lookup at most this many key tuples.
@@ -682,8 +689,11 @@ impl LookupIndexView {
         })
     }
 
+    /// Whether the key's runs, resident or paged, hold the file `path` names. A
+    /// caller that finds no page of a paged run has no answer.
     pub(crate) fn upsert_covers(&self, shape: usize, path: &str) -> bool {
-        self.views[shape].covers(file_name(path))
+        let name = file_name(path);
+        self.views[shape].covers(name) || self.views[shape].covers_paged(name)
     }
 
     /// Whether every key's view covers `path`, ignoring the key on exactly
@@ -698,15 +708,40 @@ impl LookupIndexView {
                     .zip(columns)
                     .all(|(key, column)| &key.name == column))
                 || view.covers(name)
+                || view.covers_paged(name)
         })
     }
 
+    /// The encoded key of each row of `columns`, or `None` when one is NULL.
+    pub(crate) fn upsert_keys(
+        &self,
+        shape: usize,
+        columns: &[ArrayRef],
+    ) -> datafusion_common::Result<Option<Vec<Vec<u8>>>> {
+        if columns.iter().any(|column| column.null_count() != 0) {
+            return Ok(None);
+        }
+        let bound = self.shapes[shape].encoder.bind(columns).map_err(|error| {
+            datafusion_common::exec_datafusion_err!("Indexed upsert key: {error}")
+        })?;
+        let rows = columns.first().map_or(0, arrow::array::Array::len);
+        let key = |row| {
+            let mut key = Vec::new();
+            bound.encode_row(row, &mut key);
+            key
+        };
+        Ok(Some((0..rows).map(key).collect()))
+    }
+
     /// Visits candidate addresses of each row's key over `columns`, in key
-    /// order. Hashed words require stored-value verification.
+    /// order. Hashed words require stored-value verification. `false` when the
+    /// visitor stopped, or `pages` lacks a page of a paged run: the candidates
+    /// visited are then not all of them.
     pub(crate) fn upsert_candidates(
         &self,
         shape: usize,
         columns: &[ArrayRef],
+        pages: &LoadedPages,
         mut visit: impl FnMut(usize, &str, u64) -> bool,
     ) -> datafusion_common::Result<bool> {
         // The ordinary classifier supplies the existing NULL-key error.
@@ -723,16 +758,19 @@ impl LookupIndexView {
         for row in 0..rows {
             encoded.clear();
             bound.encode_row(row, &mut encoded);
-            if self.views[shape]
-                .try_candidates(&encoded, |candidate| {
-                    if visit(row, candidate.file, candidate.position) {
-                        std::ops::ControlFlow::Continue(())
-                    } else {
-                        std::ops::ControlFlow::Break(())
-                    }
-                })
-                .is_break()
-            {
+            let mut visit = |candidate: Candidate<'_>| {
+                if visit(row, candidate.file, candidate.position) {
+                    std::ops::ControlFlow::Continue(())
+                } else {
+                    std::ops::ControlFlow::Break(())
+                }
+            };
+            let view = &self.views[shape];
+            if view.try_candidates(&encoded, &mut visit).is_break() {
+                return Ok(false);
+            }
+            let answered = view.try_paged_candidates(&encoded, pages, &mut visit);
+            if !answered.is_ok_and(|flow| flow.is_continue()) {
                 return Ok(false);
             }
         }
@@ -742,9 +780,10 @@ impl LookupIndexView {
     /// Every key's current view of `shapes`, taken together.
     fn of(shapes: Shapes) -> Self {
         let views: Vec<IndexView> = shapes.iter().map(|shape| shape.index.view()).collect();
-        let rows = views
-            .first()
-            .map_or(0, |view| view.run_list().iter().map(|run| run.len()).sum());
+        let rows = views.first().map_or(0, |view| {
+            let resident: usize = view.run_list().iter().map(|run| run.len()).sum();
+            resident + view.paged_runs().map(|run| run.len()).sum::<usize>()
+        });
         Self {
             shapes,
             views,
@@ -772,7 +811,8 @@ impl LookupIndexView {
             .collect()
     }
 
-    /// Whether every key's view covers the file `path` names.
+    /// Whether every key's resident runs hold the file `path` names.
+    #[cfg(test)]
     pub(crate) fn covers(&self, path: &str) -> bool {
         let name = file_name(path);
         self.views.iter().all(|view| view.covers(name))
@@ -782,19 +822,21 @@ impl LookupIndexView {
     /// `shape`, grouped by file name, each file's positions sorted and
     /// distinct; only those in the files `only` names, when it is given.
     /// `None` when more than `max_rows` would be selected: callers never use
-    /// a partial answer.
+    /// a partial answer. Paged runs are looked up in `pages`; without the pages
+    /// that takes, the hit says that it has no answer for their files.
     fn probe_keys(
         &self,
         shape: usize,
         keys: &[Option<Vec<u8>>],
         max_rows: Option<usize>,
         only: Option<&HashSet<&str>>,
+        pages: Option<&LoadedPages>,
     ) -> Option<ProbeHit> {
         let present: Vec<&[u8]> = keys.iter().flatten().map(Vec::as_slice).collect();
         let mut by_file: HashMap<String, Vec<u64>> = HashMap::new();
         let mut selected = 0_usize;
         let mut over = false;
-        self.views[shape].candidates_batch(&present, |_, Candidate { file, position }| {
+        let mut select = |Candidate { file, position }: Candidate<'_>| {
             if only.is_some_and(|only| !only.contains(file)) {
                 return;
             }
@@ -803,6 +845,17 @@ impl LookupIndexView {
             if !over {
                 by_file.entry(file.to_string()).or_default().push(position);
             }
+        };
+        let view = &self.views[shape];
+        view.candidates_batch(&present, |_, candidate| select(candidate));
+        let answered = pages.is_some_and(|pages| {
+            present.iter().all(|key| {
+                view.try_paged_candidates(key, pages, |candidate| {
+                    select(candidate);
+                    std::ops::ControlFlow::Continue(())
+                })
+                .is_ok()
+            })
         });
         if over {
             return None;
@@ -817,6 +870,7 @@ impl LookupIndexView {
             shape: self.shapes[shape].label.clone(),
             per_file: by_file,
             rows,
+            paged: answered,
         })
     }
 }
@@ -826,6 +880,8 @@ struct ProbeHit {
     /// Candidate positions by file name.
     per_file: HashMap<String, Vec<u64>>,
     rows: usize,
+    /// Whether the candidates include those of every paged run.
+    paged: bool,
 }
 
 /// A resolved row selection awaiting the scan's own file list. Nothing is
@@ -834,10 +890,16 @@ struct ProbeHit {
 #[derive(Clone)]
 pub(crate) struct LookupSelection {
     state: Arc<LookupIndexState>,
-    index: Arc<LookupIndexView>,
+    answer: Answer,
     shape: String,
     per_file: HashMap<String, Vec<u64>>,
     rows: usize,
+}
+
+/// The keys a scan's filters pin, encoded.
+pub(crate) struct PinnedKeys {
+    pub(crate) shape: usize,
+    pub(crate) encoded: Vec<Option<Vec<u8>>>,
 }
 
 /// The result of probing a fully pinned lookup-index key.
@@ -861,8 +923,8 @@ impl LookupSelection {
     /// only when it holds a candidate, and then read at those positions. A
     /// file it does not cover is kept and read in full. `table_plans` is the
     /// provider the scan would otherwise attach, which carries the table's
-    /// position-delete vectors. Also returns whether any scan file was not
-    /// covered, so the caller can have it indexed.
+    /// position-delete vectors. Also returns whether any scan file is not
+    /// indexed, so the caller can have it indexed.
     pub(crate) fn restrict(
         self,
         file_groups: Vec<FileGroup>,
@@ -875,6 +937,7 @@ impl LookupSelection {
     ) {
         let mut uncovered = 0_usize;
         let mut covered = 0_usize;
+        let mut unindexed = false;
         let file_groups: Vec<FileGroup> = file_groups
             .into_iter()
             .filter_map(|group| {
@@ -883,11 +946,12 @@ impl LookupSelection {
                     .into_iter()
                     .filter(|file| {
                         let path: &str = file.object_meta.location.as_ref();
-                        if self.index.covers(path) {
+                        if self.answer.covers(path) {
                             covered += 1;
                             self.per_file.contains_key(file_name(path))
                         } else {
                             uncovered += 1;
+                            unindexed |= !self.answer.index.indexes(path);
                             true
                         }
                     })
@@ -916,20 +980,15 @@ impl LookupSelection {
         };
         // Nothing to narrow when no file read is indexed, or none is left.
         if covered == 0 || candidate_files == 0 {
-            return (file_groups, None, explain, uncovered > 0);
+            return (file_groups, None, explain, unindexed);
         }
         let provider = LookupAccessPlanProvider {
             state: self.state,
-            index: self.index,
+            answer: self.answer,
             selections: self.per_file,
             table: table_plans,
         };
-        (
-            file_groups,
-            Some(Arc::new(provider)),
-            explain,
-            uncovered > 0,
-        )
+        (file_groups, Some(Arc::new(provider)), explain, unindexed)
     }
 }
 
@@ -942,7 +1001,7 @@ impl LookupSelection {
 /// selected — instead of replacing it.
 struct LookupAccessPlanProvider {
     state: Arc<LookupIndexState>,
-    index: Arc<LookupIndexView>,
+    answer: Answer,
     /// Candidate positions by file name.
     selections: HashMap<String, Vec<u64>>,
     table: Arc<dyn VortexAccessPlanProvider>,
@@ -950,7 +1009,7 @@ struct LookupAccessPlanProvider {
 
 /// Runtime row selection derived from a completed hash-join dynamic filter.
 pub(crate) struct RuntimeLookupSelection {
-    index: Arc<LookupIndexView>,
+    answer: Answer,
     /// The ready-made plan for each covered file holding a candidate row, by
     /// file name, so a file open shares it instead of copying the positions.
     plans: HashMap<String, Arc<VortexAccessPlan>>,
@@ -963,10 +1022,10 @@ impl RuntimeLookupSelection {
     /// the index does not cover is read as planned, and a covered one only
     /// when it holds a candidate.
     pub(crate) fn may_hold(&self, path: &str) -> bool {
-        !self.index.covers(path) || self.plans.contains_key(file_name(path))
+        !self.answer.covers(path) || self.plans.contains_key(file_name(path))
     }
 
-    fn new(index: Arc<LookupIndexView>, per_file: HashMap<String, Vec<u64>>) -> Self {
+    fn new(answer: Answer, per_file: HashMap<String, Vec<u64>>) -> Self {
         let plans = per_file
             .into_iter()
             .map(|(name, positions)| {
@@ -976,7 +1035,7 @@ impl RuntimeLookupSelection {
             })
             .collect();
         Self {
-            index,
+            answer,
             plans,
             empty: Arc::new(
                 VortexAccessPlan::default().with_selection(include_by_index(&Buffer::empty())),
@@ -995,7 +1054,7 @@ struct RuntimeLookupFilterIdentity {
 /// What a runtime probe decided.
 enum RuntimeProbe {
     /// A selection for the covered files. `uncovered` when some scan file is
-    /// not covered, which is read as planned and should be indexed.
+    /// not indexed, and should be.
     Selection {
         selection: RuntimeLookupSelection,
         uncovered: bool,
@@ -1111,6 +1170,11 @@ impl DynamicLookupAccessPlanProvider {
         if dynamic.snapshot_generation() != identity.generation {
             return None;
         }
+        let pages = if self.index.has_paged(identity.spec) {
+            Box::pin(self.load_pages(&current, identity.spec)).await
+        } else {
+            None
+        };
         let state = Arc::clone(&self.state);
         let index = Arc::clone(&self.index);
         let scan_files = Arc::clone(&self.scan_files);
@@ -1122,7 +1186,8 @@ impl DynamicLookupAccessPlanProvider {
                 state.record_runtime_fallback();
                 return RuntimeProbe::Declined;
             };
-            state.probe_runtime_filter(identity.spec, &index, &scan_files, &keys)
+            let pages = pages.as_ref().map(ProbePages::pages);
+            state.probe_runtime_filter(identity.spec, &index, &scan_files, &keys, pages)
         })
         .await;
         match probed {
@@ -1145,6 +1210,19 @@ impl DynamicLookupAccessPlanProvider {
                 None
             }
         }
+    }
+
+    /// The pages of paged runs that the keys of the completed filter `current`
+    /// need.
+    async fn load_pages(&self, current: &Arc<dyn PhysicalExpr>, spec: usize) -> Option<ProbePages> {
+        let (state, index) = (Arc::clone(&self.state), Arc::clone(&self.index));
+        let current = Arc::clone(current);
+        let keys = tokio::task::spawn_blocking(move || {
+            let keys = in_list_keys(&current, &state.specs[spec].columns)?;
+            index.shapes[spec].encode_keys(&keys).ok()
+        });
+        let keys = keys.await.ok()??;
+        self.state.probe_pages(&self.index, spec, &keys).await
     }
 
     fn request_build(&self) {
@@ -1276,7 +1354,7 @@ impl VortexAccessPlanProvider for LookupAccessPlanProvider {
     fn access_plan_for_file(&self, file: &PartitionedFile) -> Option<Arc<VortexAccessPlan>> {
         let path: &str = file.object_meta.location.as_ref();
         let table_plan = self.table.access_plan_for_file(file);
-        if !self.index.covers(path) {
+        if !self.answer.covers(path) {
             // A file the index does not cover is read exactly as the table
             // would read it.
             return table_plan;
@@ -1316,7 +1394,7 @@ impl VortexRuntimeAccessPlanProvider for DynamicLookupAccessPlanProvider {
         let selection = self.resolve(predicate).await?;
         let path: &str = file.object_meta.location.as_ref();
         // A file the pinned view does not cover is read as planned.
-        if !selection.index.covers(path) {
+        if !selection.answer.covers(path) {
             return None;
         }
         self.state
@@ -1545,6 +1623,18 @@ pub(crate) struct LookupIndexState {
     /// again once the pool has that room, since on a table nobody writes to
     /// nothing else would.
     merge_wanted: AtomicUsize,
+    /// When paging runs out last failed, until it next succeeds.
+    paging_failed: Mutex<Option<Instant>>,
+    /// Whether a newer provider of the table took over its persisted runs.
+    paging_replaced: AtomicBool,
+    /// Whether a task waits to reconcile the runs of the latest writes.
+    settling: AtomicBool,
+    /// Whether a write finished since the last settling began.
+    settle_again: AtomicBool,
+    /// When runs were last paged out.
+    paged_out: Mutex<Option<Instant>>,
+    /// Large writes whose runs are being finished in the background.
+    finishing: AtomicUsize,
     schedule: Mutex<BuildSchedule>,
     /// Whether runs have been published yet, so only the first is logged at
     /// `info`.
@@ -1652,6 +1742,12 @@ impl LookupIndexState {
             live_files: Mutex::new(None),
             merging: AtomicBool::new(false),
             merge_wanted: AtomicUsize::new(0),
+            paging_failed: Mutex::new(None),
+            paging_replaced: AtomicBool::new(false),
+            settling: AtomicBool::new(false),
+            settle_again: AtomicBool::new(false),
+            paged_out: Mutex::new(None),
+            finishing: AtomicUsize::new(0),
             schedule: Mutex::new(BuildSchedule::default()),
             published_once: AtomicBool::new(false),
             refusal: WarnOnce::default(),
@@ -1817,9 +1913,13 @@ impl LookupIndexState {
             store,
             table,
             root,
+            location.as_str(),
             keys,
             (coordinator, owner),
         ));
+        if persisted_runs.paging.is_some() {
+            self.account.pages_out(self);
+        }
         let state = Arc::clone(self);
         // Cancellation while waiting does no work; after acquisition the worker
         // retains the operation lock until every mutation has completed.
@@ -1896,9 +1996,12 @@ impl LookupIndexState {
             let view = state.published();
             persisted_runs.loaded.store(true, Ordering::Release);
             persisted_runs.schedule(view.persisted_views());
-            Some((files, live.iter().filter(|name| view.covers(name)).count()))
+            Some((files, live.iter().filter(|name| view.indexes(name)).count()))
         })
         .await;
+        if self.paging_due() {
+            self.maybe_merge();
+        }
         if bytes > 0
             && let Ok(Some((files, covered))) = covered
         {
@@ -2116,7 +2219,14 @@ impl LookupIndexState {
             self.report_refusal();
             return false;
         }
-        for (shape, runs) in self.shapes.load().iter().zip(loaded.runs) {
+        let refused = loaded.refused;
+        for ((shape, runs), paged) in (self.shapes.load().iter())
+            .zip(loaded.runs)
+            .zip(loaded.paged)
+        {
+            // First, so that a run paged out before a crash keeps its files
+            // from the resident run it was written from.
+            shape.index.publish_paged(paged, &live_names);
             if followed {
                 shape.index.reconcile(&live_names);
                 shape.index.publish_followed(runs, &live_names);
@@ -2128,6 +2238,9 @@ impl LookupIndexState {
         self.charge_held();
         drop(publishing);
         self.report_coverage();
+        if refused {
+            self.report_refusal();
+        }
         true
     }
 
@@ -2160,7 +2273,9 @@ impl LookupIndexState {
                 .iter()
                 .map(|shape| {
                     let view = shape.index.view();
-                    let covered = live.iter().filter(|file| view.covers(file)).count();
+                    let covered = (live.iter())
+                        .filter(|file| view.covers(file) || view.covers_paged(file))
+                        .count();
                     (shape.label.clone(), covered, live.len() - covered)
                 })
                 .collect(),
@@ -2263,6 +2378,7 @@ impl LookupIndexState {
     /// Reports that the pool refused a run, once until runs fit again.
     fn report_refusal(&self) {
         self.memory_refused.lock().runs = Some(Instant::now());
+        self.account.page_out_others();
         self.counters
             .builds_unpublished
             .fetch_add(1, Ordering::Relaxed);
@@ -2316,6 +2432,8 @@ impl LookupIndexState {
             if !fits {
                 drop(publishing);
                 self.report_refusal();
+                // Paging runs out may make the room.
+                self.maybe_merge();
                 return false;
             }
             let shapes = self.shapes.load();
@@ -2372,12 +2490,12 @@ impl LookupIndexState {
     /// publish never rebuilds it, so no write waits for that). One at a time,
     /// and each merge or rewrite only within its [`MergeReservation`].
     /// Returns whether it started the work.
-    fn maybe_merge(self: &Arc<Self>) -> bool {
+    pub(super) fn maybe_merge(self: &Arc<Self>) -> bool {
         let busy = self.shapes.load().iter().any(|shape| {
             self.merge_due(&shape.index)
                 || shape.index.filter_overfull()
                 || shape.index.rewrite_due()
-        });
+        }) || self.paging_due();
         if !busy {
             self.merge_wanted.store(0, Ordering::Release);
             return false;
@@ -2390,13 +2508,24 @@ impl LookupIndexState {
             return false;
         };
         let state = Arc::clone(self);
+        let merging = paging::Merging(Arc::clone(self));
+        let tasks = runtime.clone();
         // Merging decodes and re-encodes runs: CPU work for the blocking pool.
         runtime.spawn_blocking(move || {
             let wanted = state.merge_shapes();
             state
                 .merge_wanted
                 .store(wanted.unwrap_or(0), Ordering::Release);
-            state.merging.store(false, Ordering::Release);
+            if !state.paging_due() {
+                drop(merging);
+                return;
+            }
+            tasks.spawn(async move {
+                state.page_runs().await;
+                drop(merging);
+                // Work that came due meanwhile found this running.
+                state.maybe_merge();
+            });
         });
         true
     }
@@ -2547,9 +2676,14 @@ impl LookupIndexState {
                 .is_some_and(|(snapshot, set)| snapshot == snapshot_id && *set == file_set)
             {
                 drop(reconciled);
+                self.settle_seen(live);
                 // Nothing retired, but a merge the pool had no room for may
                 // fit now.
-                self.retry_refused_merge();
+                if self.paging_due() {
+                    self.maybe_merge();
+                } else {
+                    self.retry_refused_merge();
+                }
                 return;
             }
             *reconciled = Some((snapshot_id.to_string(), file_set));
@@ -2558,10 +2692,12 @@ impl LookupIndexState {
         *self.live_files.lock() = Some(Arc::new(
             live.iter().map(|&name| name.to_string()).collect(),
         ));
-        let followed = self
-            .persisted_runs
-            .get()
-            .is_some_and(|runs| runs.native_catalog().is_some() && !runs.writes.allows());
+        let persisted = self.persisted_runs.get();
+        if let Some(persisted) = persisted {
+            persisted.forget_refused_files(|file| live.contains(file));
+        }
+        let followed =
+            persisted.is_some_and(|runs| runs.native_catalog().is_some() && !runs.writes.allows());
         let publishing = self.publish_lock.lock();
         let mut changed = false;
         for shape in self.shapes.load().iter() {
@@ -2739,7 +2875,9 @@ impl LookupIndexState {
             return;
         };
         let state = Arc::clone(self);
+        let finishing_runs = paging::Finishing::of(self);
         runtime.spawn(async move {
+            let _finishing = finishing_runs;
             let rows = builders.first().map_or(0, RunBuilder::rows);
             let finishing = Instant::now();
             match finish_runs(builders).await {
@@ -2975,54 +3113,65 @@ impl LookupIndexState {
         self.specs[shape].label()
     }
 
-    /// Resolves a candidate row selection for `values_for` (see
-    /// [`Self::matched_shape`]) against the view the scan pinned. A fallback
-    /// carries the reason for `EXPLAIN`; the caller records the final outcome
-    /// once [`LookupSelection::restrict`] has seen its files.
+    /// The keys `values_for` pins (see [`Self::matched_shape`]), encoded for the
+    /// view the scan pinned, or why it cannot be looked up, for `EXPLAIN`.
     ///
     /// `values_for` must only answer for predicates that compare the bare
     /// column with values: see the module's note on column-side casts. The
     /// keys are every combination of the columns' values, all probed in one
     /// batch; more than [`RUNTIME_INDEX_MAX_KEYS`] combinations, or more than
     /// [`RUNTIME_INDEX_MAX_ROWS`] candidates for several keys, decline.
+    pub(crate) fn pinned_keys(
+        &self,
+        index: &LookupIndexView,
+        values_for: &dyn Fn(&str) -> Option<Vec<ScalarValue>>,
+    ) -> Result<PinnedKeys, Box<LookupIndexExplain>> {
+        let Some(shape) = self.matched_shape(values_for) else {
+            return Err(Box::new(LookupIndexExplain::scanned(
+                None,
+                LookupIndexScanReason::NoKeyPinned,
+            )));
+        };
+        let scanned = |reason| {
+            let label = Some(self.shape_label(shape).to_string());
+            Box::new(LookupIndexExplain::scanned(label, reason))
+        };
+        // `matched_shape` found every column pinned, so a missing product is
+        // one past the bound.
+        let keys = key_tuples(&self.specs[shape].columns, values_for)
+            .ok_or_else(|| scanned(LookupIndexScanReason::TooManyKeys))?;
+        let encoded = index.shapes[shape]
+            .encode_keys(&keys)
+            .map_err(|_| scanned(LookupIndexScanReason::ValueNotIndexable))?;
+        Ok(PinnedKeys { shape, encoded })
+    }
+
+    /// Resolves the candidate rows of `keys` in the view the scan pinned, with
+    /// the pages loaded for them ([`Self::probe_pages`]). The caller records the
+    /// final outcome once [`LookupSelection::restrict`] has seen its files.
     pub(crate) fn probe(
         self: &Arc<Self>,
         index: &Arc<LookupIndexView>,
-        values_for: &dyn Fn(&str) -> Option<Vec<ScalarValue>>,
+        keys: &PinnedKeys,
+        pages: Option<&ProbePages>,
     ) -> LookupProbe {
-        let Some(shape) = self.matched_shape(values_for) else {
-            return LookupProbe::Fallback(LookupIndexExplain::scanned(
-                None,
-                LookupIndexScanReason::NoKeyPinned,
-            ));
-        };
-        let label = self.shape_label(shape).to_string();
-        // `matched_shape` found every column pinned, so a missing product is
-        // one past the bound.
-        let Some(keys) = key_tuples(&self.specs[shape].columns, values_for) else {
-            return LookupProbe::Fallback(LookupIndexExplain::scanned(
-                Some(label),
-                LookupIndexScanReason::TooManyKeys,
-            ));
-        };
         // One key keeps every candidate, as an equality lookup always has;
         // several are bounded like a runtime key set.
-        let max_rows = (keys.len() > 1).then_some(RUNTIME_INDEX_MAX_ROWS);
-        let Ok(encoded) = index.shapes[shape].encode_keys(&keys) else {
+        let max_rows = (keys.encoded.len() > 1).then_some(RUNTIME_INDEX_MAX_ROWS);
+        let pages = pages.map(ProbePages::pages);
+        let Some(hit) = index.probe_keys(keys.shape, &keys.encoded, max_rows, None, pages) else {
             return LookupProbe::Fallback(LookupIndexExplain::scanned(
-                Some(label),
-                LookupIndexScanReason::ValueNotIndexable,
-            ));
-        };
-        let Some(hit) = index.probe_keys(shape, &encoded, max_rows, None) else {
-            return LookupProbe::Fallback(LookupIndexExplain::scanned(
-                Some(label),
+                Some(self.shape_label(keys.shape).to_string()),
                 LookupIndexScanReason::TooManyCandidates,
             ));
         };
         LookupProbe::Selection(LookupSelection {
             state: Arc::clone(self),
-            index: Arc::clone(index),
+            answer: Answer {
+                index: Arc::clone(index),
+                shape: keys.shape,
+                paged: hit.paged,
+            },
             shape: hit.shape,
             per_file: hit.per_file,
             rows: hit.rows,
@@ -3043,6 +3192,7 @@ impl LookupIndexState {
         index: &Arc<LookupIndexView>,
         scan_files: &[ObjectMeta],
         keys: &[Vec<ScalarValue>],
+        pages: Option<&LoadedPages>,
     ) -> RuntimeProbe {
         let label = self.shape_label(spec);
         // The view spans every file of the table; this scan answers only for
@@ -3051,10 +3201,19 @@ impl LookupIndexState {
             .iter()
             .map(|file| file_name(file.location.as_ref()))
             .collect();
-        let covered = read.iter().filter(|name| index.covers(name)).count();
-        if covered == 0 {
+        let mut answer = Answer {
+            index: Arc::clone(index),
+            shape: spec,
+            paged: pages.is_some(),
+        };
+        let unindexed = read.iter().any(|name| !index.indexes(name));
+        if !read.iter().any(|name| answer.covers(name)) {
             self.record_probe(label, Coverage::Unindexed);
-            return RuntimeProbe::IndexUnusable;
+            return if unindexed || read.is_empty() {
+                RuntimeProbe::IndexUnusable
+            } else {
+                RuntimeProbe::Declined
+            };
         }
         let max_rows = RUNTIME_INDEX_MIN_ROWS
             .max(index.rows / 1_000)
@@ -3062,13 +3221,17 @@ impl LookupIndexState {
         let hit = index.shapes[spec]
             .encode_keys(keys)
             .ok()
-            .and_then(|encoded| index.probe_keys(spec, &encoded, Some(max_rows), Some(&read)));
+            .and_then(|encoded| {
+                index.probe_keys(spec, &encoded, Some(max_rows), Some(&read), pages)
+            });
         let Some(hit) = hit else {
             self.record_runtime_fallback();
             return RuntimeProbe::Declined;
         };
         // An uncovered file is read in full whatever the covered ones hold, so
         // a probe reads nothing only when every file the scan reads is covered.
+        answer.paged = hit.paged;
+        let covered = read.iter().filter(|name| answer.covers(name)).count();
         let uncovered = read.len() - covered;
         if hit.rows == 0 && uncovered == 0 {
             // Every file is indexed and none holds a key: nothing is read.
@@ -3082,8 +3245,8 @@ impl LookupIndexState {
             );
         }
         RuntimeProbe::Selection {
-            selection: RuntimeLookupSelection::new(Arc::clone(index), hit.per_file),
-            uncovered: uncovered > 0,
+            selection: RuntimeLookupSelection::new(answer, hit.per_file),
+            uncovered: unindexed,
         }
     }
 
@@ -3479,8 +3642,11 @@ pub(crate) struct PersistedRuns {
     catalog: Arc<dyn MetadataCatalog>,
     table_id: String,
     writes: DataWriteGate,
+    paging: Option<IndexPaging>,
     /// The directory every key's run directory sits in.
     root: object_store::path::Path,
+    /// The same directory on the local disk, when that is where it is.
+    local_root: Option<std::path::PathBuf>,
     /// Per key, the name of the directory its runs persist in.
     keys: Vec<String>,
     /// Whether the persisted runs have been loaded. Until then a sync would
@@ -3503,6 +3669,8 @@ pub(crate) struct PersistedRuns {
     /// Runs handled by a data commit. A runtime build may later reuse a name.
     write_runs: Mutex<HashMap<RunId, std::sync::Weak<IndexRun>>>,
     skipped: Mutex<HashMap<RunId, CoveredFiles>>,
+    /// Runs that memory was refused to when the table opened.
+    refused: Mutex<HashMap<RunId, CoveredFiles>>,
     /// In the object-native location: run files kept unregistered because all
     /// the data files they cover can still be read, so the same run may be
     /// built again and register the same file. Each sync retires those whose
@@ -3524,6 +3692,8 @@ pub(crate) struct PersistedTable {
     pub(crate) table_id: String,
     pub(crate) in_flight: Arc<super::uncommitted_files::UncommittedFiles>,
     pub(crate) writes: DataWriteGate,
+    /// Whether and when runs are paged out.
+    pub(crate) paging: Option<IndexPaging>,
 }
 
 /// Field order keeps decoded runs and prepared filters charged until freed.
@@ -3536,6 +3706,7 @@ pub(crate) struct PreparedFollowedRuns {
 
 struct LoadedRuns {
     runs: Vec<Vec<IndexRun>>,
+    paged: Vec<Vec<PagedRun>>,
     bytes: u64,
     reservation: Option<LookupIndexReservation>,
     refused: bool,
@@ -3614,6 +3785,7 @@ impl PersistedRuns {
         store: Arc<dyn ObjectStore>,
         table: PersistedTable,
         root: object_store::path::Path,
+        location: &str,
         keys: Vec<String>,
         ownership: (Arc<PersistenceCoordinator>, Arc<()>),
     ) -> Self {
@@ -3622,6 +3794,7 @@ impl PersistedRuns {
             table_id,
             in_flight,
             writes,
+            paging,
         } = table;
         Self {
             in_flight,
@@ -3632,7 +3805,11 @@ impl PersistedRuns {
             catalog,
             table_id,
             writes,
+            paging,
             root,
+            local_root: (url::Url::parse(location).ok())
+                .filter(|location| location.scheme() == "file")
+                .and_then(|location| location.to_file_path().ok()),
             keys,
             loaded: AtomicBool::new(false),
             pending: Mutex::new(None),
@@ -3640,6 +3817,7 @@ impl PersistedRuns {
             covering: Mutex::new(HashMap::new()),
             write_runs: Mutex::new(HashMap::new()),
             skipped: Mutex::new(HashMap::new()),
+            refused: Mutex::new(HashMap::new()),
             kept: Mutex::new(HashSet::new()),
         }
     }
@@ -3654,7 +3832,7 @@ impl PersistedRuns {
         root: object_store::path::Path,
         location: String,
     ) {
-        let coordinator = PersistenceCoordinator::for_location(location);
+        let coordinator = PersistenceCoordinator::for_location(location.clone());
         let mut generation = Arc::clone(&coordinator.owner).lock_owned().await;
         if !table.writes.allows() {
             return;
@@ -3666,6 +3844,7 @@ impl PersistedRuns {
             store,
             table,
             root,
+            &location,
             Vec::new(),
             (coordinator, owner),
         );
@@ -3825,6 +4004,10 @@ impl PersistedRuns {
             .map(|record| (record.index_key, record.run_name))
             .collect();
         for (key, view) in views {
+            let paged = paging::paged_dir(key);
+            for file in view.paged_runs().filter_map(|run| PagedRunFile::of(run)) {
+                existing.remove(&(paged.clone(), file.name().to_string()));
+            }
             for run in view.run_list() {
                 let name = run_file_name(&run);
                 let files: Vec<String> = run.files().iter().map(ToString::to_string).collect();
@@ -3925,6 +4108,19 @@ impl PersistedRuns {
         // What is left is registered but no longer wanted: runs merged or
         // retired since, and runs of a key the table no longer has.
         for id in existing {
+            let refused = self.refused.lock().get(&id).cloned();
+            if let Some(files) = refused {
+                let dir = paging::resident_dir(&id.0);
+                let covered = |file: &String| {
+                    views.iter().any(|(key, view)| {
+                        key == dir && (view.covers(file) || view.covers_paged(file))
+                    })
+                };
+                if !files.iter().all(covered) {
+                    continue;
+                }
+                self.refused.lock().remove(&id);
+            }
             // Deduplication can trim a run to the files the write kept.
             // Keep that registration while the local view still uses its source.
             let source = self
@@ -4004,13 +4200,8 @@ impl PersistedRuns {
                 .remove_index_run(&self.table_id, key, name)
                 .await
                 .map_err(|e| format!("unregister {path}: {e}"))?;
-            return match self.store.delete(&path).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-                Err(error) => {
-                    tracing::debug!(table = %self.table_name, run_file = %path, %error, "An unregistered persisted secondary index run was not deleted; a successful open can retry cleanup");
-                    Ok(())
-                }
-            };
+            PagedRunFile::delete(&self.store, &path).await;
+            return Ok(());
         };
         let id = (key.to_string(), name.to_string());
         let known = self.covering.lock().get(&id).cloned();
@@ -4147,21 +4338,39 @@ impl PersistedRuns {
             .retain(|(key, name), _| registered.contains(&(key, name)));
     }
 
+    /// Keeps a run that memory was refused to registered, for the next open to
+    /// load, until other runs cover its files.
+    async fn keep_refused(&self, key: &str, name: &str, path: &object_store::path::Path) {
+        if let Some(files) = self.describe(path, name).await {
+            let id = (key.to_string(), name.to_string());
+            self.refused.lock().insert(id, files.into());
+        }
+    }
+
     async fn load_registered(
         &self,
         keys: &[String],
-        registered: Vec<IndexRunRecord>,
+        mut registered: Vec<IndexRunRecord>,
         account: Option<&Arc<CayenneMemoryAccount>>,
         held: &HashSet<RunId>,
         replica: Option<(&LookupIndexView, &HashSet<String>)>,
     ) -> Result<LoadedRuns, PersistedReadError> {
         let mut loaded = LoadedRuns {
             runs: keys.iter().map(|_| Vec::new()).collect(),
+            paged: keys.iter().map(|_| Vec::new()).collect(),
             bytes: 0,
             reservation: account.and_then(|account| account.try_reserve_lookup_index(0)),
             refused: false,
         };
         let mut kept = HashSet::new();
+        if let Some(account) = account
+            && self.paging.is_some()
+            && replica.is_none()
+            && self.writes.allows()
+        {
+            self.load_paged(keys, &mut registered, account, &mut loaded, &mut kept)
+                .await?;
+        }
         let mut reads = Vec::new();
         let progress = replica.map(|_| RunLoadProgress::new());
         let read = |slot, path, record| {
@@ -4238,6 +4447,17 @@ impl PersistedRuns {
                             loaded.runs[*slot].push(run);
                         }
                         Ok(None) => {}
+                        // Paging out the others makes room to index its files again.
+                        Err(PersistedReadError::BudgetRefused)
+                            if self.paging.is_some()
+                                && replica.is_none()
+                                && self.writes.allows() =>
+                        {
+                            loaded.refused = true;
+                            self.keep_refused(&record.index_key, &record.run_name, path)
+                                .await;
+                            kept.insert(path.clone());
+                        }
                         Err(
                             error @ (PersistedReadError::BudgetRefused
                             | PersistedReadError::Interrupted { .. }),
@@ -4590,13 +4810,12 @@ impl PersistedRuns {
             }
             return;
         }
+        self.remove_unfinished().await;
         for meta in listed {
             if kept.contains(&meta.location) {
                 continue;
             }
-            if let Err(error) = self.store.delete(&meta.location).await {
-                tracing::debug!(table = %self.table_name, run_file = %meta.location, %error, "An unregistered persisted secondary index run was not deleted; the next open retries");
-            }
+            PagedRunFile::delete(&self.store, &meta.location).await;
         }
     }
 }
@@ -4657,11 +4876,19 @@ async fn describe_run_file_with_progress(
     name: &str,
     progress: Option<&RunLoadProgress>,
 ) -> object_store::Result<Option<Vec<String>>> {
+    let paged = path.extension() == Some("prun");
     let size = store.head(path).await?.size;
     let mut end = DESCRIBE_FIRST_READ.min(size);
     loop {
         let bytes = fetch_run_range(store, path, 0..end, progress).await?;
-        match IndexRun::describe(&bytes) {
+        let described = if paged {
+            PagedRun::describe(&bytes)
+        } else {
+            IndexRun::describe(&bytes)
+        };
+        match described {
+            // A paged run's name is unique, not derived from its files.
+            Ok(Some(described)) if paged => return Ok(Some(described.files)),
             Ok(Some(described)) => {
                 return Ok((described.file_name() == name).then_some(described.files));
             }
@@ -5243,7 +5470,7 @@ pub(crate) async fn verify_against_read_back(
 ) -> Result<LookupIndexVerification, String> {
     let (covered, uncovered): (Vec<ObjectMeta>, Vec<ObjectMeta>) = files
         .into_iter()
-        .partition(|file| view.covers(file.location.as_ref()));
+        .partition(|file| view.indexes(file.location.as_ref()));
     // In groups, as a background build reads them, so that a table larger than the
     // builds' share of the pool can be verified too.
     let mut read: Vec<Vec<Arc<IndexRun>>> = vec![Vec::new(); view.shapes.len()];
@@ -5255,6 +5482,20 @@ pub(crate) async fn verify_against_read_back(
         rest = &rest[group.files..];
         for (runs, run) in read.iter_mut().zip(finish_runs(group.builders).await?) {
             runs.push(Arc::new(run));
+        }
+    }
+    let mut paged = Vec::with_capacity(read.len());
+    {
+        let names: HashSet<&str> = (covered.iter())
+            .map(|file| file_name(file.location.as_ref()))
+            .collect();
+        for (shape, read) in read.iter().enumerate() {
+            paged.push(if view.has_paged(shape) {
+                let read = entries_of(read, &names);
+                Some(state.paged_entries(&view, shape, &names, &read).await?)
+            } else {
+                None
+            });
         }
     }
     // Decoding every entry of both is CPU work, like building them.
@@ -5269,12 +5510,28 @@ pub(crate) async fn verify_against_read_back(
             uncovered_files: uncovered.len(),
             ..LookupIndexVerification::default()
         };
-        for ((shape, read), key) in view.views.iter().zip(read).zip(view.shapes.iter()) {
+        for (((shape, read), key), paged) in
+            (view.views.iter().zip(read).zip(view.shapes.iter())).zip(paged)
+        {
             let runs = shape.run_list();
-            report
-                .runs_per_shape
-                .push(runs.iter().map(|run| run.file_name()).collect());
-            let published = entries_of(&runs, &names);
+            let paged_files = shape.paged_runs().filter_map(|run| PagedRunFile::of(run));
+            report.runs_per_shape.push(
+                (runs.iter().map(|run| run.file_name()))
+                    .chain(paged_files.map(|file| file.name().to_string()))
+                    .collect(),
+            );
+            let mut published = entries_of(&runs, &names);
+            if let Some((entries, rows)) = paged {
+                // Found by the words read back, so any other is only counted.
+                if entries.len() as u64 != rows {
+                    report.mismatches.push(format!(
+                        "{}: the paged runs hold {rows} rows, of which the read-back index has {}",
+                        key.label,
+                        entries.len()
+                    ));
+                }
+                published.extend(entries);
+            }
             let read = entries_of(&read, &names);
             diff_entries(&key.label, &published, &read, &mut report);
         }
@@ -5288,9 +5545,7 @@ pub(crate) async fn verify_against_read_back(
 mod tests {
     use super::*;
     use arrow::array::{Int64Array, StringArray};
-    use datafusion::execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, UnboundedMemoryPool,
-    };
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
 
     fn unbounded_pool() -> Arc<dyn MemoryPool> {
         Arc::new(UnboundedMemoryPool::default())
@@ -5739,7 +5994,7 @@ mod tests {
         let scan = [scan_file("table/snapshot/a.vortex")];
         let before = state.counters();
         let probed =
-            state.probe_runtime_filter(0, &view, &scan, &[vec![ScalarValue::Int64(Some(2))]]);
+            state.probe_runtime_filter(0, &view, &scan, &[vec![ScalarValue::Int64(Some(2))]], None);
         let after = state.counters();
         assert!(
             matches!(
@@ -5943,7 +6198,7 @@ mod tests {
     /// The rows a lookup of `tenant` selects, sorted: `(file, position)`.
     fn rows_of_tenant(state: &Arc<LookupIndexState>, tenant: i64) -> Vec<(String, u64)> {
         let view = state.published();
-        let hit = selection(state.probe(&view, &tenant_values(&[tenant])));
+        let hit = selection(probe(state, &view, &tenant_values(&[tenant])));
         let mut rows: Vec<(String, u64)> = hit
             .per_file
             .iter()
@@ -6350,6 +6605,7 @@ mod tests {
         let state = tenant_state(&pool);
         let loaded = LoadedRuns {
             runs: vec![vec![IndexRun::from_bytes(&bytes).expect("reads back")]],
+            paged: vec![Vec::new()],
             bytes: bytes.len() as u64,
             reservation: state.account.try_reserve_lookup_index(heap_bytes),
             refused: false,
@@ -6781,8 +7037,10 @@ mod tests {
                 table_id: table_id.clone(),
                 in_flight: Arc::default(),
                 writes: DataWriteGate::open(),
+                paging: None,
             },
             data.join(super::super::constants::LOOKUP_INDEX_DIR_NAME),
+            TABLE,
             vec![key.clone()],
             (
                 PersistenceCoordinator::for_location(TABLE.to_owned()),
@@ -6870,6 +7128,7 @@ mod tests {
                     table_id: "keyed".to_owned(),
                     in_flight: Arc::clone(&in_flight),
                     writes: DataWriteGate::open(),
+                    paging: None,
                 },
                 &datafusion::datasource::listing::ListingTableUrl::parse("s3://bucket/keyed/")
                     .expect("run location"),
@@ -6966,6 +7225,7 @@ mod tests {
                                 table_id: name.to_owned(),
                                 in_flight: Arc::default(),
                                 writes: DataWriteGate::open(),
+                                paging: None,
                             },
                             &datafusion::datasource::listing::ListingTableUrl::parse(format!(
                                 "s3://bucket/{name}/"
@@ -7036,6 +7296,17 @@ mod tests {
                     .map(|v| ScalarValue::Int64(Some(*v)))
                     .collect()
             })
+        }
+    }
+
+    fn probe(
+        state: &Arc<LookupIndexState>,
+        view: &Arc<LookupIndexView>,
+        values_for: &dyn Fn(&str) -> Option<Vec<ScalarValue>>,
+    ) -> LookupProbe {
+        match state.pinned_keys(view, values_for) {
+            Ok(keys) => state.probe(view, &keys, None),
+            Err(explain) => LookupProbe::Fallback(*explain),
         }
     }
 
@@ -7135,7 +7406,7 @@ mod tests {
             vec![1, 4, 9],
             vec![3, 3, 99],
         ] {
-            let hit = selection(state.probe(&view, &tenant_values(&tenants)));
+            let hit = selection(probe(&state, &view, &tenant_values(&tenants)));
             let mut expected: Vec<(String, u64)> = truth
                 .iter()
                 .filter(|((tenant, _), _)| tenants.contains(tenant))
@@ -7166,7 +7437,9 @@ mod tests {
                 .expect("bounded");
             let encoded = state.shapes.load()[1].encode_keys(&keys).expect("encodes");
             assert_eq!(encoded.iter().filter(|key| key.is_none()).count(), 1);
-            let hit = view.probe_keys(1, &encoded, None, None).expect("unbounded");
+            let hit = view
+                .probe_keys(1, &encoded, None, None, None)
+                .expect("unbounded");
             let mut expected: Vec<(String, u64)> = ["s0", "s2"]
                 .iter()
                 .filter_map(|service| truth.get(&(tenant, Some((*service).to_string()))))
@@ -7178,7 +7451,7 @@ mod tests {
         }
         // A NULL literal matches nothing.
         let null = |column: &str| (column == "tenant").then(|| vec![ScalarValue::Int64(None)]);
-        assert!(selection(state.probe(&view, &null)).per_file.is_empty());
+        assert!(selection(probe(&state, &view, &null)).per_file.is_empty());
     }
 
     /// Every key persists its runs in a directory of its own, named by a
@@ -7229,7 +7502,7 @@ mod tests {
 
         // Key 1 is at rows 0 and 2 of `a`; `b` is unindexed, so read whole.
         let (groups, provider, explain, uncovered) =
-            selection(state.probe(&view, &tenant_values(&[1])))
+            selection(probe(&state, &view, &tenant_values(&[1])))
                 .restrict(group(&["a.vortex", "b.vortex"]), no_table_plans());
         assert!(uncovered);
         assert_eq!(
@@ -7259,7 +7532,7 @@ mod tests {
 
         // A key in no covered file drops `a` but still reads `b`: the coverage
         // is partial.
-        let (groups, _, explain, uncovered) = selection(state.probe(&view, &tenant_values(&[7])))
+        let (groups, _, explain, uncovered) = selection(probe(&state, &view, &tenant_values(&[7])))
             .restrict(group(&["a.vortex", "b.vortex"]), no_table_plans());
         assert!(uncovered);
         assert_eq!(
@@ -7280,7 +7553,7 @@ mod tests {
         // Only covered files: full coverage, and an answer of no rows reads
         // nothing.
         let (groups, provider, explain, uncovered) =
-            selection(state.probe(&view, &tenant_values(&[7])))
+            selection(probe(&state, &view, &tenant_values(&[7])))
                 .restrict(group(&["a.vortex"]), no_table_plans());
         assert!(!uncovered && groups.is_empty() && provider.is_none());
         assert_eq!(
@@ -7289,8 +7562,9 @@ mod tests {
         );
 
         // Only uncovered files: nothing to narrow.
-        let (_, provider, explain, uncovered) = selection(state.probe(&view, &tenant_values(&[1])))
-            .restrict(group(&["b.vortex"]), no_table_plans());
+        let (_, provider, explain, uncovered) =
+            selection(probe(&state, &view, &tenant_values(&[1])))
+                .restrict(group(&["b.vortex"]), no_table_plans());
         assert!(uncovered && provider.is_none());
         assert_eq!(
             explain.outcome,
@@ -7321,7 +7595,7 @@ mod tests {
             (&[][..], &["b.vortex"][..], Coverage::Unindexed),
         ] {
             let before = counts(&state);
-            let selection = selection(state.probe(&view, &tenant_values(&[1])));
+            let selection = selection(probe(&state, &view, &tenant_values(&[1])));
             let (_, _, protected_explain, _) = selection
                 .clone()
                 .restrict(group(protected), no_table_plans());
