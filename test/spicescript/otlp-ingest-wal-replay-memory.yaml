@@ -1,7 +1,7 @@
 name: otlp-ingest-wal-replay-memory
-duration: 7s
+duration: 15s
 description: >
-  Read the same uncommitted exports on the writer, a replica and the
+  Read acknowledged 5K and 512-record exports on the writer, a replica and the
   reopened writer. The query memory limit leaves room for the rows and a
   distinct aggregate, but not a copy of each IPC body per column buffer.
 sources:
@@ -40,36 +40,48 @@ steps:
   - query: SELECT count(*) FROM otel_logs
     expect: { rows: [[0]] }
     only: replica
-  - background: { id: held, otlp-logs: { exports: 32, records: 5000 } }
+  - background: { id: held, otlp-logs: { exports: 128, records: 5000 }, concurrency: 128 }
     only: writer
   - stop-background: held
     only: writer
   - assert-log: { contains: "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish" }
     eventually: 10s
     only: writer
-  # The generator names bodies writer/held/<1..32>/<0..4999>. Count and
-  # uniqueness over exactly this domain check for omissions and duplicates.
+  - background: { id: burst, otlp-logs: { exports: 128, records: 512 }, concurrency: 128 }
+    only: writer
+  - stop-background: burst
+    only: writer
+  - query: |
+      SELECT ${captured.held_acked_records} AS "HeldRows",
+             ${captured.burst_acked_records} AS "BurstRows"
+    expect: { rows: [[640000, 65536]] }
+    only: writer
+  # The generator numbers exports from 1 and records from 0. Each body
+  # identifies exactly one row. Check the cardinality of each domain and
+  # uniqueness across both so a duplicate cannot mask an omitted record.
   - query: &read |
       SELECT count(*), count(DISTINCT body),
-             count(*) FILTER (WHERE regexp_like(body, '^writer/held/([1-9]|[12][0-9]|3[0-2])/(0|[1-9][0-9]{0,2}|[1-4][0-9]{3})$'))
+             count(*) FILTER (WHERE regexp_like(body, '^writer/held/([1-9]|[1-9][0-9]|1[01][0-9]|12[0-8])/(0|[1-9][0-9]{0,2}|[1-4][0-9]{3})$')),
+             count(*) FILTER (WHERE regexp_like(body, '^writer/burst/([1-9]|[1-9][0-9]|1[01][0-9]|12[0-8])/(0|[1-9][0-9]?|[1-4][0-9]{2}|50[0-9]|51[01])$'))
       FROM otel_logs
-    expect: &all { rows: [[160000, 160000, 160000]] }
+    expect: &all { rows: [[705536, 705536, 640000, 65536]] }
     only: writer
   - query: *read
     expect: *all
     only: replica
+  # In lexical order, 99 sorts after 9 because "/" precedes every digit.
   - query: &sorted |
       SELECT body
       FROM (
         SELECT body, row_number() OVER (ORDER BY body) AS rn
         FROM otel_logs
       )
-      WHERE rn IN (1, 160000)
+      WHERE rn IN (1, 705536)
       ORDER BY rn
-    expect: &ends { rows: [['writer/held/1/0'], ['writer/held/9/999']] }
+    expect: &ends { rows: [['writer/burst/1/0'], ['writer/held/99/999']] }
     only: replica
   - query: &top SELECT body FROM otel_logs ORDER BY body DESC LIMIT 1
-    expect: &last { rows: [['writer/held/9/999']] }
+    expect: &last { rows: [['writer/held/99/999']] }
     only: replica
   - kill-spiced: {}
     only: replica
@@ -86,13 +98,15 @@ steps:
     only: replica
   - kill-spiced: {}
     only: replica
+  - assert-log: { count: { "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish": 1 } }
+    only: writer
   - kill-spiced: {}
     only: writer
   - start: {}
     only: writer
-  - assert-log: { contains: "Replaying 32 acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log, after record 0" }
+  - assert-log: { contains: "Replaying 256 acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log, after record 0" }
     only: writer
-  - assert-log: { count: { "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish": '>=2' } }
+  - assert-log: { count: { "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish": 2 } }
     eventually: 10s
     only: writer
   - query: *read
@@ -103,6 +117,16 @@ steps:
     only: writer
   - query: *top
     expect: *last
+    only: writer
+  - assert-log: { count: { "Replaying 256 acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log, after record 0": 1 } }
+    only: writer
+  - kill-spiced: {}
+    only: writer
+  # Require a fresh replay at the same cursor after the writer queries.
+  # Log counts accumulate across restarts of the same variant.
+  - start: {}
+    only: writer
+  - assert-log: { count: { "Replaying 256 acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log, after record 0": 2 } }
     only: writer
   - kill-spiced: {}
     only: writer
