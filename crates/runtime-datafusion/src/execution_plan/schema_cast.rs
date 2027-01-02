@@ -2098,11 +2098,11 @@ mod tests {
         ]))
     }
 
-    /// `input`'s `attrs[name]` as each name, after its columns `columns`.
+    /// `input`'s `attrs[path]` as each path, its names parted by dots, after its columns `columns`.
     fn fields_projected(
         input: Arc<dyn ExecutionPlan>,
         columns: &[&str],
-        names: &[&str],
+        paths: &[&str],
     ) -> Arc<dyn ExecutionPlan> {
         let schema = input.schema();
         let column = |name: &str| physical_col(name, &schema).expect("column");
@@ -2110,17 +2110,18 @@ mod tests {
             .iter()
             .map(|name| ProjectionExpr::new(column(name), *name))
             .collect();
-        exprs.extend(names.iter().map(|name| {
+        exprs.extend(paths.iter().map(|path| {
+            let mut args = vec![column("attrs")];
+            args.extend(path.split('.').map(|name| {
+                Arc::new(Literal::new(ScalarValue::from(name))) as Arc<dyn PhysicalExpr>
+            }));
             let field = ScalarFunctionExpr::try_new(
                 datafusion::functions::core::get_field(),
-                vec![
-                    column("attrs"),
-                    Arc::new(Literal::new(ScalarValue::from(*name))),
-                ],
+                args,
                 &schema,
                 Arc::new(ConfigOptions::default()),
             );
-            ProjectionExpr::new(Arc::new(field.expect("get_field")), *name)
+            ProjectionExpr::new(Arc::new(field.expect("get_field")), *path)
         }));
         Arc::new(ProjectionExec::try_new(exprs, input).expect("projection"))
     }
@@ -2281,42 +2282,40 @@ mod tests {
             &["b"],
         );
 
-        // `get_field(value, 'a')` over one column of `data_type`, which the cast does not change.
-        let lookup = |data_type: DataType| {
-            let schema = Arc::new(Schema::new(vec![Field::new("stored", data_type, true)]));
-            let column = new_empty_array(schema.field(0).data_type());
-            let renamed = projected(
-                storage_scan_with(&schema, vec![column]),
-                &[("stored", "value")],
-            );
+        // A lookup of `path` in one column `attrs` of `data_type`, which the cast does not change.
+        let lookup = |data_type: &DataType, path: &str| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "stored",
+                data_type.clone(),
+                true,
+            )]));
+            let scan = storage_scan_with(&schema, vec![new_empty_array(data_type)]);
+            let renamed = projected(scan, &[("stored", "attrs")]);
             let target = renamed.schema();
-            let cast = cast_over(renamed, target);
-            let value = physical_col("value", &cast.schema()).expect("column");
-            let field = ScalarFunctionExpr::try_new(
-                datafusion::functions::core::get_field(),
-                vec![value, Arc::new(Literal::new(ScalarValue::from("a")))],
-                &cast.schema(),
-                Arc::new(ConfigOptions::default()),
-            );
-            let exprs = vec![ProjectionExpr::new(
-                Arc::new(field.expect("get_field")),
-                "found",
-            )];
-            Arc::new(ProjectionExec::try_new(exprs, cast).expect("projection"))
-                as Arc<dyn ExecutionPlan>
+            fields_projected(cast_over(renamed, target), &[], &[path])
+        };
+        let in_struct = |data_type: &DataType| {
+            DataType::Struct(Fields::from(vec![Field::new("s", data_type.clone(), true)]))
         };
         let entries = Fields::from(vec![
             Field::new("key", DataType::Utf8, false),
             Field::new("value", DataType::Int32, true),
         ]);
         let entries = Field::new("entries", DataType::Struct(entries), false);
-        let map_key = lookup(DataType::Map(Arc::new(entries), false));
-        let null_column = lookup(DataType::Null);
+        let map = DataType::Map(Arc::new(entries), false);
 
         for (case, plan) in [
             ("a computed expression", computed),
-            ("a map key", map_key),
-            ("a field of a NULL column", null_column),
+            ("a map key", lookup(&map, "a")),
+            (
+                "a key of a map in a struct",
+                lookup(&in_struct(&map), "s.a"),
+            ),
+            ("a field of a NULL column", lookup(&DataType::Null, "a")),
+            (
+                "a field of a NULL column in a struct",
+                lookup(&in_struct(&DataType::Null), "s.a"),
+            ),
             ("a field of a struct the cast retypes", retyped_struct),
             (
                 "a struct field beside a dropped column the cast retypes",
