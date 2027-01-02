@@ -116,10 +116,11 @@ runs:
         INPUT_PACKAGE: ${{ inputs.package }}
         INPUT_PROFILE: ${{ inputs.profile }}
       run: |
-        # Do not forward the job's OIDC request credentials to dependency builds.
+        # Forward neither the job's OIDC request credentials nor the `mc` client's store
+        # credentials (setup-minio) to dependency builds.
         unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
         features="${INPUT_FEATURES}"
-        cargo build --locked -p "${INPUT_PACKAGE}" --profile "${INPUT_PROFILE}" ${features:+--features "$features"}
+        env -u MC_HOST_spice-minio cargo build --locked -p "${INPUT_PACKAGE}" --profile "${INPUT_PROFILE}" ${features:+--features "$features"}
 
     - name: Show sccache stats
       if: always() && steps.sccache.conclusion == 'success' && env.SCCACHE_SETUP == 'true'

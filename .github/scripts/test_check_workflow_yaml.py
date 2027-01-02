@@ -1389,6 +1389,11 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
             "endpoint": "${{ inputs.minio_endpoint }}", "session-policy": "compiler-cache", "export-env": "false",
         })
         self.assertLess(steps.index(exchange), steps.index(cache))
+        # Nor does the build see the OIDC request variables or the credentials setup-minio exports.
+        [build] = [step for step in steps if step.get("name") == "Build"]
+        self.assertIn("unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL\n", build["run"])
+        self.assertIn("\nenv -u MC_HOST_spice-minio cargo build --locked ", build["run"])
+        self.assertIn("MC_HOST_spice-minio", (root / "actions" / "setup-minio" / "action.yml").read_text())
         self.assertEqual(cache["if"], "steps.compiler-cache.outputs.session-token != ''")
         self.assertEqual(cache["with"], {
             "minio_endpoint": "${{ inputs.minio_endpoint }}",
@@ -3113,10 +3118,10 @@ cp "$EXPECTED_KEY" "$4"
         unset = "unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL"
 
         # Any command of a tool that can compile, whichever one it is.
-        build_command = re.compile(r"(?:^|[\s;&|(`'\"/])(?:cargo|make|rustc|\$\(MAKE\))(?:[\s;'\"]|$)")
+        build_command = re.compile(r"(?:^|[\s;&|(`'\"/])(?:cargo|make|rustc|\$[({]?MAKE[)}]?)(?:[\s;'\"]|$)")
 
         def build_lines(step):
-            lines = [re.sub(r'\becho\s+"[^"]*"', "", line).strip() for line in str(step.get("run", "")).splitlines()]
+            lines = [re.sub(r'\becho\s+"[^"$`]*"', "", line).strip() for line in str(step.get("run", "")).splitlines()]
             return [i for i, line in enumerate(lines) if not line.startswith("#") and build_command.search(line)]
 
         def unset_before(step):
