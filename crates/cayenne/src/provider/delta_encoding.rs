@@ -53,8 +53,8 @@ limitations under the License.
 //! a transient staged stream (e.g. the off-fence mem-tier checkpoint) that
 //! compaction rewrites, so it skips the full cascade regardless of size. Level
 //! `7` is the explicit opt-out (byte-for-byte the pre-feature behavior).
-//! Maintenance writes ([`WriteClass::Maintenance`]) always use the full default
-//! regardless of the configured level.
+//! Maintenance writes ignore the configured delta level. Only the optional
+//! light first merge overrides their full encoding.
 //!
 //! ## Stored JSON key columns
 //!
@@ -487,8 +487,9 @@ pub(crate) enum WriteClass {
     /// inline-memtable flushes. Subject to `cayenne_delta_encoding`.
     Delta,
     /// A maintenance rewrite: compaction outputs, sorted rewrites, overwrites.
-    /// Always encoded with the full default strategy — the output is the
-    /// long-lived artifact whose encoding quality pays for scan throughput.
+    /// Encoded with the full default strategy unless the policy overrides the
+    /// level: the output is the long-lived artifact whose encoding quality pays
+    /// for scan throughput.
     Maintenance,
 }
 
@@ -515,6 +516,8 @@ pub(crate) enum EncodeBudgetUse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WritePolicy {
     pub(crate) class: WriteClass,
+    /// Use ingest encoding without changing maintenance scheduling or sorting.
+    pub(crate) encoding_level_override: Option<u8>,
     pub(crate) fan_out: crate::provider::table::EncodeFanOut,
     pub(crate) encode_budget: EncodeBudgetUse,
     pub(crate) routing: ShardRouting,
@@ -582,6 +585,7 @@ impl WritePolicy {
         marks_unsketched: true,
         side_by_side_writes: 1,
         single_file: false,
+        encoding_level_override: None,
     };
 
     /// The append of a refresh, written as one, into a table that holds rows. It
@@ -625,6 +629,7 @@ impl WritePolicy {
         marks_unsketched: false,
         side_by_side_writes: 1,
         single_file: false,
+        encoding_level_override: None,
     };
 
     /// A maintenance rewrite that must emit ONE sequence of files, whatever the
@@ -641,6 +646,7 @@ impl WritePolicy {
         marks_unsketched: false,
         side_by_side_writes: 1,
         single_file: false,
+        encoding_level_override: None,
     };
 
     /// This policy, for a write of new rows: its files are committed as
@@ -669,7 +675,7 @@ impl WritePolicy {
     }
 }
 
-/// Level used for every [`WriteClass::Maintenance`] write: the full default
+/// Default level for [`WriteClass::Maintenance`]: the full default
 /// `BtrBlocks` cascade. Aliases the metadata constant so the config default
 /// and the mapping boundary can't drift apart.
 pub const FULL_LEVEL: u8 = DELTA_ENCODING_FULL_LEVEL;

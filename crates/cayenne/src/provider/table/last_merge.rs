@@ -81,7 +81,7 @@ impl CayenneTableProvider {
                     },
                     None,
                     Some(Arc::clone(&outputs) as Arc<dyn VortexWriteObserver>),
-                    self.table_schema(),
+                    self.subset_merge_schema(),
                 )
                 .await?;
             written = written.saturating_add(n);

@@ -211,6 +211,12 @@ use vortex_datafusion::VortexAccessPlanProvider;
 use vortex_datafusion::VortexRuntimeAccessPlanProvider;
 use vortex_datafusion::VortexWriteObserver;
 
+static LIGHT_FIRST_MERGE: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("SPICED_TEST_LIGHT_FIRST_MERGE").as_deref() == Ok("1"));
+
+static MERGE_STRING_VIEWS: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("SPICED_TEST_MERGE_STRING_VIEWS").as_deref() == Ok("1"));
+
 static SORT_CHECK_STATS_FIRST: LazyLock<bool> =
     LazyLock::new(|| std::env::var("SPICED_TEST_SORT_CHECK_STATS_FIRST").as_deref() != Ok("0"));
 
@@ -4380,6 +4386,8 @@ pub struct CayenneTableProvider {
     /// Measure the cost of storing JSON keys on identical merge inputs.
     #[cfg(test)]
     test_skip_json_shred: bool,
+    merge_string_views: bool,
+    light_first_merge: bool,
     /// Test-only: while set, a grouped subset rewrite plans every group but writes
     /// all but the last, as a lost group would, so a test sees the pass refuse to
     /// commit a merge missing rows.
@@ -19325,6 +19333,8 @@ impl CayenneTableProvider {
             test_merge_groups: Arc::default(),
             #[cfg(test)]
             test_skip_json_shred: false,
+            merge_string_views: *MERGE_STRING_VIEWS,
+            light_first_merge: *LIGHT_FIRST_MERGE,
             #[cfg(test)]
             test_drop_last_merge_group: Arc::default(),
             #[cfg(test)]
@@ -20560,6 +20570,7 @@ impl CayenneTableProvider {
 
         let super::delta_encoding::WritePolicy {
             class: write_class,
+            encoding_level_override,
             fan_out,
             encode_budget,
             routing,
@@ -20739,10 +20750,13 @@ impl CayenneTableProvider {
         // under `auto` every delta encodes with a light scheme set (skipping the
         // per-file BtrBlocks strategy search + FSST training that dominates
         // encode cost) and is re-encoded properly when compaction folds it.
-        // Maintenance writes (compaction, rewrites, overwrites) always use the
-        // full default strategy. See `provider::delta_encoding`.
-        let encoding_level =
-            super::delta_encoding::effective_level(self.context.delta_encoding(), write_class);
+        // Maintenance writes (compaction, rewrites, overwrites) use the full
+        // default strategy unless the policy overrides the level: a light first
+        // merge stays maintenance for permits, sorting and indexes. See
+        // `provider::delta_encoding`.
+        let encoding_level = encoding_level_override.unwrap_or_else(|| {
+            super::delta_encoding::effective_level(self.context.delta_encoding(), write_class)
+        });
         let shard_config = self
             .write_shard_config(
                 target_partitions,
@@ -22600,6 +22614,8 @@ impl CayenneTableProvider {
             test_merge_groups: Arc::clone(&self.test_merge_groups),
             #[cfg(test)]
             test_skip_json_shred: self.test_skip_json_shred,
+            merge_string_views: self.merge_string_views,
+            light_first_merge: self.light_first_merge,
             #[cfg(test)]
             test_drop_last_merge_group: Arc::clone(&self.test_drop_last_merge_group),
             #[cfg(test)]
@@ -34494,7 +34510,7 @@ impl CayenneTableProvider {
             to_write.pop();
         }
 
-        let (target_partitions, estimated_bytes, write_policy) = if one_writer {
+        let (target_partitions, estimated_bytes, mut write_policy) = if one_writer {
             // One ordered stream written serially: each file holds a slice of
             // it, or a key's subsequence of it on a partitioned table, in the
             // sort columns' order, which the writer checks before the file
@@ -34524,6 +34540,16 @@ impl CayenneTableProvider {
                 super::delta_encoding::WritePolicy::MAINTENANCE,
             )
         };
+        // A pick can also carry larger files with position deletes.
+        if self.light_first_merge
+            && tier == super::compaction::Tier::Small
+            && picked_files
+                .files
+                .iter()
+                .all(|file| file.object_meta.size < tiers.small_max_bytes)
+        {
+            write_policy.encoding_level_override = Some(super::delta_encoding::AUTO_LIGHT_LEVEL);
+        }
         let target_file_size = self.context.target_file_size_bytes();
         let task_ctx = state.task_ctx();
         let rows_written = if wide {
@@ -34607,13 +34633,16 @@ impl CayenneTableProvider {
                     let stream =
                         datafusion_physical_plan::execute_stream(Arc::clone(plan), task_ctx)
                             .map_err(|source| Error::DataFusion { source })?;
-                    self.write_to_snapshot(
+                    self.write_to_snapshot_with_schema(
                         stream,
                         target_file_size,
                         new_snapshot_id,
                         target_partitions,
                         estimated_bytes,
                         write_policy,
+                        None,
+                        None,
+                        self.subset_merge_schema(),
                     )
                     .await
                 }
@@ -35602,6 +35631,17 @@ impl CayenneTableProvider {
             .collect())
     }
 
+    // Scan and writer must agree or the writer casts the views back to offsets.
+    // Key-based deletion filters use a row converter built for the stored types.
+    fn subset_merge_schema(&self) -> SchemaRef {
+        let schema = self.table_schema();
+        if self.merge_string_views && self.pk_deletion_strategy.is_position_based() {
+            viewify_read_schema(&schema)
+        } else {
+            schema
+        }
+    }
+
     /// Plans each of `groups`' merge for a small-file subset rewrite: its scan
     /// of `scan_snapshot_id`, its deletion filter, and its rows put in `order`.
     /// Returns the plans to write, apart from them each group's deletion filter,
@@ -35635,7 +35675,7 @@ impl CayenneTableProvider {
                     None,
                     &scan_config,
                     scan_ordering.clone(),
-                    None,
+                    self.merge_string_views.then(|| self.subset_merge_schema()),
                     self.table_schema(),
                     false,
                     Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
@@ -64915,9 +64955,10 @@ impl CayenneTableProvider {
         let allow_runtime_lookup = lookup_index_explain.is_some();
         // The reference schema the Vortex decode targets. Internal reads
         // (compaction, keyset, stats) pass `None` -> stored `Utf8`/`Binary`,
-        // keeping re-encoded files unchanged. The query path passes the
-        // view-typed read schema so the scan output matches the advertised
-        // `TableProvider::schema()` and downstream joins plan on view arrays.
+        // keeping re-encoded files unchanged. The query path, and a subset merge
+        // reading string views, pass the view-typed read schema so the scan
+        // output matches what the consumer plans on; file statistics still
+        // describe the stored types.
         let base_schema =
             read_schema_override.unwrap_or_else(|| Arc::clone(&file_statistics_schema));
         let table_url = Self::snapshot_listing_url(
