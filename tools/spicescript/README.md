@@ -56,7 +56,7 @@ target/debug/testoperator script --from $HOME/.spice/bin/spiced \
 # Every instance as a scheduler with one executor, over node mTLS:
 target/debug/testoperator script --cluster test/spicescript/query-coverage.yaml
 # Known-failing scripts of one group, without waiting out every limit:
-target/debug/testoperator script --max-wait 20s test/spicescript/known-failing/clickhouse
+target/debug/testoperator script --max-wait 20s test/spicescript/known-failing/mssql
 # One matrix combination and one variant of a script:
 target/debug/testoperator script --matrix src=clickhouse --variant cayenne test/spicescript/full-refresh-chaos.yaml
 # Parse only:

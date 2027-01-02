@@ -375,9 +375,9 @@ fn supports_expression_for(
     if uses_a_stored_value(expr, scope) {
         return false;
     }
-    // A local parent can still federate its input projection. Check every
-    // computed output, including folded literals and CASE expressions, against
-    // the native driver's decimal decoding limit.
+    // A decimal of more than 18 digits is read from a column but never computed
+    // by ClickHouse, including folded literals and CASE expressions. A local
+    // parent can still federate its input projection.
     if !matches!(expr, Expr::Column(_)) {
         let Ok(data_type) = expr.get_type(scope) else {
             return false;
@@ -473,7 +473,7 @@ fn supports_expression_for(
         Expr::Between(between) => [&between.expr, &between.low, &between.high]
             .iter()
             .all(|arg| non_decimal(arg, scope)),
-        // Native decimal SUM widens to a precision the driver cannot decode;
+        // ClickHouse widens a decimal SUM to another precision than DataFusion;
         // decimal AVG returns a rounded Float64, and the standard deviation and
         // variance answer `nan` for NULL. Windows have the same result types as
         // their corresponding ordinary aggregate.
