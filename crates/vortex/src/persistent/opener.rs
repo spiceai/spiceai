@@ -24,7 +24,7 @@ use datafusion_expr::Operator;
 use datafusion_physical_expr::DynamicFilterTracking;
 use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::conjunction;
-use datafusion_physical_expr::projection::ProjectionExprs;
+use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr::split_conjunction;
 use datafusion_physical_expr::utils::collect_columns;
@@ -33,6 +33,7 @@ use datafusion_physical_expr::utils::split_disjunction;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::replace_columns_with_literals;
 use datafusion_physical_plan::expressions as df_expr;
+use datafusion_physical_plan::filter::batch_filter;
 use datafusion_physical_plan::metrics::Count;
 use datafusion_pruning::FilePruner;
 use futures::FutureExt;
@@ -126,6 +127,13 @@ impl BoundFilters {
     /// entry, so the oldest entry goes once this many are held. An open that
     /// still wants a dropped entry binds a new tree.
     const CAPACITY: usize = 64;
+
+    /// Whether `predicate` binds to `dtype`. Adds no entry: the scan may still bind another
+    /// predicate, and an unused one would push out a tree that open scans share.
+    fn accepts(&self, predicate: Expression, dtype: &DType) -> bool {
+        let key = (predicate, dtype.clone());
+        self.entries.read().bindings.contains_key(&key) || key.0.bind(dtype).is_ok()
+    }
 
     fn bind(
         &self,
@@ -464,51 +472,6 @@ impl FileOpener for VortexOpener {
             let filter = filter.map(rewrite_for_file).transpose()?;
             let projection = projection.try_map_exprs(rewrite_for_file)?;
 
-            let ProcessedProjection {
-                scan_projection,
-                leftover_projection,
-                pushed_down: projection_pushdown,
-            } = if projection_pushdown {
-                expr_convertor.split_projection(
-                    projection.clone(),
-                    &this_file_schema,
-                    &projected_physical_schema,
-                )?
-            } else {
-                // When projection pushdown is disabled, read only the required columns
-                // and apply the full projection after the scan.
-                expr_convertor.no_pushdown_projection(projection.clone(), &this_file_schema)?
-            };
-
-            // The schema of the stream returned from the vortex scan.
-            // We use a reference schema for types that don't roundtrip (Dictionary, Utf8, etc.).
-            // The scan takes the projection bound to the file's type; a point read
-            // optimizes the unbound projection against that type before binding it.
-            let bound_scan_projection = scan_projection.bind(vxf.dtype()).map_err(|e| {
-                exec_datafusion_err!("Couldn't get the dtype for the underlying Vortex scan: {e}")
-            })?;
-            let scan_dtype = bound_scan_projection.dtype().clone();
-
-            // When projection pushdown is enabled, the scan outputs the projected columns.
-            // When disabled, the scan outputs raw columns and the projection is applied after.
-            let scan_reference_schema = if projection_pushdown {
-                projected_physical_schema
-            } else {
-                // Build schema from the raw columns being read
-                let column_indices = projection.column_indices();
-                let fields: Vec<_> = column_indices
-                    .into_iter()
-                    .map(|idx| this_file_schema.field(idx).clone())
-                    .collect();
-                Schema::new_with_metadata(fields, this_file_schema.metadata().clone())
-            };
-            let stream_schema =
-                calculate_physical_schema(&scan_dtype, &scan_reference_schema, &session.arrow())?;
-
-            let leftover_projection = leftover_projection
-                .try_map_exprs(|expr| reassign_expr_columns(expr, &stream_schema))?;
-            let projector = leftover_projection.make_projector(&stream_schema)?;
-
             // We share our layout readers with others partitions in the scan, so we can only need to read each layout in each file once.
             let mut layout_reader =
                 shared_layout_reader(&layout_reader, &file.object_meta.location, &vxf)?;
@@ -583,14 +546,10 @@ impl FileOpener for VortexOpener {
             // still engages under position-delete scans. Filters Vortex can't translate
             // (`skipped_dynamic`) are dropped here but still feed the coarser per-file
             // `FilePruner`/`PrunableStream` above.
+            let mut residual = None;
             let mut followed = Vec::new();
             let filter = filter
                 .and_then(|f| {
-                    // Verify that all filters we've accepted from DataFusion get pushed down.
-                    // This will only fail if the user has not configured a suitable
-                    // PhysicalExprAdapterFactory on the file source to handle rewriting the
-                    // expression to handle missing/reordered columns in the Vortex file.
-
                     let PushdownConjuncts {
                         pushed,
                         pushed_from_dynamic,
@@ -601,14 +560,29 @@ impl FileOpener for VortexOpener {
                         expr_convertor.as_ref(),
                         &f,
                         &this_file_schema,
-                    ) {
+                    )
+                    .and_then(|conjuncts| {
+                        conjuncts.retain_bindable(|conjuncts| {
+                            let predicate = make_vortex_predicate(
+                                expr_convertor.as_ref(),
+                                conjuncts,
+                                &this_file_schema,
+                            )?;
+                            Ok(predicate.is_none_or(|predicate| {
+                                bound_filters.accepts(predicate, vxf.dtype())
+                            }))
+                        })
+                    }) {
                         Ok(conjuncts) => conjuncts,
                         Err(err) => return Some(Err(err)),
                     };
 
+                    // A file can store a type Vortex cannot evaluate the filter on, e.g. an
+                    // integer or JSON read as a string. DataFusion already removed the
+                    // filter, so evaluate it on this file's batches.
                     if !unpushed.is_empty() {
                         tracing::debug!(filters = ?unpushed, "VortexSource accepted filters that could not be pushed down");
-                        return Some(Err(exec_datafusion_err!("VortexSource accepted but failed to push {} filters; configure a PhysicalExprAdapterFactory that can rewrite missing or reordered columns before pushdown", unpushed.len())));
+                        residual = Some(conjunction(unpushed));
                     }
 
                     if !skipped_dynamic.is_empty() {
@@ -667,11 +641,80 @@ impl FileOpener for VortexOpener {
                 .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file's type: {e}"))?;
             let filter = bound_filter;
 
+            // A residual reads raw file columns before aliases and computed projections.
+            // Include its inputs even when the query only projects a count.
+            let inputs = if let Some(predicate) = &residual {
+                ProjectionExprs::new(projection.iter().cloned().chain([
+                    ProjectionExpr::new(Arc::clone(predicate), "predicate"),
+                ]))
+            } else {
+                projection.clone()
+            };
+            // The scan takes the projection bound to the file's type; a point read
+            // optimizes the unbound projection against that type before binding it.
+            let no_pushdown = || {
+                Ok::<_, DataFusionError>(ProcessedProjection {
+                    leftover_projection: projection.clone(),
+                    ..expr_convertor.no_pushdown_projection(inputs.clone(), &this_file_schema)?
+                })
+            };
+            let mut processed = if projection_pushdown && residual.is_none() {
+                expr_convertor.split_projection(
+                    projection.clone(),
+                    &this_file_schema,
+                    &projected_physical_schema,
+                )?
+            } else {
+                no_pushdown()?
+            };
+            let mut bound = processed.scan_projection.bind(vxf.dtype());
+            if bound.is_err() && processed.pushed_down {
+                // As with a filter, the file's stored type can rule out an expression.
+                processed = no_pushdown()?;
+                bound = processed.scan_projection.bind(vxf.dtype());
+            }
+            let bound_scan_projection = bound.map_err(|e| {
+                exec_datafusion_err!("Couldn't get the dtype for the underlying Vortex scan: {e}")
+            })?;
+            let ProcessedProjection {
+                scan_projection,
+                leftover_projection,
+                pushed_down: projection_pushdown,
+            } = processed;
+
+            // The schema of the stream returned from the vortex scan.
+            // We use a reference schema for types that don't roundtrip (Dictionary, Utf8, etc.).
+            let scan_dtype = bound_scan_projection.dtype().clone();
+
+            // When projection pushdown is enabled, the scan outputs the projected columns.
+            // When disabled, the scan outputs raw columns and the projection is applied after.
+            let scan_reference_schema = if projection_pushdown {
+                projected_physical_schema
+            } else {
+                // Build schema from the raw columns being read
+                let column_indices = inputs.column_indices();
+                let fields: Vec<_> = column_indices
+                    .into_iter()
+                    .map(|idx| this_file_schema.field(idx).clone())
+                    .collect();
+                Schema::new_with_metadata(fields, this_file_schema.metadata().clone())
+            };
+            let stream_schema =
+                calculate_physical_schema(&scan_dtype, &scan_reference_schema, &session.arrow())?;
+
+            let residual = residual
+                .map(|expr| reassign_expr_columns(expr, &stream_schema))
+                .transpose()?;
+            let leftover_projection = leftover_projection
+                .try_map_exprs(|expr| reassign_expr_columns(expr, &stream_schema))?;
+            let projector = leftover_projection.make_projector(&stream_schema)?;
+
             // A point read needs the whole filter in Vortex form and no row selection: a
             // planning-time or runtime access plan (deleted rows, say) is applied by the
             // scan builder, which a point read does not use.
             let point_read = key_ranges.filter(|ranges| {
                 filter.is_some()
+                    && residual.is_none()
                     && ranges.len() <= POINT_READ_MAX_RANGES
                     && ranges.iter().map(|range| range.end - range.start).sum::<u64>()
                         <= POINT_READ_MAX_ROWS
@@ -786,15 +829,9 @@ impl FileOpener for VortexOpener {
                         .with_natural_splits(Arc::clone(&splits.row_boundaries));
                 }
 
-                // `DataFusion` pushes a limit into this scan only when no filter is left above
-                // it, so the limit counts the rows the scan returns. With a filter, the scan
-                // counts the rows its predicate keeps and stops starting splits once the limit
-                // is met, rather than decoding every split for the file stream to drop. Every
-                // static conjunct is in the predicate (one that is not fails the open above),
-                // except one the file's statistics or the runtime plan prove holds for every
-                // row the scan reads, which drops none of them; a dynamic fragment left out
-                // only prunes, so the rows it would drop are rows the scan may return.
-                if let Some(limit) = limit {
+                // Stop starting splits once the scan has enough matching rows. With a
+                // residual, only DataFusion's FileStream can count them after filtering.
+                if let Some(limit) = limit && residual.is_none() {
                     scan_builder = scan_builder.with_limit(limit);
                 }
 
@@ -854,7 +891,10 @@ impl FileOpener for VortexOpener {
                 })
                 .try_flatten()
                 .map(move |batch| {
-                    if projector.projection().as_ref().is_empty() {
+                    if let Some(predicate) = &residual {
+                        let filtered = batch_filter(&batch?, predicate)?;
+                        projector.project_batch(&filtered)
+                    } else if projector.projection().as_ref().is_empty() {
                         batch
                     } else {
                         batch.and_then(|b| projector.project_batch(&b))
@@ -1171,6 +1211,32 @@ struct PushdownConjuncts {
     dynamic_filters: Vec<PhysicalExprRef>,
 }
 
+impl PushdownConjuncts {
+    /// Keeps in `pushed` only what `binds` accepts for the types the file stores, which the
+    /// Arrow schema does not always show: JSON and binary can both read as plain strings.
+    fn retain_bindable(
+        mut self,
+        binds: impl Fn(&[PhysicalExprRef]) -> DFResult<bool>,
+    ) -> DFResult<Self> {
+        if binds(&self.pushed)? {
+            return Ok(self);
+        }
+        let pushed = std::mem::take(&mut self.pushed);
+        let from_dynamic = std::mem::take(&mut self.pushed_from_dynamic);
+        for (conjunct, from_dynamic) in pushed.into_iter().zip(from_dynamic) {
+            if binds(std::slice::from_ref(&conjunct))? {
+                self.pushed.push(conjunct);
+                self.pushed_from_dynamic.push(from_dynamic);
+            } else if from_dynamic {
+                self.skipped_dynamic.push(conjunct);
+            } else {
+                self.unpushed.push(conjunct);
+            }
+        }
+        Ok(self)
+    }
+}
+
 fn split_vortex_pushdown_conjuncts(
     expr_convertor: &dyn ExpressionConvertor,
     expr: &PhysicalExprRef,
@@ -1370,7 +1436,7 @@ fn split_midpoint_to_byte(split_range: &Range<u64>, row_count: u64, total_size: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
 
@@ -1601,6 +1667,11 @@ mod tests {
     pub(super) fn record_scan_built(filter: Option<&BoundExpression>) {
         SCANS_BUILT.with(|built| built.set(built.get() + 1));
         LAST_SCAN_FILTER.set(filter.cloned().map(ExactBoundExpr));
+    }
+
+    /// Whether the last scan this thread built had a filter of its own.
+    pub(in crate::persistent) fn last_scan_was_filtered() -> bool {
+        LAST_SCAN_FILTER.take().is_some()
     }
 
     thread_local! {
