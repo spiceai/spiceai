@@ -1419,6 +1419,61 @@ mod tests {
         assert_eq!(read_file(file_without_reuse, &batch).await, batch);
     }
 
+    /// The compressor rebuilds a data block without its statistics, so a maintenance write computes
+    /// only its null count and size first (`docs/dev/fork_patches.md`, vortex). A compressor that
+    /// keeps its input still gets every statistic, which shows that the check sees the block.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_maintenance_write_computes_no_statistics_the_compressor_discards() {
+        use vortex::array::arrays::struct_::StructArrayExt as _;
+        use vortex::array::stats::{Stat, StatsProvider as _};
+        use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::buffer::ByteBufferMut;
+        use vortex::error::VortexResult;
+        use vortex::file::WriteOptionsSessionExt as _;
+
+        fn keep(chunk: &VortexArrayRef, _ctx: &mut ExecutionCtx) -> VortexResult<VortexArrayRef> {
+            Ok(chunk.clone())
+        }
+
+        // One data block, of integers because the writer passes them on as they are: it copies
+        // strings first, and the statistics would be on the copy.
+        let ids =
+            arrow::array::Int64Array::from_iter_values((0..8192).map(|i| i * 40_503 % 65_537));
+        let batch = RecordBatch::try_from_iter([("Id", Arc::new(ids) as ArrayRef)])
+            .expect("build the probe batch");
+        for keeps_input in [false, true] {
+            let mut strategy = full_strategy_builder_for(&CompressionStrategy::Btrblocks)
+                .with_data_block_target_bytes(None);
+            if keeps_input {
+                strategy = strategy.with_compressor(keep);
+            }
+            let session = write_session();
+            let table = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("convert the batch");
+            let block = table
+                .as_::<vortex::array::arrays::Struct>()
+                .unmasked_field_by_name("Id")
+                .expect("the column")
+                .clone();
+            let mut file = ByteBufferMut::empty();
+            session
+                .write_options()
+                .with_strategy(strategy.build())
+                .write(&mut file, table.to_array_stream())
+                .await
+                .expect("write the table");
+            let sorted = block.statistics().get(Stat::IsSorted).into_inner();
+            assert_eq!(
+                sorted.is_some(),
+                keeps_input,
+                "keeps its input: {keeps_input}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_full_write_limits_dictionary_runs_to_one_mib() {
         // A repetitive first block selects dictionary encoding. Each distinct entry costs
