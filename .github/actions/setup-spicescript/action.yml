@@ -82,6 +82,10 @@ runs:
       uses: $/.github/actions/build-tool
       with:
         package: testoperator
+        minio_endpoint: ${{ inputs.minio-endpoint }}
+        minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
+        minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
+        minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
     # Sources run in containers; log in so image pulls are not rate limited. Scripts pull
     # images as they start, so the login has to last the whole job. Docker Hub logins use
