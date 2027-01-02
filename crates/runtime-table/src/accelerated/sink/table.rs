@@ -350,7 +350,20 @@ impl TableSink {
                 collect_start.elapsed().as_secs_f64()
             );
             run_on_write_failed(&providers_before_write, &self.sink_indexes).await;
-            return Err(retry_from_df_error(e));
+            // An overwrite is one commit, so making it again replaces the same rows. An
+            // append may have committed part of its rows before the lease was late.
+            let refused_until_renewal = overwrite == InsertOp::Overwrite
+                && crate::accelerated::write::dual_write::cayenne_refused_until_renewal(
+                    &self.table_provider,
+                    &e,
+                )
+                .await;
+            return Err(match retry_from_df_error(e) {
+                RetryError::Permanent(error) if refused_until_renewal => {
+                    RetryError::transient(error)
+                }
+                error => error,
+            });
         }
 
         // Perform post-write index maintenance (e.g., rebuild hash indexes) if the table supports it.

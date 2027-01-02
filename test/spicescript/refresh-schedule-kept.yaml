@@ -1,0 +1,68 @@
+name: refresh-schedule-kept
+duration: 60s
+description: >
+  A view whose first refresh fails is refreshed again at its next cron time. A
+  dataset whose source gained a column while `spiced` was stopped keeps the time
+  of its last refresh, so one that is overdue by its `refresh_check_interval`
+  refreshes as soon as `spiced` starts, and one that is not waits for the rest
+  of it.
+sources:
+  src: { kind: postgres }
+  state: { kind: files }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refresh-schedule-kept
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 40s }
+      on_schema_change: append_new_columns
+    - from: postgres:public.ratios
+      name: ratios
+      params: ${sources.src.params}
+  views:
+    - name: ratios_view
+      sql: SELECT id, 100 / part AS ratio FROM ratios
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_cron: '*/10 * * * * *', refresh_retry_enabled: false }
+defaults: { compare-variants: false }
+steps:
+  - source-exec:
+      src:
+        - CREATE TABLE items (id int PRIMARY KEY, ver int NOT NULL)
+        - INSERT INTO items SELECT g, 1 FROM generate_series(1, 1000) g
+        - CREATE TABLE ratios (id int PRIMARY KEY, part int NOT NULL)
+        - INSERT INTO ratios VALUES (1, 0)
+  - start: { ready: false }
+  - query: SELECT sum(ver) AS ver FROM items
+    expect: { rows: [['1000']] }
+    eventually: 20s
+  - assert-log: { contains: ['Failed to refresh view ratios_view'] }
+    eventually: 20s
+  - source-exec: { src: UPDATE ratios SET part = 4 }
+  - query: SELECT ratio FROM ratios_view
+    expect: { rows: [['25']] }
+    eventually: 25s
+
+  - stop: {}
+  - source-exec: { src: [ALTER TABLE items ADD COLUMN extra int, "UPDATE items SET ver = 2, extra = 7"] }
+  - sleep: 42s
+  - start: {}
+  - query: SELECT sum(ver) AS ver, sum(extra) AS extra FROM items
+    expect: { rows: [['2000', '7000']] }
+    eventually: 20s
+
+  # Not overdue this time, so it waits for the rest of its interval.
+  - source-exec: { src: [ALTER TABLE items ADD COLUMN more int, "UPDATE items SET ver = 3, more = 8"] }
+  - restart: {}
+  - sleep: 5s
+  - query: SELECT sum(ver) AS ver, count(more) AS more FROM items
+    expect: { rows: [['2000', '0']] }
+  - query: SELECT sum(ver) AS ver, sum(more) AS more FROM items
+    expect: { rows: [['3000', '8000']] }
+    eventually: 45s

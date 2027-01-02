@@ -1779,8 +1779,7 @@ pub enum DeferredRefreshOutcome {
     /// ran, and none can.
     Abandoned,
     /// The refresh failed and will not be retried. The table may still be
-    /// registered, but it did not load; do not broadcast readiness or create
-    /// a follow-on schedule.
+    /// registered, but it did not load; do not broadcast readiness.
     Failed,
     /// A refresh landed, but the table has since been removed, or rebuilt as a
     /// new instance, so the action is no longer about the table registered under
@@ -5614,6 +5613,14 @@ impl DataFusion {
             );
             refresh = refresh.check_interval(DEFAULT_SNAPSHOT_REFRESH_CHECK_INTERVAL);
         }
+        // A localpod dataset may be refreshed by its parent, and then its own checkpoint
+        // does not record those refreshes. In a cluster the scheduler owns the schedule.
+        if let Some(cron) = &acceleration_settings.refresh_cron
+            && self.cluster_config.effective_role().is_none()
+            && dataset.source() != LOCALPOD_DATACONNECTOR
+        {
+            refresh = refresh.cron(Arc::clone(cron));
+        }
         if let Some(max_jitter) = dataset.refresh_max_jitter() {
             refresh = refresh.max_jitter(max_jitter);
         }
@@ -7090,15 +7097,12 @@ impl DataFusion {
             .evolve_table_schema(&dataset.name.to_string(), dataset, plan)
             .await?;
 
-        // Engine DDL committed; persist the canonical schema (preserving the stored
-        // refresh_sql) so restarts classify against the evolved schema. An acceleration
-        // no refresh has loaded (a `sink`) records the schema alone, so the evolution
-        // does not turn its record into a load.
+        // Engine DDL committed; persist the canonical schema (keeping the stored
+        // refresh_sql and refresh time) so restarts classify against the evolved
+        // schema. An acceleration no refresh has loaded (a `sink`) records the schema
+        // alone, so the evolution does not turn its record into a load.
         if checkpoint.exists().await {
-            let refresh_sql = checkpoint.get_refresh_sql().await.ok().flatten();
-            checkpoint
-                .checkpoint(&plan.evolved_schema, refresh_sql.as_deref())
-                .await?;
+            checkpoint.set_schema(&plan.evolved_schema).await?;
         } else {
             checkpoint.record_schema(&plan.evolved_schema).await?;
         }
@@ -8590,6 +8594,11 @@ impl DataFusion {
         );
         if let Some(refresh_check_interval) = acceleration.refresh_check_interval {
             refresh = refresh.check_interval(refresh_check_interval);
+        }
+        if let Some(cron) = &acceleration.refresh_cron
+            && self.cluster_config.effective_role().is_none()
+        {
+            refresh = refresh.cron(Arc::clone(cron));
         }
 
         if let Some(max_jitter) = view.refresh_max_jitter() {

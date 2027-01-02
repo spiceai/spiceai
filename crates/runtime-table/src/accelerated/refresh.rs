@@ -138,6 +138,7 @@ pub struct Refresh {
     pub(crate) time_partition_column: Option<String>,
     pub(crate) time_partition_format: Option<TimeFormat>,
     pub(crate) check_interval: Option<Duration>,
+    pub(crate) cron: Option<Arc<str>>,
     pub(crate) max_jitter: Option<Duration>,
     pub sql: Option<RefreshSQL>,
     /// Raw SQL string from an override request, not yet parsed.
@@ -377,6 +378,23 @@ impl Refresh {
     pub fn check_interval(mut self, check_interval: Duration) -> Self {
         self.check_interval = Some(check_interval);
         self
+    }
+
+    /// The `refresh_cron` this instance refreshes the table on, so a time that passed
+    /// without a successful refresh is caught up when the table opens. Leave it unset
+    /// for a table that something else refreshes.
+    #[must_use]
+    pub fn cron(mut self, cron: Arc<str>) -> Self {
+        self.cron = Some(cron);
+        self
+    }
+
+    /// Whether a `refresh_cron` time has passed since `last_success`.
+    fn cron_overdue(&self, last_success: SystemTime) -> bool {
+        self.cron.as_deref().is_some_and(|cron| {
+            scheduler::channel::cron::next_cron_time(cron, last_success)
+                .is_ok_and(|due| due <= SystemTime::now())
+        })
     }
 
     #[must_use]
@@ -663,6 +681,8 @@ impl Refresh {
                     RefreshOnStartup::Always => NextRefresh::WaitFor(Duration::ZERO),
                 }
             }
+        } else if self.cron_overdue(prev_checkpoint_time) {
+            NextRefresh::WaitFor(Duration::ZERO)
         } else {
             match refresh_on_startup {
                 // We have a previous checkpoint, but no refresh interval, so we don't need to refresh.
@@ -914,6 +934,7 @@ impl Default for Refresh {
             time_partition_column: None,
             time_partition_format: None,
             check_interval: None,
+            cron: None,
             max_jitter: None,
             sql: None,
             override_sql_raw: None,
@@ -5891,6 +5912,44 @@ mod tests {
             matches!(result, NextRefresh::WaitFor(d) if d.is_zero()),
             "When stored refresh_sql is None but current is Some, should trigger immediate refresh; got {result:?}"
         );
+    }
+
+    /// Regression test for #18505.
+    #[tokio::test]
+    async fn startup_catches_up_a_missed_cron_time() {
+        let now = SystemTime::now();
+        let hours_ago = |hours| Some(now - Duration::from_hours(hours));
+        let hourly = "0 0 * * * *";
+        let yearly_past = "0 0 0 1 1 * 2020";
+        for (description, cron, last_success, overdue) in [
+            ("one time missed", hourly, hours_ago(1), true),
+            ("many times missed", hourly, hours_ago(100), true),
+            ("never refreshed", hourly, None, true),
+            ("no time since", "0 0 0 1 1 * 2099", hours_ago(100), false),
+            ("no time left", yearly_past, hours_ago(1), false),
+            ("not a schedule", "soon", hours_ago(100), false),
+        ] {
+            let next = Refresh::new(RefreshMode::Full)
+                .cron(Arc::from(cron))
+                .startup_next_refresh(
+                    RefreshOnStartup::Auto,
+                    Some(MockCheckpointer::new_arc(
+                        last_success.is_some(),
+                        last_success,
+                    )),
+                )
+                .await;
+            assert_eq!(
+                matches!(next, NextRefresh::WaitFor(wait) if wait.is_zero()),
+                overdue,
+                "{description}: {next:?}"
+            );
+            assert_eq!(
+                matches!(next, NextRefresh::Disabled),
+                !overdue,
+                "{description}: {next:?}"
+            );
+        }
     }
 
     #[tokio::test]

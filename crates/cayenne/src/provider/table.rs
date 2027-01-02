@@ -2435,7 +2435,7 @@ pub(crate) async fn reserve_sequences_in(
     // that may not write (a replica, or one seeded before another instance
     // wrote the dataset) refuses before it changes anything.
     if !allocator.writes.allows() {
-        return Err(CatalogError::InvalidOperationNoSource {
+        return Err(CatalogError::WriteStopped {
             message: allocator.writes.refusal_during_write(table_name),
         });
     }
@@ -51997,18 +51997,32 @@ impl CayenneTableProvider {
     }
 
     /// Whether `error` is this table's refusal of a write while the renewal of
-    /// this instance's writer lease is late ([`Self::ensure_writes_allowed`]):
-    /// the write changed nothing, and succeeds if sent again once the renewal
+    /// this instance's writer lease is late: before the write started
+    /// ([`Self::ensure_writes_allowed`]), when it changed nothing, or while it
+    /// ran ([`CatalogError::WriteStopped`]), when a write of several commits may
+    /// have made some of them. Either succeeds if sent again once the renewal
     /// lands.
     #[must_use]
     pub fn refused_until_renewal(&self, error: &DataFusionError) -> bool {
-        matches!(
+        let refused_before_it_started = matches!(
             error.find_root(),
             DataFusionError::Execution(message)
                 if *message == crate::metastore::object_native::late_renewal_message(
                     &self.table_metadata.table_name,
                 )
-        )
+        );
+        refused_before_it_started
+            || self.table_writes.may_write_again()
+                && std::iter::successors(
+                    Some(error as &(dyn std::error::Error + 'static)),
+                    |error| error.source(),
+                )
+                .any(|cause| {
+                    matches!(
+                        cause.downcast_ref::<CatalogError>(),
+                        Some(CatalogError::WriteStopped { .. })
+                    )
+                })
     }
 
     /// Refuse a write this table may not make now, before any of it is

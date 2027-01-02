@@ -412,8 +412,9 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     fn ensure_writes_allowed(&self) -> datafusion::error::Result<()>;
 
     /// Whether `error` is this table's refusal of a write while the renewal of
-    /// this instance's writer lease is late: the write changed nothing, and
-    /// succeeds if sent again once the renewal lands.
+    /// this instance's writer lease is late, before it started or while it ran.
+    /// It succeeds if sent again once the renewal lands, and then stores rows
+    /// twice if it is an append that had committed some of them.
     fn refused_until_renewal(&self, error: &datafusion::error::DataFusionError) -> bool;
 
     async fn takes_versioned_append(&self) -> bool;

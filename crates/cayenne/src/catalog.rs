@@ -107,6 +107,10 @@ pub enum CatalogError {
         message: String,
     },
 
+    /// A write this instance's [`DataWriteGate`] stopped while it ran.
+    #[snafu(display("Invalid operation: {message}"))]
+    WriteStopped { message: String },
+
     /// Another instance writes the dataset, so this one may not change it.
     #[snafu(display("Invalid operation: {message}"))]
     WrittenByAnotherInstance {
@@ -732,6 +736,19 @@ impl DataWriteGate {
             runtime_status::write_refused_off_writer_message,
             crate::metastore::object_native::not_writer_message,
         )
+    }
+
+    /// Whether this table may write now, or once a late lease renewal lands. `false`
+    /// once another instance writes the dataset, or this one took it over since the table
+    /// opened: only a table opened again can write then.
+    #[must_use]
+    pub fn may_write_again(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        !self.read_only
+            && self.state.phase.load(Ordering::Acquire) != GATE_CLOSED
+            && self
+                .bound
+                .is_none_or(|bound| bound == self.state.generation.load(Ordering::Acquire))
     }
 
     /// Whether writes stop only because the lease could have lapsed before a
