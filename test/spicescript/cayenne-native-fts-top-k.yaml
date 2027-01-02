@@ -1,0 +1,112 @@
+name: cayenne-native-fts-top-k
+duration: 35s
+description: >
+  Native text matches feed an ordered limit. Check the winners and their
+  payloads against DuckDB over the source rows, with and without physical
+  ordering, after writing overlapping key ranges and deleting rows, and after reopening.
+sources:
+  src: { kind: files }
+  state: { kind: files }
+  duck: { kind: duckdb }
+variants:
+  sorted:
+    datasets:
+      logs:
+        acceleration:
+          params:
+            cayenne_sort_columns: Timestamp DESC NULLS FIRST,EventId ASC
+  plain: {}
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-native-fts-top-k
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching:
+      sql_results: { enabled: false }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: file:${sources.src.path}/logs.csv
+      name: logs
+      params: { file_format: csv }
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_on_startup: auto
+        write_mode: acceleration
+        params: { cayenne_inline_max_rows: '0' }
+      columns:
+        - name: Body
+          full_text_search: { enabled: true }
+defaults:
+  expect: { oracle: duck }
+steps:
+  - source-exec:
+      src: |
+        logs.csv: |
+          EventId,Timestamp,Service,Body
+          1,8,checkout,error one
+          2,3,payment,error two
+          3,8,checkout,error three
+          4,,payment,error four
+          5,11,payment,ok five
+          6,10,cart,error six
+          7,9,cart,
+          8,5,checkout,error eight
+          9,6,checkout,error nine
+  # Every matching document in this fixture starts with the token 'error'.
+  - source-exec:
+      duck: |
+        CREATE TABLE logs AS SELECT * FROM read_csv('${sources.src.path}/logs.csv', header=true);
+  - start: {}
+  - explain: SELECT "Timestamp", "Body" FROM logs WHERE text_match("Body", 'error') ORDER BY "Timestamp" DESC NULLS FIRST LIMIT 2
+    analyze: true
+    contains: [NativeMatchExec, 'top_k=2,', 'deferred=["Body"]', 'hydrated_rows=2,']
+  - explain: SELECT "Timestamp", "Body" FROM logs WHERE text_match("Body", 'error') ORDER BY "Timestamp" DESC NULLS FIRST LIMIT 2
+    analyze: true
+    contains: ['ordered_files=1]', 'candidate_rows=2,']
+    only: sorted
+  - query: SELECT "Timestamp", "Body" FROM logs WHERE text_match("Body", 'error') ORDER BY "Timestamp" DESC NULLS FIRST LIMIT 2
+    oracle-sql: SELECT "Timestamp", "Body" FROM logs WHERE "Body" LIKE 'error %' ORDER BY "Timestamp" DESC NULLS FIRST LIMIT 2
+  # The first two matches in physical order fail the residual predicate.
+  - query: SELECT "Body", "EventId", "Timestamp" FROM logs WHERE text_match("Body", 'error') AND "Service" = 'checkout' ORDER BY "Timestamp" DESC NULLS FIRST, "EventId" ASC LIMIT 2
+    oracle-sql: SELECT "Body", "EventId", "Timestamp" FROM logs WHERE "Body" LIKE 'error %' AND "Service" = 'checkout' ORDER BY "Timestamp" DESC NULLS FIRST, "EventId" ASC LIMIT 2
+  # Reverse the whole order, including NULL placement, and skip the first winner.
+  - query: SELECT "Body" FROM logs WHERE text_match("Body", 'error') ORDER BY "Timestamp" ASC NULLS LAST, "EventId" DESC LIMIT 2 OFFSET 1
+    oracle-sql: SELECT "Body" FROM logs WHERE "Body" LIKE 'error %' ORDER BY "Timestamp" ASC NULLS LAST, "EventId" DESC LIMIT 2 OFFSET 1
+  # Neither the NULL placement nor the tie breaker agrees with physical order.
+  - query: SELECT "EventId", "Body" FROM logs WHERE text_match("Body", 'error') ORDER BY "Timestamp" DESC NULLS LAST, "EventId" DESC LIMIT 2
+    oracle-sql: SELECT "EventId", "Body" FROM logs WHERE "Body" LIKE 'error %' ORDER BY "Timestamp" DESC NULLS LAST, "EventId" DESC LIMIT 2
+  # A tie at the global cutoff crosses files. EventId 0 beats both
+  # of the older file's matches with Timestamp 8.
+  - spice-exec: INSERT INTO logs VALUES (10, 12, 'cart', 'error ten'), (11, 5, 'payment', 'error eleven'), (12, 9, 'cart', 'error twelve'), (0, 8, 'cart', 'error zero')
+  - spice-exec: DELETE FROM logs WHERE "EventId" IN (4, 10)
+  - source-exec:
+      duck: |
+        INSERT INTO logs VALUES (10, 12, 'cart', 'error ten'), (11, 5, 'payment', 'error eleven'), (12, 9, 'cart', 'error twelve'), (0, 8, 'cart', 'error zero');
+        DELETE FROM logs WHERE "EventId" IN (4, 10);
+  - explain: SELECT "EventId", "Body", "Service" FROM logs WHERE text_match("Body", 'error') ORDER BY "Timestamp" DESC NULLS FIRST, "EventId" ASC LIMIT 3
+    analyze: true
+    contains: [NativeMatchExec, 'top_k=3,', 'hydrated_rows=3,']
+  - query: SELECT "EventId", "Body", "Service" FROM logs WHERE text_match("Body", 'error') ORDER BY "Timestamp" DESC NULLS FIRST, "EventId" ASC LIMIT 3
+    oracle-sql: SELECT "EventId", "Body", "Service" FROM logs WHERE "Body" LIKE 'error %' ORDER BY "Timestamp" DESC NULLS FIRST, "EventId" ASC LIMIT 3
+  # Request a different physical order on reopen. Neither layout's old
+  # files can attest this order, even though the table now asks for it.
+  - restart:
+      patch:
+        datasets:
+          logs:
+            acceleration:
+              params:
+                cayenne_sort_columns: Timestamp ASC NULLS LAST,EventId DESC
+  - explain: SELECT "EventId", "Body", "Service" FROM logs WHERE text_match("Body", 'error') ORDER BY "Timestamp" DESC NULLS FIRST, "EventId" ASC LIMIT 3
+    analyze: true
+    contains: [NativeMatchExec, 'top_k=3,', 'hydrated_rows=3,', 'ordered_files=0]']
+  - query: SELECT "EventId", "Body", "Service" FROM logs WHERE text_match("Body", 'error') ORDER BY "Timestamp" DESC NULLS FIRST, "EventId" ASC LIMIT 3
+    oracle-sql: SELECT "EventId", "Body", "Service" FROM logs WHERE "Body" LIKE 'error %' ORDER BY "Timestamp" DESC NULLS FIRST, "EventId" ASC LIMIT 3
+  - query: SELECT "Body" FROM logs WHERE text_match("Body", 'error') AND "Service" = 'absent' ORDER BY "Timestamp" DESC LIMIT 2
+    oracle-sql: SELECT "Body" FROM logs WHERE "Body" LIKE 'error %' AND "Service" = 'absent' ORDER BY "Timestamp" DESC LIMIT 2
+    expect-empty: true

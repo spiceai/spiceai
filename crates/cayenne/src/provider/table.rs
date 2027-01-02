@@ -33,6 +33,7 @@ limitations under the License.
 
 mod native_fts_demo;
 pub use native_fts_demo::TextQueryHold;
+pub(crate) use native_fts_demo::match_top_k;
 
 use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
 use super::constants::{

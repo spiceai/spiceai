@@ -291,7 +291,7 @@ pub struct CayenneTopKFileOrder;
 
 /// The largest `LIMIT` whose top-K keeps one heap. A larger one would put more
 /// rows through a single thread before its filter starts to drop them.
-const ONE_HEAP_MAX_FETCH: usize = 1024;
+pub(crate) const ONE_HEAP_MAX_FETCH: usize = 1024;
 
 impl CayenneTopKFileOrder {
     /// Create a new `CayenneTopKFileOrder` optimizer rule.
@@ -322,6 +322,9 @@ impl PhysicalOptimizerRule for CayenneTopKFileOrder {
         _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
         plan.transform_down(|node| {
+            if let Some(top_k) = crate::provider::table::match_top_k(&node)? {
+                return Ok(Transformed::yes(top_k));
+            }
             if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
                 let Some(sort) = top_k_of_each_partition(merge.input()) else {
                     return Ok(Transformed::no(node));
@@ -406,7 +409,7 @@ fn files_best_first(
 
 /// Whether a comparison orders the values of a type as a sort does. For floats it does
 /// not, because -0.0 and 0.0 are equal to it, nor for a null inside a list.
-fn compares_as_it_sorts(data_type: &DataType) -> bool {
+pub(crate) fn compares_as_it_sorts(data_type: &DataType) -> bool {
     data_type.is_integer()
         || data_type.is_decimal()
         || data_type.is_temporal()

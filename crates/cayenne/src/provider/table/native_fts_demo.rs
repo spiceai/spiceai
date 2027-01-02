@@ -17,6 +17,10 @@ limitations under the License.
 //! `text_search` and `text_match` over a Cayenne table's native full-text index runs,
 //! reading the rows an ordinary scan of the table reads.
 
+mod top_k;
+
+pub(crate) use top_k::match_top_k;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -671,6 +675,7 @@ impl NativeTextQuery {
             plan,
             count,
             data,
+            file_order: self.table.sorted_file_order(&table_schema),
             table_schema,
             live,
             runs,
@@ -747,26 +752,17 @@ impl NativeTextQuery {
             .map(|&index| Arc::clone(&table_fields[index]))
             .collect();
         let schema = Arc::new(Schema::new(fields.clone()));
-        // Owned inputs: a stream of futures that borrow trips the async_trait lifetimes.
-        let files = hits.files();
-        let mut reads = Vec::with_capacity(files.len());
-        for (file, rows) in &files {
-            reads.push((live_object(live, file)?, rows.clone()));
-        }
-        let sources: Vec<RecordBatch> = futures::stream::iter(reads)
-            .map(|(object, rows)| {
-                let data = data.clone();
-                let fields = fields.clone();
-                let schema = Arc::clone(&schema);
-                spawned(async move { read_hit_rows(&data, &object, &fields, &schema, &rows).await })
-            })
-            .buffered(self.config.hydrate_concurrency.get())
-            .try_collect()
-            .await?;
-        arrange(hits, &files, &sources, output_batch_rows)?
-            .into_iter()
-            .map(|(batch, range)| assemble(batch.columns().to_vec(), range))
-            .collect()
+        hits.read(
+            data,
+            live,
+            schema,
+            self.config.hydrate_concurrency.get(),
+            output_batch_rows,
+        )
+        .await?
+        .into_iter()
+        .map(|(batch, range)| assemble(batch.columns().to_vec(), range))
+        .collect()
     }
 }
 
@@ -793,24 +789,24 @@ fn visibility(live: &BTreeMap<String, LiveFile>) -> BTreeMap<String, FileVisibil
         .collect()
 }
 
-/// `text_search` hits, in score order across files.
-struct ScoredHits {
+type ScoredHits = OrderedHits<f32>;
+
+/// Physical addresses in result order, with a score only for `text_search`.
+struct OrderedHits<T> {
     /// Each file with a hit, once.
     files: Vec<Arc<str>>,
-    /// In score order.
-    hits: Vec<ScoredHit>,
+    hits: Vec<Hit<T>>,
 }
 
-struct ScoredHit {
+struct Hit<T> {
     /// Index into [`ScoredHits::files`].
     file: u32,
     row: u64,
-    score: f32,
+    score: T,
 }
 
-impl ScoredHits {
-    /// Hits from `(file, row, score)` in score order.
-    fn new(found: impl IntoIterator<Item = (String, u64, f32)>) -> Result<Self> {
+impl<T> OrderedHits<T> {
+    fn new(found: impl IntoIterator<Item = (String, u64, T)>) -> Result<Self> {
         let mut files: Vec<Arc<str>> = Vec::new();
         let mut index: HashMap<String, u32> = HashMap::new();
         let mut hits = Vec::new();
@@ -824,13 +820,41 @@ impl ScoredHits {
                 index.insert(name, file);
                 file
             };
-            hits.push(ScoredHit { file, row, score });
+            hits.push(Hit { file, row, score });
         }
         Ok(Self { files, hits })
     }
 
     fn len(&self) -> usize {
         self.hits.len()
+    }
+
+    async fn read(
+        &self,
+        data: &DataFiles,
+        live: &BTreeMap<String, LiveFile>,
+        schema: SchemaRef,
+        concurrency: usize,
+        output_batch_rows: usize,
+    ) -> Result<Vec<(RecordBatch, std::ops::Range<usize>)>> {
+        let fields = schema.fields();
+        // Owned inputs: a stream of futures that borrow trips the async_trait lifetimes.
+        let files = self.files();
+        let mut reads = Vec::with_capacity(files.len());
+        for (file, rows) in &files {
+            reads.push((live_object(live, file)?, rows.clone()));
+        }
+        let sources: Vec<RecordBatch> = futures::stream::iter(reads)
+            .map(|(object, rows)| {
+                let data = data.clone();
+                let fields = fields.clone();
+                let schema = Arc::clone(&schema);
+                spawned(async move { read_hit_rows(&data, &object, &fields, &schema, &rows).await })
+            })
+            .buffered(concurrency)
+            .try_collect()
+            .await?;
+        arrange(self, &files, &sources, output_batch_rows)
     }
 
     /// Each file to read, with its hit rows, in `files` order.
@@ -849,7 +873,9 @@ impl ScoredHits {
         }
         self.files.iter().map(Arc::clone).zip(rows).collect()
     }
+}
 
+impl ScoredHits {
     /// The `_score` column of output rows `range`.
     fn scores(&self, range: std::ops::Range<usize>) -> ArrayRef {
         Arc::new(
@@ -871,8 +897,8 @@ fn row_ranges(len: usize, size: usize) -> impl Iterator<Item = std::ops::Range<u
 /// The table columns of the output rows, interleaved back into score order, as batches with
 /// the output rows each covers. `files` is [`ScoredHits::files`], and `sources` holds the
 /// rows read for each of its entries, in row order.
-fn arrange(
-    hits: &ScoredHits,
+fn arrange<T>(
+    hits: &OrderedHits<T>,
     files: &[(Arc<str>, RoaringBitmap)],
     sources: &[RecordBatch],
     output_batch_rows: usize,
@@ -907,7 +933,7 @@ fn arrange(
         .collect()
 }
 
-/// A [`ScoredHit::file`] as an index into [`ScoredHits::files`].
+/// A [`Hit::file`] as an index into [`ScoredHits::files`].
 fn file_index(file: u32) -> Result<usize> {
     usize::try_from(file).map_err(|_| invalid("Native text hit file is out of range"))
 }
@@ -1283,6 +1309,8 @@ struct MatchInputs {
     count: Option<u64>,
     data: DataFiles,
     table_schema: SchemaRef,
+    /// A candidate order. Only an individual file’s footer proves it.
+    file_order: Option<vortex_datafusion::SortedFileOrder>,
     live: BTreeMap<String, LiveFile>,
     runs: Vec<RunObject>,
     /// Pins the files of `live` until the plan is dropped.
@@ -1323,6 +1351,7 @@ struct NativeMatchExec {
     /// Filters pushed down from the plan above, on `schema`. The plan above applies them
     /// again, so applying them here only skips rows early.
     pushed: Vec<Arc<dyn PhysicalExpr>>,
+    top_k: Option<Arc<top_k::MatchTopK>>,
     cache: Arc<PlanProperties>,
 }
 
@@ -1344,6 +1373,7 @@ impl NativeMatchExec {
             schema,
             files,
             pushed,
+            top_k: None,
             cache,
         }
     }
@@ -1397,10 +1427,12 @@ impl NativeMatchExec {
     /// Whether a file can hold rows that pass the pushed-down filters, by its statistics.
     /// Asked as each file's read is due, so a `TopK`'s dynamic filter, tightened by the files
     /// read before, rules out later files.
-    fn keep_check(&self) -> Arc<dyn Fn(&str) -> bool + Send + Sync> {
+    fn keep_check(
+        &self,
+        pushed: &[Arc<dyn PhysicalExpr>],
+    ) -> Arc<dyn Fn(&str) -> bool + Send + Sync> {
         let table_schema = Arc::clone(&self.inputs.table_schema);
-        let filters: Vec<Arc<dyn PhysicalExpr>> = self
-            .pushed
+        let filters: Vec<Arc<dyn PhysicalExpr>> = pushed
             .iter()
             .filter_map(|expr| on_table(expr, &table_schema))
             .collect();
@@ -1476,7 +1508,11 @@ impl DisplayAs for NativeMatchExec {
             self.inputs.limit,
             self.pushed.len(),
             self.inputs.count
-        )
+        )?;
+        if let Some(top_k) = &self.top_k {
+            write!(f, ", {top_k}")?;
+        }
+        Ok(())
     }
 }
 
@@ -1487,6 +1523,28 @@ impl ExecutionPlan for NativeMatchExec {
 
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
+    }
+
+    fn metrics(&self) -> Option<datafusion::physical_plan::metrics::MetricsSet> {
+        self.top_k.as_ref().map(|top_k| top_k.metrics.clone_inner())
+    }
+
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        let Some(top_k) = &self.top_k else {
+            return Ok(self);
+        };
+        Ok(Arc::new(Self {
+            inputs: Arc::clone(&self.inputs),
+            schema: Arc::clone(&self.schema),
+            files: Arc::clone(&self.files),
+            pushed: self.pushed.clone(),
+            top_k: Some(Arc::new(top_k.with_fresh_metrics())),
+            cache: Arc::clone(&self.cache),
+        }))
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.top_k.as_ref().map(|top_k| top_k.fetch)
     }
 
     fn apply_expressions(
@@ -1527,7 +1585,7 @@ impl ExecutionPlan for NativeMatchExec {
             .map(|result| Arc::clone(&result.filter))
             .collect();
         let propagation = FilterPushdownPropagation::all_unsupported(child_pushdown_result);
-        if phase != FilterPushdownPhase::Post || filters.is_empty() {
+        if self.top_k.is_some() || phase != FilterPushdownPhase::Post || filters.is_empty() {
             return Ok(propagation);
         }
         let mut pushed = self.pushed.clone();
@@ -1542,6 +1600,9 @@ impl ExecutionPlan for NativeMatchExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        if self.top_k.is_some() {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
         Ok(match self.files_for(order) {
             Some(files) => SortOrderPushdownResult::Inexact {
                 inner: Arc::new(self.with_files_and_pushed(files, self.pushed.clone())),
@@ -1553,8 +1614,11 @@ impl ExecutionPlan for NativeMatchExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        if let Some(top_k) = &self.top_k {
+            return top_k.execute(self, partition, context);
+        }
         let inputs = Arc::clone(&self.inputs);
         let schema = Arc::clone(&self.schema);
         let check = RowCheck::new(
@@ -1584,7 +1648,7 @@ impl ExecutionPlan for NativeMatchExec {
                 futures::stream::iter(batches),
             )));
         }
-        let keep = self.keep_check();
+        let keep = self.keep_check(&self.pushed);
         // A regex can select a single term in some files and overlapping terms in
         // others. Only the latter and files with deletions need posting reads.
         let (count, files) = if schema.fields().is_empty()
