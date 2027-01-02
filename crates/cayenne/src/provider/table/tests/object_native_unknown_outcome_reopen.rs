@@ -766,13 +766,46 @@ async fn closing_a_table_ends_a_storage_sample_waiting_for_a_read_back() {
     }
 }
 
-async fn close_during_a_read_back(sample_waits: bool) {
+/// Closing a table does not wait for its deletion-vector sweep either. The sweep
+/// holds the listing fence across its catalog reads, so it would also keep the
+/// last maintenance pass from refreshing the listing.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_table_ends_a_deletion_vector_sweep_waiting_for_a_read_back() {
+    let (provider, catalog) = table_reading_its_state_back().await;
+    provider.schedule_orphan_dv_sweep();
+    eventually(
+        READ_BACK_WITHIN,
+        "the sweep holds the listing fence",
+        || provider.listing_fence.try_write().is_err(),
+    )
+    .await;
+    tokio::time::timeout(READ_BACK_WITHIN, provider.quiesce())
+        .await
+        .expect("the close does not wait for the sweep");
+    assert!(
+        reads_state_back(&provider, &catalog),
+        "the dataset still reads its state back"
+    );
+}
+
+const READ_BACK_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn reads_state_back(provider: &CayenneTableProvider, catalog: &Arc<dyn MetadataCatalog>) -> bool {
+    catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("object-native catalog")
+        .reads_state_back(provider.table_id())
+}
+
+/// A table whose dataset reads its state back until the test ends, and whose
+/// deletion-vector sweep at open has ended.
+async fn table_reading_its_state_back() -> (CayenneTableProvider, Arc<dyn MetadataCatalog>) {
     use object_store_sim::{
         Op,
         fault::{Fault, FaultStore},
     };
 
-    const WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
     fn is_head(path: &ObjectStorePath) -> bool {
         path.filename() == Some("head")
     }
@@ -795,23 +828,31 @@ async fn close_during_a_read_back(sample_waits: bool) {
         .as_any()
         .downcast_ref::<ObjectNativeCatalog>()
         .expect("object-native catalog");
+    eventually(READ_BACK_WITHIN, "the sweep at open ends", || {
+        provider.orphan_dv_sweep_state.load(Ordering::Acquire) == COALESCED_TASK_IDLE
+    })
+    .await;
 
     faults.arm(Op::Cas, is_head, Fault::Hold);
     {
         let mut commit = std::pin::pin!(native.set_sidecar_value("loaded/orders", Some(vec![1])));
         tokio::select! {
             result = &mut commit => panic!("the commit was answered: {result:?}"),
-            held = tokio::time::timeout(WITHIN, faults.wait_held(None)) => {
+            held = tokio::time::timeout(READ_BACK_WITHIN, faults.wait_held(None)) => {
                 held.expect("the commit writes the head");
             }
         }
         // The read-back waits until the end of the test.
         faults.gate_reads(is_head);
     }
-    tokio::time::timeout(WITHIN, faults.wait_gated(1))
+    tokio::time::timeout(READ_BACK_WITHIN, faults.wait_gated(1))
         .await
         .expect("the dataset reads its state back");
+    (provider, catalog)
+}
 
+async fn close_during_a_read_back(sample_waits: bool) {
+    let (provider, catalog) = table_reading_its_state_back().await;
     provider.schedule_post_write_maintenance(
         None,
         true,
@@ -823,9 +864,11 @@ async fn close_during_a_read_back(sample_waits: bool) {
     );
     let gate = Arc::clone(&provider.footprint_sample_gate);
     if sample_waits {
-        eventually(WITHIN, "the background pass takes a sample", || {
-            gate.in_flight.load(Ordering::Acquire)
-        })
+        eventually(
+            READ_BACK_WITHIN,
+            "the background pass takes a sample",
+            || gate.in_flight.load(Ordering::Acquire),
+        )
         .await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(
@@ -833,7 +876,7 @@ async fn close_during_a_read_back(sample_waits: bool) {
             "the sample waits for the read-back"
         );
     }
-    tokio::time::timeout(WITHIN, provider.quiesce())
+    tokio::time::timeout(READ_BACK_WITHIN, provider.quiesce())
         .await
         .unwrap_or_else(|_| {
             panic!("the close waits for the sample (already waiting: {sample_waits})")
@@ -844,7 +887,7 @@ async fn close_during_a_read_back(sample_waits: bool) {
         "the last pass reached the sample"
     );
     assert!(
-        native.reads_state_back(provider.table_id()),
+        reads_state_back(&provider, &catalog),
         "the dataset still reads its state back"
     );
 }
