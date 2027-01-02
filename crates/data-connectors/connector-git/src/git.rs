@@ -3533,7 +3533,7 @@ mod tests {
             let read = async |column: &str| {
                 let index = provider.schema.index_of(column).expect("the column exists");
                 let plan = provider
-                    .scan(&ctx.state(), Some(&vec![index]), &[], None)
+                    .scan(&ctx.state(), Some(&[index]), &[], None)
                     .await?;
                 datafusion::physical_plan::collect(plan, ctx.task_ctx()).await
             };
