@@ -30,6 +30,14 @@ const WRITE_TEXT: &str = r#"COPY (
 
 async fn tables(batch: RecordBatch, write: &str) -> anyhow::Result<SessionContext> {
     let session = TestSessionContext::default().session;
+    // As in Spice, unquoted names keep their case.
+    session
+        .state_ref()
+        .write()
+        .config_mut()
+        .options_mut()
+        .sql_parser
+        .enable_ident_normalization = false;
     let schema = batch.schema();
     session.register_batch("memory_rows", batch)?;
     session.sql(write).await?.collect().await?;
