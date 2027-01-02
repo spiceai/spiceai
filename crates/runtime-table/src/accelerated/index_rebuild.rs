@@ -476,8 +476,8 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Failed to rebuild the search index of dataset 'docs' from its acceleration, so the \
-             dataset is not loaded rather than answering searches from an incomplete index. Fix \
-             the cause below and restart; for details, visit: \
+             dataset is not loaded rather than answering searches from an incomplete index. \
+             Retrying. For details, visit: \
              https://spiceai.org/docs/features/search/full-text-search. Cause: Execution error: \
              index write failed"
         );

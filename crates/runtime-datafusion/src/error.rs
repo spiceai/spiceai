@@ -64,6 +64,12 @@ pub enum SpiceExternalError {
     IngestLogUnreadable {
         message: String,
     },
+    /// The full-text index of a dataset cannot be built until its source can be read
+    /// with the schema the acceleration holds. Retrying later can succeed.
+    FullTextIndexAwaitsSource {
+        dataset_name: String,
+        cause: String,
+    },
 }
 
 impl SpiceExternalError {
@@ -84,6 +90,17 @@ impl SpiceExternalError {
         table: String,
     ) -> Box<dyn std::error::Error + Send + Sync> {
         Box::new(Self::SchemaChangedDuringPlanning { table })
+    }
+
+    #[must_use]
+    pub fn full_text_index_awaits_source(
+        dataset_name: String,
+        cause: String,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(Self::FullTextIndexAwaitsSource {
+            dataset_name,
+            cause,
+        })
     }
 
     #[must_use]
@@ -125,6 +142,13 @@ impl Display for SpiceExternalError {
             SpiceExternalError::SchemaChangedDuringPlanning { table } => write!(
                 f,
                 "Table '{table}' changed schema while planning the query, so no result rows were returned. Retry the query to read the table with its new schema."
+            ),
+            SpiceExternalError::FullTextIndexAwaitsSource {
+                dataset_name,
+                cause,
+            } => write!(
+                f,
+                "Failed to search dataset {dataset_name}: its full-text index is built once its source can be read with the schema the acceleration holds. Restore the source, then retry. Cause: {cause}"
             ),
         }
     }
@@ -183,6 +207,16 @@ pub fn is_schema_changed_during_planning(e: &DataFusionError) -> bool {
                 .is_some_and(|e| {
                     matches!(e, SpiceExternalError::SchemaChangedDuringPlanning { .. })
                 })
+    })
+}
+
+/// Whether `e`, or an error it wraps, is a [`SpiceExternalError::FullTextIndexAwaitsSource`].
+#[must_use]
+pub fn is_full_text_index_awaiting_source(e: &DataFusionError) -> bool {
+    has_external_cause(e, &|source| {
+        source
+            .downcast_ref::<SpiceExternalError>()
+            .is_some_and(|e| matches!(e, SpiceExternalError::FullTextIndexAwaitsSource { .. }))
     })
 }
 

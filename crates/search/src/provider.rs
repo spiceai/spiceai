@@ -66,6 +66,10 @@ pub enum UdtfSource {
     },
 }
 
+/// Runs before a scan, which fails with its error.
+pub type ScanCallback =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<(), DataFusionError>> + Send + Sync>;
+
 /// Performs a search on a given [`SearchIndex`] and combine with the underlying [`TableProvider`]
 /// if required by filters or additional columns in the projection.
 #[derive(Clone)]
@@ -84,8 +88,9 @@ pub struct SearchQueryProvider {
     ///
     /// This callback can be used to perform custom actions (such as logging, metrics, or side effects)
     /// immediately before the provider executes a scan operation. The callback is asynchronous and
-    /// will be awaited before the scan proceeds. If `None`, no callback is invoked.
-    pub scan_callback: Option<Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>,
+    /// will be awaited before the scan proceeds, and its error fails the scan. If `None`, no
+    /// callback is invoked.
+    pub scan_callback: Option<ScanCallback>,
     /// Tracks the original UDTF invocation for distributed serialization.
     ///
     /// This is set when the provider is created via a UDTF like `text_search()` or `vector_search()`.
@@ -144,12 +149,9 @@ impl SearchQueryProvider {
         slf
     }
 
-    /// `func` will be called at the beginning of any [`Self::scan`].
+    /// `func` will be called at the beginning of any [`Self::scan`], which fails with its error.
     #[must_use]
-    pub fn call_on_scan(
-        mut self,
-        func: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
-    ) -> Self {
+    pub fn call_on_scan(mut self, func: ScanCallback) -> Self {
         self.scan_callback = Some(func);
         self
     }
@@ -524,7 +526,7 @@ impl TableProvider for SearchQueryProvider {
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         if let Some(ref callback) = self.scan_callback {
-            callback().await;
+            callback().await?;
         }
 
         // `_match` is synthesized below, after the search index and base table are joined.

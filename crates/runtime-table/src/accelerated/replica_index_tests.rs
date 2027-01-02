@@ -141,8 +141,23 @@ async fn replica(
     accelerator: Arc<dyn TableProvider>,
     record: &Arc<Semaphore>,
 ) -> AcceleratedTable {
-    let mut builder = Builder::new(
+    replica_reporting(
         runtime_status::RuntimeStatus::new(),
+        source,
+        accelerator,
+        record,
+    )
+    .await
+}
+
+async fn replica_reporting(
+    status: Arc<runtime_status::RuntimeStatus>,
+    source: FederatedTable,
+    accelerator: Arc<dyn TableProvider>,
+    record: &Arc<Semaphore>,
+) -> AcceleratedTable {
+    let mut builder = Builder::new(
+        status,
         TableReference::bare("replica"),
         Arc::new(source),
         "arrow".into(),
@@ -250,4 +265,48 @@ async fn a_replica_without_search_indexes_refuses_nothing() {
     )
     .await;
     assert!(table.search_not_ready_error().is_none());
+}
+
+/// A reload that finds the index attached and still empty takes the readiness back, so the
+/// replica reports it again once the index is filled.
+#[tokio::test(start_paused = true)]
+async fn a_replica_is_ready_again_once_an_index_that_attached_later_is_filled() {
+    use runtime_status::{ComponentStatus, RuntimeStatus};
+    let index = Arc::new(FollowingIndex {
+        replays: Semaphore::new(0),
+    });
+    let reached = Arc::new(Semaphore::new(0));
+    let source = LateSource {
+        reached: Arc::clone(&reached),
+        table: indexed(&index),
+    };
+    let status = RuntimeStatus::new();
+    let name = TableReference::bare("replica");
+    let _table = replica_reporting(
+        Arc::clone(&status),
+        FederatedTable::new_deferred(
+            Arc::new(DatasetSpec::new("test:replica".to_string(), name.clone())),
+            Arc::new(source),
+            rows().schema(),
+            tokio_util::sync::CancellationToken::new(),
+        ),
+        rows(),
+        &Arc::new(Semaphore::new(1)),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        status.get_dataset_status(&name),
+        Some(ComponentStatus::Ready)
+    );
+
+    reached.add_permits(1);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    status.update_dataset(&name, ComponentStatus::Refreshing);
+    index.replays.add_permits(1);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        status.get_dataset_status(&name),
+        Some(ComponentStatus::Ready)
+    );
 }

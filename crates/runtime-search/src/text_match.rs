@@ -41,7 +41,7 @@ use datafusion::{
     catalog::TableProvider,
     common::{
         Column, plan_err,
-        tree_node::{Transformed, TreeNode},
+        tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     },
     datasource::{provider_as_source, source_as_provider},
     error::{DataFusionError, Result as DataFusionResult},
@@ -197,6 +197,75 @@ fn contains_text_match(expr: &Expr) -> DataFusionResult<bool> {
     expr.exists(|e| Ok(is_text_match(e)))
 }
 
+/// Adds the scans that supply the columns `expr`, an expression of `plan`, reads. `false`
+/// when one cannot be traced to its scan.
+fn trace_columns<'a>(
+    plan: &'a LogicalPlan,
+    expr: &Expr,
+    scans: &mut Vec<&'a TableScan>,
+) -> DataFusionResult<bool> {
+    let untraceable = expr.exists(|expr| {
+        Ok(matches!(
+            expr,
+            Expr::OuterReferenceColumn(..)
+                | Expr::ScalarSubquery(_)
+                | Expr::Exists(_)
+                | Expr::InSubquery(_)
+        ))
+    })?;
+    if untraceable {
+        return Ok(false);
+    }
+    for column in expr.column_refs() {
+        let mut supplied = false;
+        if let LogicalPlan::TableScan(scan) = plan {
+            supplied = true;
+            scans.push(scan);
+        }
+        for input in plan.inputs() {
+            if input.schema().has_column(column) {
+                supplied = true;
+                if !trace_column(input, column, scans)? {
+                    return Ok(false);
+                }
+            }
+        }
+        if !supplied {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`trace_columns`] for a column `plan` outputs.
+fn trace_column<'a>(
+    plan: &'a LogicalPlan,
+    column: &Column,
+    scans: &mut Vec<&'a TableScan>,
+) -> DataFusionResult<bool> {
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            match projection.schema.maybe_index_of_column(column) {
+                Some(index) => trace_columns(plan, &projection.expr[index], scans),
+                None => Ok(false),
+            }
+        }
+        LogicalPlan::SubqueryAlias(alias) => match alias.schema.maybe_index_of_column(column) {
+            Some(index) => {
+                let below = Column::from(alias.input.schema().qualified_field(index));
+                trace_column(&alias.input, &below, scans)
+            }
+            None => Ok(false),
+        },
+        LogicalPlan::TableScan(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Join(_) => trace_columns(plan, &Expr::Column(column.clone()), scans),
+        _ => Ok(false),
+    }
+}
+
 /// The arguments of one `text_match(column, 'query')` call.
 #[derive(Debug)]
 struct TextMatchCall {
@@ -336,6 +405,63 @@ impl<E: TableProviderExplorer> TextMatchToIndexScan<E> {
         Ok(Some(plan))
     }
 
+    /// Refuses a plan node that evaluates `text_match` over rows of a table whose full-text
+    /// index is not filled while its source, which may return no rows, serves the scan. Every
+    /// scan beneath the node counts when the matched column cannot be traced to its own.
+    fn check_rows_are_complete(&self, plan: &LogicalPlan) -> DataFusionResult<()> {
+        let mut evaluates = false;
+        let mut traced = true;
+        let mut matched = Vec::new();
+        plan.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                if let Expr::ScalarFunction(call) = expr
+                    && is_text_match(expr)
+                {
+                    evaluates = true;
+                    for arg in &call.args {
+                        traced &= trace_columns(plan, arg, &mut matched)?;
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        // A correlated subquery can match a column of the plan around it.
+        plan.apply_subqueries(|subquery| {
+            subquery.apply_with_subqueries(|node| {
+                node.apply_expressions(|expr| {
+                    if contains_text_match(expr)? {
+                        evaluates = true;
+                        traced = false;
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })?;
+        if !evaluates {
+            return Ok(());
+        }
+        if traced {
+            for scan in matched {
+                if let Ok(table) = source_as_provider(&scan.source)
+                    && let Some(error) = self.explorer.text_match_unavailable_error(&table)
+                {
+                    return Err(error);
+                }
+            }
+            return Ok(());
+        }
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && let Ok(table) = source_as_provider(&scan.source)
+                && let Some(error) = self.explorer.text_match_unavailable_error(&table)
+            {
+                return Err(error);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(())
+    }
+
     /// A [`TextMatchProvider`] over `table`, using the full-text index of `call.column`, or
     /// `None` when the column has no full-text index.
     fn text_match_provider(
@@ -352,6 +478,9 @@ impl<E: TableProviderExplorer> TextMatchToIndexScan<E> {
         {
             let backend = NativeTextMatchBackend::new(index.clone(), table.schema());
             return TextMatchProvider::try_new(Arc::new(backend), call.query).map(Some);
+        }
+        if self.explorer.full_text_unavailable_error(table).is_some() {
+            return Ok(None);
         }
         let index = self
             .explorer
@@ -386,6 +515,7 @@ impl<E: TableProviderExplorer> OptimizerRule for TextMatchToIndexScan<E> {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> DataFusionResult<Transformed<LogicalPlan>> {
+        self.check_rows_are_complete(&plan)?;
         let LogicalPlan::Filter(filter) = &plan else {
             return Ok(Transformed::no(plan));
         };
@@ -413,7 +543,8 @@ mod tests {
         prelude::SessionContext,
     };
     use search::generation::text_search::{
-        index::FullTextDatabaseIndex, text_match::TextMatchProvider,
+        index::{FullTextDatabaseIndex, IndexLifetime},
+        text_match::TextMatchProvider,
     };
     use search::index::native_text::{NativeTextIndex, NativeTextRequest};
     use spice_table::{Index, IndexLayer, LayerWalk, SpiceTable};
@@ -423,7 +554,14 @@ mod tests {
 
     /// Finds indexes through [`SpiceTable`] index layers, as the runtime does.
     #[derive(Debug, Clone)]
-    struct LayerExplorer;
+    struct LayerExplorer {
+        /// Whether the table's source serves its scans while the acceleration loads.
+        source_serves_scans: bool,
+    }
+
+    const LOADED: LayerExplorer = LayerExplorer {
+        source_serves_scans: false,
+    };
 
     impl TableProviderExplorer for LayerExplorer {
         fn find_concrete<'a, T: TableProvider + 'static>(
@@ -453,6 +591,24 @@ mod tests {
 
         fn search_not_ready_error(&self, _tbl: &Arc<dyn TableProvider>) -> Option<DataFusionError> {
             None
+        }
+
+        fn full_text_unavailable_error(
+            &self,
+            tbl: &Arc<dyn TableProvider>,
+        ) -> Option<DataFusionError> {
+            spice_table::nodes(tbl.as_ref(), LayerWalk::Index)
+                .any(|node| node.indexes().iter().any(|index| !index.is_filled()))
+                .then(|| DataFusionError::Execution("index not filled".to_string()))
+        }
+
+        fn text_match_unavailable_error(
+            &self,
+            tbl: &Arc<dyn TableProvider>,
+        ) -> Option<DataFusionError> {
+            self.source_serves_scans
+                .then(|| self.full_text_unavailable_error(tbl))
+                .flatten()
         }
     }
 
@@ -513,7 +669,7 @@ mod tests {
             .iter()
             .position(|rule| rule.name() == "push_down_filter")
             .expect("push_down_filter is a default rule");
-        rules.insert(at, Arc::new(TextMatchToIndexScan::new(LayerExplorer)));
+        rules.insert(at, Arc::new(TextMatchToIndexScan::new(LOADED)));
         rules
     }
 
@@ -534,7 +690,7 @@ mod tests {
         let ctx = context().await;
         let plan = ctx.sql(sql).await?.logical_plan().clone();
         let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
-            vec![Arc::new(TextMatchToIndexScan::new(LayerExplorer))];
+            vec![Arc::new(TextMatchToIndexScan::new(LOADED))];
         Optimizer::with_rules(rules).optimize(plan, &OptimizerContext::new(), |_, _| {})
     }
 
@@ -575,6 +731,128 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    /// `logs` over a per-instance index that nothing has filled, in a context whose rule uses
+    /// `explorer`.
+    fn unfilled_context(explorer: LayerExplorer) -> SessionContext {
+        let batch = logs_batch();
+        let base: Arc<dyn TableProvider> = Arc::new(
+            MemTable::try_new(batch.schema(), vec![vec![batch]]).expect("valid test table"),
+        );
+        let index = FullTextDatabaseIndex::try_new_with_lifetime(
+            Arc::clone(&base),
+            vec!["body".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &[],
+            false,
+            IndexLifetime::TableInstance,
+        )
+        .expect("valid full-text index");
+        let mut rules = Optimizer::new().rules;
+        rules.insert(0, Arc::new(TextMatchToIndexScan::new(explorer)));
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_optimizer_rules(rules)
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.register_udf(ScalarUDF::from(TextMatchUdf::new()));
+        ctx.register_table(
+            "logs",
+            SpiceTable::over(
+                Arc::new(IndexLayer::with_indexes(vec![Arc::new(index)])),
+                base,
+            ) as Arc<dyn TableProvider>,
+        )
+        .expect("table registers");
+        ctx
+    }
+
+    /// Queries that match `body` on every path: as a plain filter, inside expressions the rule
+    /// does not rewrite, under another name, and from a correlated subquery.
+    const MATCHES: [&str; 6] = [
+        "SELECT id FROM logs WHERE text_match(body, 'failed') ORDER BY id",
+        "SELECT id FROM logs WHERE text_match(body, 'failed') OR id < 0 ORDER BY id",
+        "SELECT id FROM logs WHERE NOT (NOT text_match(body, 'failed')) ORDER BY id",
+        "SELECT id FROM (SELECT id, body AS b FROM logs) WHERE text_match(b, 'failed') ORDER BY id",
+        "SELECT id FROM (SELECT id, text_match(body, 'failed') AS m FROM logs) WHERE m ORDER BY id",
+        "SELECT id FROM logs WHERE id IN (SELECT id FROM logs WHERE text_match(body, 'failed')) ORDER BY id",
+    ];
+
+    /// An index that holds none of the table's rows must not answer: over the acceleration the
+    /// match is evaluated row by row, with the answer a filled index gives.
+    #[tokio::test]
+    async fn an_unfilled_index_is_not_used() {
+        let filled = context().await;
+        let unfilled = unfilled_context(LOADED);
+        for sql in MATCHES {
+            let expected = ids(&filled, sql).await;
+            assert!(!expected.is_empty(), "{sql}");
+            assert_eq!(ids(&unfilled, sql).await, expected, "{sql}");
+        }
+    }
+
+    /// While the source serves the scan it may return none of the rows, so no `text_match` may
+    /// be evaluated over it, wherever the call is in the plan.
+    #[tokio::test]
+    async fn text_match_over_the_source_of_an_unfilled_index_is_refused() {
+        let ctx = unfilled_context(LayerExplorer {
+            source_serves_scans: true,
+        });
+        for sql in MATCHES {
+            let error = match ctx.sql(sql).await {
+                Ok(query) => query.collect().await.expect_err(sql),
+                Err(error) => error,
+            };
+            assert!(
+                error.find_root().to_string().contains("index not filled"),
+                "{sql}: {error}"
+            );
+        }
+        assert_eq!(
+            ids(&ctx, "SELECT id FROM logs WHERE id > 0 ORDER BY id").await,
+            ids(
+                &context().await,
+                "SELECT id FROM logs WHERE id > 0 ORDER BY id"
+            )
+            .await,
+            "a query without text_match is unaffected"
+        );
+    }
+
+    /// Only the table whose column is matched has to be complete.
+    #[tokio::test]
+    async fn text_match_beside_a_table_that_is_not_filled_is_answered() {
+        let ctx = unfilled_context(LayerExplorer {
+            source_serves_scans: true,
+        });
+        let docs = logs_batch();
+        ctx.register_table(
+            "docs",
+            Arc::new(MemTable::try_new(docs.schema(), vec![vec![docs]]).expect("valid test table")),
+        )
+        .expect("table registers");
+        for sql in [
+            "SELECT d.id FROM docs d JOIN logs l ON d.id = l.id WHERE text_match(d.body, 'failed') ORDER BY d.id",
+            "SELECT id FROM (SELECT d.id, d.body AS b FROM docs d JOIN logs l ON d.id = l.id) WHERE text_match(b, 'failed') ORDER BY id",
+            "SELECT id FROM docs WHERE text_match(body, 'failed') AND id IN (SELECT id FROM logs) ORDER BY id",
+        ] {
+            assert_eq!(ids(&ctx, sql).await, [1, 3], "{sql}");
+        }
+        for sql in [
+            "SELECT d.id FROM docs d JOIN logs l ON d.id = l.id WHERE text_match(l.body, 'failed')",
+            "SELECT id FROM (SELECT d.id, l.body AS b FROM docs d JOIN logs l ON d.id = l.id) WHERE text_match(b, 'failed')",
+        ] {
+            let error = match ctx.sql(sql).await {
+                Ok(query) => query.collect().await.expect_err(sql),
+                Err(error) => error,
+            };
+            assert!(
+                error.find_root().to_string().contains("index not filled"),
+                "{sql}: {error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -818,7 +1096,7 @@ mod tests {
     #[test]
     fn rule_name_is_stable() {
         assert_eq!(
-            TextMatchToIndexScan::new(LayerExplorer).name(),
+            TextMatchToIndexScan::new(LOADED).name(),
             TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME
         );
     }

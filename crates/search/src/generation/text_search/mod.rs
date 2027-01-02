@@ -70,6 +70,7 @@ pub static TEXT_MATCH_BATCH_SIZE: usize = 8192;
 
 pub mod exec;
 pub mod index;
+mod instance_directory;
 mod negative_query;
 pub mod query;
 pub mod text_match;
@@ -129,6 +130,14 @@ pub enum Error {
     InvalidIndexingError {
         source: Box<dyn std::error::Error + Send + Sync>,
         context: String,
+    },
+
+    #[snafu(display(
+        "Failed to create the full text search index. Context: Failed to create an index directory in '{path}'. Error: {source}.",
+    ))]
+    InstanceDirectoryError {
+        source: Box<dyn std::error::Error + Send + Sync>,
+        path: String,
     },
 
     #[snafu(display("Failed to retrieve the data from the full text search index: {source}.",))]

@@ -408,7 +408,8 @@ fn is_table_not_ready_error(e: &DataFusionError) -> bool {
             SpiceExternalError::AccelerationNotReady { .. } => return true,
             SpiceExternalError::PartitionsUnavailable { .. }
             | SpiceExternalError::SchemaChangedDuringPlanning { .. }
-            | SpiceExternalError::IngestLogUnreadable { .. } => {}
+            | SpiceExternalError::IngestLogUnreadable { .. }
+            | SpiceExternalError::FullTextIndexAwaitsSource { .. } => {}
         }
     }
     false

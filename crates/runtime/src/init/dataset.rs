@@ -2476,8 +2476,13 @@ impl Runtime {
             if this.status.is_shutdown() {
                 return;
             }
-            let name = match change {
-                WriterRoleChange::Dataset(name) => name,
+            let (name, cause, asked_by) = match change {
+                WriterRoleChange::Dataset(name) => (name, ReloadCause::WriterChanged, None),
+                // The reload already due for the dataset reads its source too.
+                WriterRoleChange::SourceRecovered(name, _) if kept.contains_key(&name) => continue,
+                WriterRoleChange::SourceRecovered(name, instance) => {
+                    (name, ReloadCause::SourceRecovered, Some(instance))
+                }
                 WriterRoleChange::View(name, instance) => {
                     if let Some(instance) = instance.get().cloned() {
                         tokio::spawn(async move {
@@ -2503,7 +2508,16 @@ impl Runtime {
                     continue;
                 }
             }
-            let served = if this.df.table_exists(&name) {
+            let recovered = cause == ReloadCause::SourceRecovered;
+            let served = if let Some(instance) = asked_by {
+                // The table that asked was replaced, by one that asks for itself if it has to.
+                if !this.df.table_instance_is_current(&instance).await
+                    || !this.full_text_awaits_source(&name).await
+                {
+                    continue;
+                }
+                Some(instance)
+            } else if this.df.table_exists(&name) {
                 Some(this.df.capture_table_instance(&name).await)
             } else {
                 None
@@ -2516,6 +2530,9 @@ impl Runtime {
             // Read last: a Spicepod change marks the dataset before it touches
             // the table, and installs its app before it clears the mark.
             if this.dataset_loads.is_changing(&name) || !this.is_installed(&app).await {
+                if recovered {
+                    continue;
+                }
                 let unloaded = unloaded.unwrap_or(Unloaded {
                     replacements,
                     recreate: false,
@@ -2577,11 +2594,13 @@ impl Runtime {
                 .update_dataset_with_reload(
                     Arc::clone(&dataset),
                     BootstrapStatus::None.into(),
-                    ReloadCause::WriterChanged,
+                    cause,
                     served.as_ref(),
                 )
                 .await
             {
+                // Before the requests below are dropped as answered: nothing was reloaded.
+                Some(LoadAgain::Abandoned) => continue,
                 Some(load_again) => {
                     this.load_again_if_unchanged(&dataset, served.as_ref(), load_again)
                         .await
@@ -2645,14 +2664,24 @@ impl Runtime {
             // serves the wrong role asks again later. One opened just before
             // this instance became the writer has asked already.
             while let Ok(next) = changes.try_recv() {
-                if let WriterRoleChange::Dataset(dataset) = &next
-                    && ((*dataset == name
-                        && !(loaded == LoadedAgain::Done
-                            && this.opened_before_writing(&name, role.as_ref()).await))
-                        || queued.iter().any(|change| {
-                            matches!(change, WriterRoleChange::Dataset(queued) if queued == dataset)
-                        }))
-                {
+                let answered = match &next {
+                    WriterRoleChange::Dataset(dataset) => {
+                        (*dataset == name
+                            && !(loaded == LoadedAgain::Done
+                                && this.opened_before_writing(&name, role.as_ref()).await))
+                            || queued.iter().any(|change| {
+                                matches!(change, WriterRoleChange::Dataset(queued) if queued == dataset)
+                            })
+                    }
+                    WriterRoleChange::SourceRecovered(dataset, _) => {
+                        *dataset == name
+                            || queued.iter().any(|change| {
+                                matches!(change, WriterRoleChange::SourceRecovered(queued, _) if queued == dataset)
+                            })
+                    }
+                    WriterRoleChange::View(..) => false,
+                };
+                if answered {
                     continue;
                 }
                 queued.push_back(next);
@@ -2673,6 +2702,8 @@ impl Runtime {
         load_again: LoadAgain,
     ) -> LoadedAgain {
         let (bootstrap, load) = match load_again {
+            // Nothing was changed, so there is nothing to load or to try again.
+            LoadAgain::Abandoned => return LoadedAgain::Done,
             LoadAgain::Over(bootstrap) => {
                 if !self.may_load_again(ds, served).await {
                     return LoadedAgain::PutOff;
@@ -2954,7 +2985,7 @@ impl Runtime {
             .await
             .map(|load_again| match load_again {
                 LoadAgain::Over(bootstrap) => bootstrap,
-                LoadAgain::Anew { .. } => BootstrapStatus::None.into(),
+                LoadAgain::Anew { .. } | LoadAgain::Abandoned => BootstrapStatus::None.into(),
             })
     }
 
@@ -3032,13 +3063,18 @@ impl Runtime {
         // and the running dataset is left as it was.
         if preflight_dataset(&ds, self.role(), &self.status, &self.spaced_tracer).is_err() {
             // `preflight_dataset` reported it.
-            return None;
+            return (cause == ReloadCause::SourceRecovered).then_some(LoadAgain::Abandoned);
         }
 
         // A change of writer sets it once the table is its to replace.
         if cause == ReloadCause::Configuration {
             self.status
                 .update_dataset(&ds.name, status::ComponentStatus::Refreshing);
+        }
+
+        // A recovery has changed nothing yet, and may be abandoned.
+        if cause == ReloadCause::SourceRecovered {
+            return self.reload_recovered_dataset(ds, bootstrap, served).await;
         }
 
         // Updating a dataset may cause the cached LogicalPlans to be
@@ -3118,18 +3154,12 @@ impl Runtime {
                             // the clock would accept, so its result must be rejected by
                             // a mark at the replacement itself. A plan built in between
                             // holds the previous table, so the plans are cleared again too.
-                            self.df.clear_cached_plans().await;
-                            self.invalidate_cached_results_for(&ds.name).await;
-                            // A replacement that has not loaded yet publishes
-                            // `Ready` itself once it has, as on initial load.
-                            if loaded {
-                                self.status
-                                    .update_dataset(&ds.name, status::ComponentStatus::Ready);
-                            }
+                            self.finish_hot_reload(&ds.name, loaded).await;
                             return None;
                         }
                         // `reload_on_writer_changes` tries again.
                         Ok(HotReload::PutOff) => return None,
+                        Ok(HotReload::Abandoned) => return Some(LoadAgain::Abandoned),
                         Ok(HotReload::Superseded) => {
                             return Some(LoadAgain::Anew {
                                 connector,
@@ -3212,6 +3242,162 @@ impl Runtime {
         {
             self.dataset_loads
                 .stands(name, &app, self.dataset_loads.is_refused(name));
+        }
+    }
+
+    /// Whether the table registered as `name` refuses full-text search until it is reloaded
+    /// with its source.
+    async fn full_text_awaits_source(&self, name: &TableReference) -> bool {
+        self.df
+            .get_accelerated_table_provider_of(name)
+            .await
+            .is_ok_and(|provider| {
+                spice_table::find_layer::<crate::accelerated::AcceleratedTable>(
+                    provider.as_ref(),
+                    spice_table::LayerWalk::Read,
+                )
+                .is_some_and(crate::accelerated::AcceleratedTable::full_text_awaits_source)
+            })
+    }
+
+    /// Drops what queries cached from the table a hot reload replaced, and reports the
+    /// replacement ready if it is `loaded`. One that has not loaded yet publishes `Ready`
+    /// itself once it has, as on initial load.
+    async fn finish_hot_reload(&self, name: &TableReference, loaded: bool) {
+        self.df.clear_cached_plans().await;
+        self.invalidate_cached_results_for(name).await;
+        if loaded {
+            self.status
+                .update_dataset(name, status::ComponentStatus::Ready);
+        }
+    }
+
+    /// Replaces the table of `ds` registered without its source by one with it, if the
+    /// source can still be read with the schema the acceleration holds. Until that is
+    /// known nothing is changed or reported, and [`LoadAgain::Abandoned`] is returned if
+    /// it is not so. `None` as for [`Self::update_dataset_with_reload`].
+    async fn reload_recovered_dataset(
+        self: Arc<Self>,
+        ds: Arc<Dataset>,
+        bootstrap: AcceleratorBootstrap,
+        served: Option<&TableInstance>,
+    ) -> Option<LoadAgain> {
+        // Either is taken up by the reload its own change asks for.
+        if !matches!(
+            self.stored_replica_table(&ds).await,
+            Ok(data_accelerator_api::StoredReplicaTable::NotReplicated)
+        ) || self
+            .recreate_awaits_writer_and_writes(ds.as_ref())
+            .await
+            .is_some()
+        {
+            return Some(LoadAgain::Abandoned);
+        }
+        let connector = match self.build_dataset_connector(Arc::clone(&ds)).await {
+            Ok(connector) => connector,
+            Err(err) => {
+                tracing::debug!("Dataset {} stays without its source: {err}", ds.name);
+                return Some(LoadAgain::Abandoned);
+            }
+        };
+        match Arc::clone(&self)
+            .reload_accelerated_dataset(
+                Arc::clone(&ds),
+                Arc::clone(&connector),
+                bootstrap,
+                ReloadCause::SourceRecovered,
+                served,
+            )
+            .await
+        {
+            Ok(HotReload::Replaced { loaded }) => {
+                self.finish_hot_reload(&ds.name, loaded).await;
+                None
+            }
+            Ok(HotReload::PutOff) => None,
+            Ok(HotReload::Abandoned) => Some(LoadAgain::Abandoned),
+            // The reload had begun to change what is now another table's, so that table is
+            // loaded again, as after a change of writer.
+            Ok(HotReload::Superseded) => Some(LoadAgain::Anew {
+                connector,
+                recreate: false,
+            }),
+            Err(_) if !self.still_serves(&ds.name, served).await => Some(LoadAgain::Anew {
+                connector,
+                recreate: false,
+            }),
+            // The registered table keeps serving, but its tasks have stopped, so
+            // `reload_on_writer_changes` tries again.
+            Err(err) => {
+                let queries = self.queries_until_reopen(&ds.name).await;
+                let message = dataset_reopen_warning(&ds.name, queries, &err);
+                tracing::warn!("{message}");
+                self.status.update_dataset(
+                    &ds.name,
+                    status::ComponentStatus::error_with_message(message),
+                );
+                None
+            }
+        }
+    }
+
+    /// The source of `ds`, read through `connector`, and `ds` with the settings inferred
+    /// from it, if registering with it leaves the existing acceleration as it is. `None`
+    /// when the source cannot be read, or when registration would defer it, or evolve,
+    /// recreate or refuse a changed schema. Reports and changes nothing.
+    pub(crate) async fn recovered_source(
+        &self,
+        ds: Arc<Dataset>,
+        connector: &Arc<dyn DataConnector>,
+    ) -> Option<(Arc<Dataset>, FederatedTable)> {
+        let name = ds.name.clone();
+        let stays = |reason: &dyn std::fmt::Display| {
+            tracing::debug!("Dataset {name} stays without its source: {reason}");
+        };
+        let provider = match connector
+            .read_provider(&RuntimeConnectorContext::for_dataset(&ds), &ds)
+            .await
+        {
+            Ok(provider) => provider,
+            Err(err) => {
+                stays(&err);
+                return None;
+            }
+        };
+        let refresh_mode =
+            connector.resolve_refresh_mode(ds.acceleration.as_ref().and_then(|a| a.refresh_mode));
+        let allow_schema_mismatch = Self::allows_schema_mismatch(&ds, &**connector);
+        let ds = Self::apply_inferred_acceleration(ds, &provider.schema(), refresh_mode);
+        let source = ConnectorRefreshSource::new_arc(Arc::clone(connector), Arc::clone(&ds));
+        if !FederatedTable::registers_unchanged(&ds.spec, &provider, &source, allow_schema_mismatch)
+            .await
+        {
+            stays(&"its schema differs from the acceleration's");
+            return None;
+        }
+        let provider = runtime_table::table_provider_with_spicepod_metadata(
+            provider,
+            &ds.metadata,
+            &ds.columns,
+        );
+        match self
+            .df
+            .registers_unchanged(
+                &ds,
+                connector,
+                FederatedTable::new_unchecked(Arc::clone(&provider)),
+            )
+            .await
+        {
+            Ok(true) => Some((ds, FederatedTable::new_unchecked(provider))),
+            Ok(false) => {
+                stays(&"its schema differs from the acceleration's");
+                None
+            }
+            Err(err) => {
+                stays(&err);
+                None
+            }
         }
     }
 
@@ -3452,25 +3638,45 @@ impl Runtime {
         // the definition the acceleration was built with (a change of writer opens
         // the copy another instance built), and a source that cannot be read
         // leaves the replacement serving that copy.
-        let resolved_refresh_mode =
-            connector.resolve_refresh_mode(ds.acceleration.as_ref().and_then(|a| a.refresh_mode));
-        let allow_schema_mismatch = Self::allows_schema_mismatch(&ds, &*connector);
-        let (ds, federated_table) = self
-            .federated_table_or_existing_acceleration(
+        let recovered = cause == ReloadCause::SourceRecovered;
+        let (ds, federated_table) = if recovered {
+            let Some(source) = self.recovered_source(ds, &connector).await else {
+                return Ok(HotReload::Abandoned);
+            };
+            source
+        } else {
+            let resolved_refresh_mode = connector
+                .resolve_refresh_mode(ds.acceleration.as_ref().and_then(|a| a.refresh_mode));
+            let allow_schema_mismatch = Self::allows_schema_mismatch(&ds, &*connector);
+            self.federated_table_or_existing_acceleration(
                 ds,
                 &connector,
                 resolved_refresh_mode,
                 allow_schema_mismatch,
                 false,
             )
-            .await?;
+            .await?
+        };
 
-        if cause == ReloadCause::WriterChanged {
+        if cause.reopens() {
+            // Before the check below, so that nothing separates it from the reload.
+            if recovered {
+                self.df.clear_cached_plans().await;
+                self.invalidate_cached_results_for(&ds.name).await;
+            }
             if served.is_none() || !self.still_serves(&ds.name, served).await {
-                return Ok(HotReload::Superseded);
+                return Ok(if recovered {
+                    HotReload::Abandoned
+                } else {
+                    HotReload::Superseded
+                });
             }
             if self.dataset_loads.is_changing(&ds.name) {
-                return Ok(HotReload::PutOff);
+                return Ok(if recovered {
+                    HotReload::Abandoned
+                } else {
+                    HotReload::PutOff
+                });
             }
             self.status
                 .update_dataset(&ds.name, status::ComponentStatus::Refreshing);
@@ -3496,7 +3702,7 @@ impl Runtime {
         // running through the registered table ends before the replacement
         // reads the stored state, and the registered table refuses the writes
         // sent to it afterwards. Held until the replacement is created.
-        let hand_over = if cause == ReloadCause::WriterChanged {
+        let hand_over = if cause.reopens() {
             self.hand_over_registered_acceleration(&ds).await
         } else {
             None
@@ -3531,17 +3737,26 @@ impl Runtime {
 
         let refresher = accelerated_table.table().refresher();
 
-        if cause == ReloadCause::WriterChanged {
+        if cause.reopens() {
             // A change of writer reopens the committed state the registered
             // table serves, so a replacement of a loaded acceleration is loaded
             // too and answers queries at once, rather than refusing them until
             // it resumes. One that has not loaded is not ready until its own
             // load completes, which publishes `Ready`: the flag is set before
             // that status, so reading it after this status cannot lose it.
-            let registered = self.registered_refresher(&ds.name).await;
-            if !registered.is_some_and(|registered| refresher.continue_from(&registered)) {
+            // One whose search index is not filled yet answers queries, refuses
+            // searches, and is not ready until the index is filled.
+            if let Some(registered) = self.registered_refresher(&ds.name).await {
+                refresher.continue_from(&registered);
+            }
+            let ready = || refresher.initial_load_completed() && refresher.indexes_filled();
+            if !ready() {
                 self.status
                     .update_dataset(&ds.name, status::ComponentStatus::Refreshing);
+                if ready() {
+                    self.status
+                        .update_dataset(&ds.name, status::ComponentStatus::Ready);
+                }
             }
         }
 
@@ -3581,9 +3796,11 @@ impl Runtime {
         .initialize()
         .await?;
 
-        // A configuration reload has waited for its initial load above.
+        // A configuration reload has waited for its initial load above. A replica whose index
+        // is not filled yet publishes `Ready` once it is.
         Ok(HotReload::Replaced {
-            loaded: cause == ReloadCause::Configuration || refresher.initial_load_completed(),
+            loaded: (cause == ReloadCause::Configuration || refresher.initial_load_completed())
+                && refresher.indexes_filled(),
         })
     }
 
@@ -3604,7 +3821,7 @@ impl Runtime {
             .await?;
         let registered = self
             .df
-            .get_accelerated_table_provider(&ds.name.to_string())
+            .get_accelerated_table_provider_of(&ds.name)
             .await
             .ok()?;
         let accelerated = spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
@@ -3621,7 +3838,7 @@ impl Runtime {
     ) -> Option<Arc<runtime_table::accelerated::refresh::Refresher>> {
         let table = self
             .df
-            .get_accelerated_table_provider(&dataset.to_string())
+            .get_accelerated_table_provider_of(dataset)
             .await
             .ok()?;
         spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
@@ -3643,11 +3860,7 @@ impl Runtime {
         {
             return false;
         }
-        let Ok(table) = self
-            .df
-            .get_accelerated_table_provider(&dataset.to_string())
-            .await
-        else {
+        let Ok(table) = self.df.get_accelerated_table_provider_of(dataset).await else {
             return false;
         };
         spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
@@ -3663,11 +3876,7 @@ impl Runtime {
         if !self.df.table_exists(dataset) {
             return QueriesUntilReopen::Refused;
         }
-        let Ok(table) = self
-            .df
-            .get_accelerated_table_provider(&dataset.to_string())
-            .await
-        else {
+        let Ok(table) = self.df.get_accelerated_table_provider_of(dataset).await else {
             return QueriesUntilReopen::MayBeStale;
         };
         let Some(accelerated) = spice_table::find_layer::<
@@ -3827,16 +4036,23 @@ impl Runtime {
             if ds.fts_engine() == Some("elasticsearch") {
                 use crate::search::full_text::elasticsearch::ElasticsearchFullTextConnector;
                 data_connector = Arc::new(
-                    ElasticsearchFullTextConnector::try_new(data_connector, &ds, self.secrets())
-                        .await
-                        .context(UnableToInitializeDataConnectorSnafu)?,
+                    ElasticsearchFullTextConnector::try_new(
+                        data_connector,
+                        &ds,
+                        self.secrets(),
+                        self.cayenne_vnext(),
+                    )
+                    .await
+                    .context(UnableToInitializeDataConnectorSnafu)?,
                 );
             } else {
-                data_connector = Arc::new(FullTextConnector::new(data_connector));
+                data_connector =
+                    Arc::new(FullTextConnector::new(data_connector, self.cayenne_vnext()));
             }
             #[cfg(not(feature = "elasticsearch"))]
             {
-                data_connector = Arc::new(FullTextConnector::new(data_connector));
+                data_connector =
+                    Arc::new(FullTextConnector::new(data_connector, self.cayenne_vnext()));
             }
         }
 
@@ -6004,6 +6220,19 @@ enum ReloadCause {
     /// Another instance took writing its shared acceleration over, or this one
     /// did: the same committed state, opened in the other role.
     WriterChanged,
+    /// The source of a table registered without it can be read again, with the schema
+    /// its acceleration holds: the same committed state, opened with the source.
+    SourceRecovered,
+}
+
+impl ReloadCause {
+    /// Whether the reload reopens the committed state the registered table serves.
+    fn reopens(self) -> bool {
+        match self {
+            Self::Configuration => false,
+            Self::WriterChanged | Self::SourceRecovered => true,
+        }
+    }
 }
 
 /// How a hot reload ended.
@@ -6016,6 +6245,9 @@ enum HotReload {
     /// The table it was to replace is no longer the registered one, so it
     /// registered nothing.
     Superseded,
+    /// The source of a [`ReloadCause::SourceRecovered`] reload did not hold up, so it
+    /// changed nothing.
+    Abandoned,
 }
 
 /// Whether a dataset that could not be reopened was loaded again.
@@ -6053,6 +6285,9 @@ enum LoadAgain {
         connector: Arc<dyn DataConnector>,
         recreate: bool,
     },
+    /// Not at all: a [`ReloadCause::SourceRecovered`] reload changed nothing, and the
+    /// table it was to replace asks again.
+    Abandoned,
 }
 
 #[cfg(test)]
@@ -11393,6 +11628,95 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 );
                 reload.runtime.status.mark_shutdown();
             }
+        }
+
+        /// A recovery reads the source before it changes anything. If the table that asked
+        /// for it is gone by then, it leaves whatever is registered now alone.
+        #[tokio::test]
+        async fn a_recovery_whose_table_was_replaced_changes_nothing() {
+            for replaced in [false, true] {
+                let location = tempfile::tempdir().expect("state location");
+                let (runtime, reopening) = serve_app(crate::config::Role::Server, |reopening| {
+                    app_with_shared_orders(&reopening.source_at("any"), location.path())
+                })
+                .await;
+                expect_orders(&runtime).await;
+                let app = runtime.read_app().await.expect("an app is installed");
+                let dataset = runtime
+                    .declared_dataset(&app, &orders())
+                    .expect("orders is declared");
+                let first = table_under(&runtime, "orders").await;
+                let served = runtime.df.capture_table_instance(&orders()).await;
+
+                let source = reopening.source.lock().await;
+                let reads = reopening.reads.load(Ordering::SeqCst);
+                let recovery = tokio::spawn({
+                    let runtime = Arc::clone(&runtime);
+                    async move {
+                        runtime
+                            .update_dataset_with_reload(
+                                dataset,
+                                BootstrapStatus::None.into(),
+                                ReloadCause::SourceRecovered,
+                                Some(&served),
+                            )
+                            .await
+                    }
+                });
+                let reading =
+                    test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                        reopening.reads.load(Ordering::SeqCst) > reads
+                    })
+                    .await;
+                assert!(reading, "premise: the recovery reads the source");
+                if replaced {
+                    unregister_orders(&runtime).await;
+                }
+                let status = format!("{:?}", status_of_orders(&runtime));
+                drop(source);
+                let outcome = recovery.await.expect("the recovery ends");
+                if replaced {
+                    assert!(matches!(outcome, Some(LoadAgain::Abandoned)));
+                    assert!(!runtime.df.table_exists(&orders()));
+                    assert_eq!(format!("{:?}", status_of_orders(&runtime)), status);
+                } else {
+                    assert!(
+                        outcome.is_none(),
+                        "premise: the recovery replaces the table"
+                    );
+                    assert!(!Arc::ptr_eq(&first, &table_under(&runtime, "orders").await));
+                }
+                runtime.status.mark_shutdown();
+            }
+        }
+
+        /// `"Orders"` and `orders` are two datasets, so a reload of one takes nothing over
+        /// from the other.
+        #[tokio::test]
+        async fn a_dataset_is_not_taken_for_one_whose_name_differs_in_case() {
+            let location = tempfile::tempdir().expect("state location");
+            let (runtime, _reopening) = serve_app(crate::config::Role::Server, |reopening| {
+                app_with_shared_orders(&reopening.source_at("any"), location.path())
+            })
+            .await;
+            expect_orders(&runtime).await;
+            let app = runtime.read_app().await.expect("an app is installed");
+            let dataset = runtime
+                .declared_dataset(&app, &orders())
+                .expect("orders is declared");
+            let mut other = (*dataset).clone();
+            other.name = TableReference::bare("Orders");
+
+            let refresher = runtime.registered_refresher(&dataset.name).await;
+            assert!(refresher.is_some_and(|refresher| refresher.initial_load_completed()));
+            assert!(runtime.registered_refresher(&other.name).await.is_none());
+            assert!(
+                runtime
+                    .hand_over_registered_acceleration(&other)
+                    .await
+                    .is_none()
+            );
+            runtime.status.mark_shutdown();
         }
 
         /// While this instance writes the dataset all along, nothing says that its

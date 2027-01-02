@@ -16,6 +16,8 @@ limitations under the License.
 
 use std::{any::Any, sync::Arc};
 
+use parking_lot::Mutex;
+
 use arrow::array::RecordBatch;
 use arrow_schema::Field;
 use async_trait::async_trait;
@@ -49,6 +51,17 @@ pub struct CompoundSearchIndex {
     secondary: Arc<dyn SearchIndex>,
     read_mode: CompoundReadMode,
     replica: ReplicaMode,
+    /// See [`Self::with_separate_rebuilds`].
+    separate_rebuilds: bool,
+    /// The only tier the open [`WriteWindow::Rebuild`] window writes, when one tier needed the
+    /// rebuild and the other did not. Shared by clones, which write the same tiers.
+    rebuilding: Arc<Mutex<Option<Tier>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Primary,
+    Secondary,
 }
 
 impl CompoundSearchIndex {
@@ -69,7 +82,31 @@ impl CompoundSearchIndex {
             secondary,
             read_mode,
             replica: ReplicaMode::default(),
+            separate_rebuilds: false,
+            rebuilding: Arc::default(),
         })
+    }
+
+    /// Limits a [`WriteWindow::Rebuild`] to the tier that requires it. For a tier that starts
+    /// empty with every table beside a store other instances share, which the instance writing
+    /// the table keeps current: a rebuild on one that lost that role would overwrite its
+    /// documents.
+    #[must_use]
+    pub fn with_separate_rebuilds(mut self) -> Self {
+        self.separate_rebuilds = true;
+        self
+    }
+
+    /// The single tier the open write window reaches, or `None` when it reaches both.
+    fn write_tier(&self) -> Option<&Arc<dyn SearchIndex>> {
+        self.replica
+            .tier(&self.primary, &self.secondary)
+            .or_else(|| {
+                self.rebuilding.lock().map(|tier| match tier {
+                    Tier::Primary => &self.primary,
+                    Tier::Secondary => &self.secondary,
+                })
+            })
     }
 
     /// The tier reads and writes are served from first.
@@ -118,15 +155,31 @@ impl Index for CompoundSearchIndex {
     }
 
     async fn on_write_start(&self, window: WriteWindow) -> Result<(), DataFusionError> {
-        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
-            return tier.on_write_start(window).await;
+        // Assigned even when `None`: a window that was dropped open never ended.
+        *self.rebuilding.lock() = match (
+            window,
+            self.primary.requires_rebuild(),
+            self.secondary.requires_rebuild(),
+        ) {
+            (WriteWindow::Rebuild, true, false) if self.separate_rebuilds => Some(Tier::Primary),
+            (WriteWindow::Rebuild, false, true) if self.separate_rebuilds => Some(Tier::Secondary),
+            _ => None,
+        };
+        if let Some(tier) = self.write_tier() {
+            let started = tier.on_write_start(window).await;
+            if started.is_err() {
+                self.rebuilding.lock().take();
+            }
+            return started;
         }
         compound_on_write_start(self.primary.as_ref(), self.secondary.as_ref(), window).await
     }
 
     async fn on_write_failed(&self) -> Result<(), DataFusionError> {
-        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
-            return tier.on_write_failed().await;
+        if let Some(tier) = self.write_tier() {
+            let rolled_back = tier.on_write_failed().await;
+            self.rebuilding.lock().take();
+            return rolled_back;
         }
         // Drive both to completion — a failure on one index must not skip the other's
         // cleanup — then surface the primary's error first.
@@ -138,8 +191,10 @@ impl Index for CompoundSearchIndex {
     }
 
     async fn on_write_complete(&self) -> Result<(), DataFusionError> {
-        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
-            return tier.on_write_complete().await;
+        if let Some(tier) = self.write_tier() {
+            let completed = tier.on_write_complete().await;
+            self.rebuilding.lock().take();
+            return completed;
         }
         compound_on_write_complete(self.primary.as_ref(), self.secondary.as_ref()).await
     }
@@ -222,9 +277,12 @@ impl Index for CompoundSearchIndex {
     }
 
     fn requires_rebuild(&self) -> bool {
-        // A rebuild replays rows through `compute_index`, which writes both halves, so the
-        // compound needs one whenever either half does.
+        // `on_write_start` limits the rebuild to the halves that need one.
         self.primary.requires_rebuild() || self.secondary.requires_rebuild()
+    }
+
+    fn is_filled(&self) -> bool {
+        self.primary.is_filled() && self.secondary.is_filled()
     }
 
     fn follows_committed_accelerator(&self) -> bool {
@@ -257,7 +315,7 @@ impl SearchIndex for CompoundSearchIndex {
         &self,
         record: RecordBatch,
     ) -> Result<RecordBatch, Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
+        if let Some(tier) = self.write_tier() {
             return tier.write(record).await;
         }
         compound_write(self.primary.as_ref(), self.secondary.as_ref(), record).await

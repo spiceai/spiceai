@@ -167,6 +167,32 @@
       "group": "cluster-operations"
     }
   ],
+  "cluster-object-native-full-text": [
+    {
+      "run": "cluster-object-native-full-text",
+      "who": "object-native",
+      "key": "query: SELECT id FROM text_search(docs, 'apple', body, 1000) ORDER BY id",
+      "kind": "empty",
+      "signature": "still failing after <n> attempts over <duration>: Spice returned no rows, expected 20",
+      "group": "cluster-operations"
+    },
+    {
+      "run": "cluster-object-native-full-text",
+      "who": "object-native",
+      "key": "http: {\"body\":\"SELECT count(*) AS n FROM text_search(docs, 'apple', body, 1000)\",\"headers\":{\"content-type\":\"text/plain\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "other",
+      "signature": "body lacks '\"n\":20': [{\"n\":0}]",
+      "group": "cluster-operations"
+    },
+    {
+      "run": "cluster-object-native-full-text",
+      "who": "object-native",
+      "key": "http: {\"body\":\"{\\\"text\\\": \\\"apple\\\", \\\"datasets\\\": [\\\"docs\\\"], \\\"limit\\\": 1}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/search\"}",
+      "kind": "other",
+      "signature": "json '/results/0/dataset' reached nothing; the body was:",
+      "group": "cluster-operations"
+    }
+  ],
   "cluster-refresh-status": [
     {
       "run": "cluster-refresh-status",

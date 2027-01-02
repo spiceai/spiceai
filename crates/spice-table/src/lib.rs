@@ -398,6 +398,19 @@ pub trait Index: Debug + Send + Sync + 'static {
         false
     }
 
+    /// Whether this index holds its table's rows, so a search may be answered from it. `false`
+    /// only before the first replay of the table's rows into it succeeds; a search is then
+    /// refused, because the rows it would miss cannot be told from rows that do not match.
+    ///
+    /// Defaults to `true`: correct for an index that is never served empty while its table holds
+    /// rows.
+    ///
+    /// Wrapper implementations MUST forward this to the index they wrap — inheriting the default
+    /// silently answers searches from an inner index that is not filled.
+    fn is_filled(&self) -> bool {
+        true
+    }
+
     /// Whether this index's entries live outside the accelerated table, so a replica that never
     /// runs the refresh or change stream must replay the committed acceleration through
     /// [`Index::compute_index`] to answer search — and again whenever that committed state

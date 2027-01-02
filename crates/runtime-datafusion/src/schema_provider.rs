@@ -14,7 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicU64, Ordering},
+};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -26,6 +29,21 @@ use datafusion::{
     execution::context::SessionContext,
 };
 use snafu::{OptionExt, Snafu};
+
+static TABLE_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// A number that grows with every table registered in or removed from a
+/// [`SpiceSchemaProvider`], and every [`table_changed_in_place`]: while it stays the
+/// same, so do the datasets and views and what can be searched in them.
+#[must_use]
+pub fn table_changes() -> u64 {
+    TABLE_CHANGES.load(Ordering::Acquire)
+}
+
+/// Records that a registered table now reads another source, which can attach an index.
+pub fn table_changed_in_place() {
+    TABLE_CHANGES.fetch_add(1, Ordering::AcqRel);
+}
 
 /// Copy of default `MemorySchemaProvider` that allows `register_table` to atomically overwrite any existing tables
 /// `<https://github.com/apache/datafusion/blob/deebda78a34251b2bddf0c5f66edfaa112c4559b/datafusion/core/src/catalog/schema.rs#L84>`
@@ -72,11 +90,15 @@ impl SchemaProvider for SpiceSchemaProvider {
         name: String,
         table: Arc<dyn TableProvider>,
     ) -> Result<Option<Arc<dyn TableProvider>>> {
-        Ok(self.tables.insert(name, table))
+        let replaced = self.tables.insert(name, table);
+        TABLE_CHANGES.fetch_add(1, Ordering::AcqRel);
+        Ok(replaced)
     }
 
     fn deregister_table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
-        Ok(self.tables.remove(name).map(|(_, table)| table))
+        let removed = self.tables.remove(name).map(|(_, table)| table);
+        TABLE_CHANGES.fetch_add(1, Ordering::AcqRel);
+        Ok(removed)
     }
 
     fn table_exist(&self, name: &str) -> bool {

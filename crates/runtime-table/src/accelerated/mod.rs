@@ -325,7 +325,7 @@ pub enum Error {
     NoPrimaryKeysDefined { dataset_name: String },
 
     #[snafu(display(
-        "Failed to rebuild the search index of dataset '{dataset_name}' from its acceleration, so the dataset is not loaded rather than answering searches from an incomplete index. Fix the cause below and restart; for details, visit: https://spiceai.org/docs/features/search/full-text-search. Cause: {}",
+        "Failed to rebuild the search index of dataset '{dataset_name}' from its acceleration, so the dataset is not loaded rather than answering searches from an incomplete index. Retrying. For details, visit: https://spiceai.org/docs/features/search/full-text-search. Cause: {}",
         format_datafusion_error(source)
     ))]
     FailedToRebuildIndex {
@@ -410,12 +410,36 @@ pub enum AcceleratedTableBuilderError {
 pub type AcceleratedTableBuilderResult<T> = std::result::Result<T, AcceleratedTableBuilderError>;
 
 impl AcceleratedTableBuilderError {
+    /// Whether the search indexes could not be filled from the acceleration. Nothing was
+    /// started, and another build fills fresh ones.
+    #[must_use]
+    pub fn is_index_rebuild_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::AcceleratedTableError {
+                source: Error::FailedToRebuildIndex { .. }
+            }
+        )
+    }
+
     /// Whether [`Builder::build`] may have started producers or accepted writes
     /// before failing. A rejected setting fails before anything starts.
     #[must_use]
     pub fn may_have_started_ingestion(&self) -> bool {
         matches!(self, Self::FailedAfterStart { .. })
     }
+}
+
+/// Whether the local full-text index of a table can answer searches once it is filled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FullTextIndex {
+    /// It can, or the table has none.
+    #[default]
+    Attached,
+    /// See [`Builder::full_text_per_instance`].
+    PerInstance,
+    /// See [`Builder::full_text_awaits_source`].
+    AwaitsSource,
 }
 
 /// Whether a table's source holds its rows.
@@ -517,6 +541,8 @@ pub struct AcceleratedTable {
     cluster_rows: ClusterRows,
     /// Whether the table accelerates a dataset or a view.
     kind: ComponentKind,
+    /// See [`Builder::full_text_awaits_source`].
+    full_text: FullTextIndex,
     /// See [`Builder::groups_appends_by`].
     append_grouping: Option<Arc<AppendGrouping>>,
     /// See [`Builder::orders_concurrent_direct_writes`].
@@ -678,6 +704,41 @@ const SHARED_LOAD_POLL: Duration = Duration::from_secs(1);
 /// committed state, while the problem persists.
 const REPLICA_FOLLOW_WARNING_INTERVAL: Duration = Duration::from_mins(1);
 
+/// A replay that filled a replica's search indexes while its table was built.
+struct FirstReplay {
+    /// The revision confirmed before the replay, which reads at least that revision.
+    revision: Option<u64>,
+}
+
+/// Fill a replica's search indexes before its table replaces one that is served, so that
+/// searches do not stop meanwhile. `None` when that is not possible yet: the writer's
+/// initial load is not recorded, or the replay failed. Searches are then refused until
+/// [`wait_for_writer_load`] fills them.
+async fn fill_replica_indexes(
+    initial_load: &dyn runtime_checkpoint_api::BlobCheckpointStore,
+    refresher: &refresh::Refresher,
+    dataset_name: &TableReference,
+) -> Option<FirstReplay> {
+    if !matches!(initial_load.get().await, Ok(Some(_))) {
+        return None;
+    }
+    refresher.prepare_replica_indexes();
+    let revision = match refresher.follow_committed_revision().await {
+        Ok(revision) => revision,
+        Err(error) => {
+            tracing::debug!(dataset = %dataset_name, %error, "Did not follow the committed state while building the replica; retrying in the background");
+            return None;
+        }
+    };
+    match refresher.replace_sidecar_indexes_from_accelerator().await {
+        Ok(()) => Some(FirstReplay { revision }),
+        Err(error) => {
+            tracing::debug!(dataset = %dataset_name, %error, "Did not fill the search index while building the replica; retrying in the background");
+            None
+        }
+    }
+}
+
 /// Mark a replica's dataset ready once the instance that writes its
 /// acceleration has recorded its completed initial load in the shared
 /// location, then keep sidecar search indexes in step with that committed
@@ -692,8 +753,10 @@ async fn wait_for_writer_load(
     runtime_status: Arc<status::RuntimeStatus>,
     dataset_name: TableReference,
     kind: ComponentKind,
+    first_replay: Option<FirstReplay>,
 ) {
-    while !matches!(initial_load.get().await, Ok(Some(_))) {
+    // A first replay has read the record already.
+    while first_replay.is_none() && !matches!(initial_load.get().await, Ok(Some(_))) {
         tokio::time::sleep(SHARED_LOAD_POLL).await;
     }
 
@@ -707,6 +770,8 @@ async fn wait_for_writer_load(
     // resolved, even when that happens during the catch-up.
     let mut source_pending = refresher.source_pending();
     refresher.prepare_replica_indexes();
+    // An index can have attached since the first replay, which did not fill it.
+    let first_replay = first_replay.filter(|_| refresher.indexes_filled());
     let mark_ready = || {
         refresher.set_initial_load_completed(true);
         kind.update_status(
@@ -715,7 +780,10 @@ async fn wait_for_writer_load(
             status::ComponentStatus::Ready,
         );
     };
-    let mut last_revision = if refresher.has_replica_following_indexes() {
+    let mut last_revision = if let Some(FirstReplay { revision }) = first_replay {
+        mark_ready();
+        revision
+    } else if refresher.has_replica_following_indexes() {
         let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
         refresher.await_index_replay(false);
         mark_ready();
@@ -739,6 +807,8 @@ async fn wait_for_writer_load(
         }
         let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
         refresher.await_index_replay(false);
+        // A reload that found the index attached and empty took the readiness back.
+        mark_ready();
         revision
     };
 
@@ -983,6 +1053,9 @@ pub struct Builder {
     /// Where an append refresh keeps the source snapshot it last loaded.
     append_cursor_store: Option<refresh_task::append_cursor::AppendCursorStore>,
     cluster_rows: ClusterRows,
+    /// See [`Builder::full_text_awaits_source`].
+    replaces_served_table: bool,
+    full_text: FullTextIndex,
     append_grouping: Option<Arc<AppendGrouping>>,
     concurrent_direct_writes: bool,
     source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -1059,6 +1132,8 @@ impl Builder {
             fallback_retention_keep: None,
             append_cursor_store: None,
             cluster_rows: ClusterRows::Assigned,
+            replaces_served_table: false,
+            full_text: FullTextIndex::default(),
             append_grouping: None,
             concurrent_direct_writes: false,
             source_contract: None,
@@ -1208,6 +1283,29 @@ impl Builder {
     /// the source's is then refused ([`AcceleratedTable::validate_refresh_overrides`]).
     pub fn source_reads_no_rows(&mut self) -> &mut Self {
         self.source_rows = SourceRows::None;
+        self
+    }
+
+    /// The table replaces a registered one, which answers queries until this one is built.
+    pub fn replaces_served_table(&mut self, replaces: bool) -> &mut Self {
+        self.replaces_served_table = replaces;
+        self
+    }
+
+    /// Refuses full-text search until the initial load completes: the full-text index is
+    /// this instance's own, so until then it can hold none of the table's rows even though
+    /// everything the acceleration held was replayed into it.
+    pub fn full_text_per_instance(&mut self) -> &mut Self {
+        self.full_text = FullTextIndex::PerInstance;
+        self
+    }
+
+    /// Refuses full-text search for as long as this table is served: its deferred source
+    /// carries the local full-text index, which can attach only after the start-time rebuild
+    /// and after write paths were bound, so it never holds all of the table's rows. A reload
+    /// once the source can be read replaces the table.
+    pub fn full_text_awaits_source(&mut self) -> &mut Self {
+        self.full_text = FullTextIndex::AwaitsSource;
         self
     }
 
@@ -1872,6 +1970,23 @@ impl Builder {
             (None, None)
         };
         refresher.with_cache_write_sender(batch_write_tx.clone());
+        refresher.searched_by_executors(loaded_by_executors);
+
+        // Before anything that writes to the acceleration starts, so that a failure leaves
+        // nothing running and the dataset's load can be tried again.
+        let mut first_replay = None;
+        if let Some(SharedAcceleration::Replica { initial_load, .. }) = &self.shared {
+            if self.replaces_served_table && !refresher.indexes_filled() {
+                first_replay =
+                    fill_replica_indexes(initial_load.as_ref(), &refresher, &self.dataset_name)
+                        .await;
+                if first_replay.is_some() {
+                    refresher.set_initial_load_completed(true);
+                }
+            }
+        } else if !replica && !loaded_by_executors {
+            refresher.rebuild_indexes_from_accelerator().await?;
+        }
 
         let prepared_child = if let (Some(synchronize_with), Some(writer)) =
             (&self.synchronize_with, &batch_write_tx)
@@ -1951,13 +2066,14 @@ impl Builder {
         let mut initial_load_record = None;
         match &self.shared {
             Some(SharedAcceleration::Replica { initial_load, .. }) => {
-                refresher.await_index_replay(true);
+                refresher.await_index_replay(first_replay.is_none());
                 handlers.push(tokio::spawn(wait_for_writer_load(
                     Arc::clone(initial_load),
                     Arc::clone(&refresher),
                     Arc::clone(&self.runtime_status),
                     self.dataset_name.clone(),
                     kind,
+                    first_replay,
                 )));
             }
             Some(SharedAcceleration::Writer {
@@ -2203,6 +2319,7 @@ impl Builder {
             fallback_retention_keep,
             cluster_rows: self.cluster_rows,
             kind,
+            full_text: self.full_text,
             append_grouping: self.append_grouping,
             concurrent_direct_writes: self.concurrent_direct_writes,
             source_contract: self.source_contract,
@@ -2722,6 +2839,12 @@ impl AcceleratedTable {
         )
     }
 
+    /// Whether the table was built with [`Builder::full_text_awaits_source`].
+    #[must_use]
+    pub fn full_text_awaits_source(&self) -> bool {
+        self.full_text == FullTextIndex::AwaitsSource
+    }
+
     /// The error a scan would fail with while the initial load is still in
     /// flight, or `None` when a scan can be served.
     #[must_use]
@@ -2732,6 +2855,30 @@ impl AcceleratedTable {
             | ScanReadiness::Scheduler
             | ScanReadiness::ReadyStateFallback => None,
         }
+    }
+
+    /// The error a full-text search must fail with because this instance's index does not
+    /// hold the table's rows, or `None` when it does or the table has no such index. A
+    /// scheduler searches through its executors, whose indexes answer for themselves.
+    #[must_use]
+    pub fn full_text_unavailable_error(&self) -> Option<DataFusionError> {
+        if self.scan_readiness() == ScanReadiness::Scheduler {
+            return None;
+        }
+        // A replica's index attaches with its source too, and is filled then.
+        if self.full_text == FullTextIndex::AwaitsSource
+            || (self.full_text == FullTextIndex::PerInstance && self.refresher.source_pending())
+        {
+            return Some(DataFusionError::External(
+                SpiceExternalError::full_text_index_awaits_source(
+                    self.dataset_name.to_string(),
+                    self.federated.deferral_cause(),
+                ),
+            ));
+        }
+        let loading = self.full_text == FullTextIndex::PerInstance
+            && self.scan_readiness() != ScanReadiness::Accelerated;
+        (loading || !self.refresher.indexes_filled()).then(|| self.acceleration_not_ready_error())
     }
 
     /// The error a search would fail with: that of a scan, or, on an instance that

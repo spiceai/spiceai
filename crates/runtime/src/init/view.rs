@@ -20,10 +20,11 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
+use crate::init::view_loads::ViewLoad;
 use crate::{
     AcceleratorEngineNotAvailableSnafu, AcceleratorInitializationFailedSnafu, LogErrors, Result,
     Runtime, UnableToAttachViewSnafu,
-    component::view::{View, ViewBuilder},
+    component::view::{View, ViewBuilder, parse_table_reference},
     dataaccelerator::{AccelerationSource, DataAccelerator},
     datafusion::{
         DeferredRefreshOutcome, TableInstance, ViewRefreshSchedule, resolve_table_reference,
@@ -794,8 +795,17 @@ impl Runtime {
         }
     }
 
-    fn load_view(self: Arc<Self>, view: &Arc<View>, secrets: Arc<RwLock<Secrets>>) -> Result<()> {
-        self.load_view_signalling(view, secrets, None, None, ViewStart::ExistingAcceleration)
+    /// Registers `view` for a Spicepod change. `load` lasts until that ends, retries
+    /// included, so a later change can stop it.
+    fn load_view(self: Arc<Self>, view: &Arc<View>, load: ViewLoad) -> Result<()> {
+        let secrets = self.secrets();
+        self.load_view_signalling(
+            view,
+            secrets,
+            None,
+            Some(load),
+            ViewStart::ExistingAcceleration,
+        )
     }
 
     /// Registers `view` again from its definition, after the plan of its registration
@@ -894,10 +904,7 @@ impl Runtime {
             .recreate_awaits_writer_and_writes(current.view.as_ref())
             .await
         {
-            let provider = self
-                .df
-                .get_accelerated_table_provider(&name.to_string())
-                .await;
+            let provider = self.df.get_accelerated_table_provider_of(name).await;
             let table = provider.as_deref().ok().and_then(|provider| {
                 spice_table::find_layer::<crate::accelerated::AcceleratedTable>(
                     provider,
@@ -962,7 +969,7 @@ impl Runtime {
         view: &View,
         engine: &dyn DataAccelerator,
         drain: Publication,
-        load: &crate::init::view_loads::ViewLoad,
+        load: &ViewLoad,
     ) -> bool {
         let name = &view.name;
         let unavailable = |cause: &dyn std::fmt::Display, retry: &str| {
@@ -1071,7 +1078,7 @@ impl Runtime {
         view: &Arc<View>,
         secrets: Arc<RwLock<Secrets>>,
         registered: Option<tokio_util::sync::DropGuard>,
-        startup_load: Option<crate::init::view_loads::ViewLoad>,
+        startup_load: Option<ViewLoad>,
         start: ViewStart,
     ) -> Result<()> {
         let df = Arc::clone(&self.df);
@@ -1095,9 +1102,7 @@ impl Runtime {
             let view_name = view.name.clone();
             // A startup registration superseded by a Spicepod change is aborted
             // before it can register the replaced definition.
-            let superseded = startup_load
-                .as_ref()
-                .map(crate::init::view_loads::ViewLoad::token);
+            let superseded = startup_load.as_ref().map(ViewLoad::token);
             let mut register_task = register_task;
             let notifier = match superseded {
                 Some(superseded) => tokio::select! {
@@ -1219,17 +1224,21 @@ impl Runtime {
         // Cached plans and results that read through the view are obsolete. A result
         // records the tables the view reads, not the view, so no table stamp reaches it.
         self.df.clear_cached_plans_and_results().await;
+        // A search records the view itself.
+        if let Err(e) = self.df.caching().invalidate_for_table(name.clone()).await {
+            tracing::error!("Failed to clear the cached searches of view {name}: {e}");
+        }
 
         tracing::info!("Unloaded view {}", name);
         true
     }
 
     async fn update_view(self: Arc<Self>, view: &Arc<View>) {
+        let load = self.view_loads.begin_replacement(&view.name).await;
         self.status
             .update_view(&view.name, status::ComponentStatus::Refreshing);
         Arc::clone(&self).remove_view(&view.name).await;
-        let secrets = self.secrets();
-        let _ = self.load_view(view, secrets);
+        let _ = self.load_view(view, load);
     }
 
     /// Unloads the views of `app` that embed with one of `models`.
@@ -1336,33 +1345,34 @@ impl Runtime {
             }
         }
 
-        // Stop startup registrations still waiting for views this change replaces
-        // or removes, so they cannot register the old definition afterwards.
+        // Stop registrations still waiting or retrying for views this change replaces
+        // or removes, so they cannot register the old definition afterwards. A view
+        // whose new definition is not valid is removed too.
         for name in &views_that_changed {
             self.view_loads.supersede(name).await;
         }
         for view in &current_app.views {
-            if !new_app.views.iter().any(|v| v.name == view.name)
-                && let Ok(builder) = ViewBuilder::try_from(view.clone())
+            if let Ok(name) = parse_table_reference(&view.name)
+                && !validated_views.iter().any(|vv| vv.view.name == name)
             {
-                self.view_loads.supersede(&builder.name).await;
+                self.view_loads.supersede(&name).await;
             }
         }
 
         // Remove views that are no longer in the app
         for view in &current_app.views {
             if !new_app.views.iter().any(|v| v.name == view.name) {
-                let view_builder =
-                    match ViewBuilder::try_from(view.clone()).map_err(crate::Error::from) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            tracing::error!("Could not remove view {}: {e}", view.name);
-                            continue;
-                        }
-                    };
+                // By name only: the file its `sql_ref` names may be gone too.
+                let name = match parse_table_reference(&view.name).map_err(crate::Error::from) {
+                    Ok(name) => name,
+                    Err(e) => {
+                        tracing::error!("Could not remove view {}: {e}", view.name);
+                        continue;
+                    }
+                };
                 self.status
-                    .update_view(&view_builder.name, status::ComponentStatus::Disabled);
-                Arc::clone(&self).remove_view(&view_builder.name).await;
+                    .update_view(&name, status::ComponentStatus::Disabled);
+                Arc::clone(&self).remove_view(&name).await;
             }
         }
 
@@ -1423,8 +1433,11 @@ impl Runtime {
                         &validated_view.view.name,
                         status::ComponentStatus::Initializing,
                     );
-                    let secrets = runtime.secrets();
-                    let _ = runtime.load_view(&validated_view.view, secrets);
+                    let load = runtime
+                        .view_loads
+                        .begin_replacement(&validated_view.view.name)
+                        .await;
+                    let _ = runtime.load_view(&validated_view.view, load);
                 }
             }
         }
@@ -1532,6 +1545,43 @@ mod startup_view_wait_tests {
             ]
         );
         assert_eq!(view_reads(&state, "SELECT 1; SELECT 2"), None);
+    }
+
+    /// The file a view's `sql_ref` names can be deleted with the view.
+    #[tokio::test]
+    async fn a_view_removed_with_its_sql_file_is_unloaded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("v.sql");
+        std::fs::write(&file, "SELECT 1 AS x").expect("write");
+        let mut view = spicepod::component::view::View::new("v".to_string());
+        view.sql_ref = Some(file.display().to_string());
+        let app = || app::AppBuilder::new("removed_view");
+        let runtime = Arc::new(Runtime::builder().with_app(app().build()).build().await);
+        let name = TableReference::bare("v");
+
+        Arc::clone(&runtime)
+            .apply_app(Arc::new(app().with_view(view).build()))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !runtime.df.table_exists(&name) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the view registers");
+        let load = runtime.view_loads.begin_replacement(&name).await;
+        let retrying = tokio::spawn(async move { load.token().cancelled().await });
+
+        std::fs::remove_file(&file).expect("remove");
+        Arc::clone(&runtime)
+            .apply_app(Arc::new(app().build()))
+            .await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(30), retrying)
+            .await
+            .expect("its registration does not go on")
+            .expect("joins");
+        assert!(!runtime.df.table_exists(&name), "the view is gone");
     }
 
     #[test]

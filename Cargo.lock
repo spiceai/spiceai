@@ -18522,6 +18522,7 @@ dependencies = [
  "otlp-logs-decode",
  "otlp-profiles",
  "parking_lot 0.12.5",
+ "parking_lot 0.13.0",
  "paste",
  "pem",
  "percent-encoding",
@@ -19476,9 +19477,11 @@ dependencies = [
  "llms",
  "model-capabilities",
  "moka",
+ "parking_lot 0.12.5",
  "prost 0.14.3",
  "rayon",
  "runtime-acceleration",
+ "runtime-datafusion",
  "runtime-datafusion-index",
  "runtime-datafusion-udfs",
  "runtime-parameters",
@@ -20423,6 +20426,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "util",
+ "uuid 1.23.2",
 ]
 
 [[package]]

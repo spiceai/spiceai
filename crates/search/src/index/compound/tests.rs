@@ -67,6 +67,8 @@ struct MockIndex {
     group_pruning: GroupPruning,
     /// What this mock reports from `Index::follows_committed_accelerator`.
     follows_committed: bool,
+    /// What this mock reports from `Index::requires_rebuild`.
+    requires_rebuild: bool,
     events: Arc<Mutex<Vec<String>>>,
 }
 
@@ -89,6 +91,7 @@ impl MockIndex {
             deletes_partial_key: false,
             group_pruning: GroupPruning::Complete,
             follows_committed: false,
+            requires_rebuild: false,
             events: Arc::clone(events),
         }
     }
@@ -208,6 +211,10 @@ impl Index for MockIndex {
 
     fn write_complete_failure_is_fatal(&self) -> bool {
         self.write_complete_fatal
+    }
+
+    fn requires_rebuild(&self) -> bool {
+        self.requires_rebuild
     }
 
     fn follows_committed_accelerator(&self) -> bool {
@@ -1683,6 +1690,65 @@ async fn a_writer_compound_writes_both_tiers() {
             events.iter().any(|event| event.starts_with(tier)),
             "{tier} is written: {events:?}"
         );
+    }
+}
+
+/// A rebuild reaches only the tier that needs it, through completion or rollback, and the next
+/// write reaches both tiers again.
+#[tokio::test]
+async fn a_rebuild_writes_only_the_tier_that_requires_it() {
+    for rolls_back in [false, true] {
+        let events = Arc::new(Mutex::new(vec![]));
+        let (mut local, shared) = local_and_shared_tiers(&events);
+        local.requires_rebuild = true;
+        let idx =
+            compound(local, shared, CompoundReadMode::FallbackToSecondary).with_separate_rebuilds();
+
+        idx.on_write_start(WriteWindow::Rebuild)
+            .await
+            .expect("rebuild starts");
+        idx.compute_index(vec![input_batch(2)])
+            .await
+            .expect("rebuild writes");
+        let end = if rolls_back {
+            idx.on_write_failed().await.expect("rolls back");
+            "local:on_write_failed"
+        } else {
+            idx.on_write_complete().await.expect("completes");
+            "local:on_write_complete"
+        };
+        assert_eq!(
+            *events.lock().expect("event log mutex"),
+            ["local:on_write_start:Rebuild", "local:write", end]
+        );
+
+        idx.write(input_batch(1)).await.expect("write");
+        let events = events.lock().expect("event log mutex").clone();
+        assert!(
+            events.contains(&"shared:write".to_string()),
+            "a write after the rebuild reaches both tiers: {events:?}"
+        );
+    }
+}
+
+/// A shared tier that lost documents is restored by the rebuild its local tier requires,
+/// unless the local tier starts empty with every table.
+#[tokio::test]
+async fn a_rebuild_writes_both_tiers_by_default() {
+    let events = Arc::new(Mutex::new(vec![]));
+    let (mut local, shared) = local_and_shared_tiers(&events);
+    local.requires_rebuild = true;
+    let idx = compound(local, shared, CompoundReadMode::FallbackToSecondary);
+    idx.on_write_start(WriteWindow::Rebuild)
+        .await
+        .expect("rebuild starts");
+    idx.compute_index(vec![input_batch(2)])
+        .await
+        .expect("rebuild writes");
+    idx.on_write_complete().await.expect("completes");
+    let events = events.lock().expect("event log mutex").clone();
+    for write in ["local:write", "shared:write"] {
+        assert!(events.contains(&write.to_string()), "{write}: {events:?}");
     }
 }
 

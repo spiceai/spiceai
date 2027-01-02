@@ -947,7 +947,25 @@ pub enum AccelerationRefreshMode {
     Snapshot(Receiver<Option<RefreshOverrides>>),
 }
 
+/// Whether [`Refresher::rebuild_indexes_from_accelerator`] succeeded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexRebuild {
+    Due,
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchedOn {
+    ThisInstance,
+    /// The cluster's executors load the dataset and search it; its indexes here stay empty.
+    Executors,
+}
+
 pub struct Refresher {
+    index_rebuild: IndexRebuild,
+    searched_on: SearchedOn,
+    /// The last replay of a replica's indexes failed, so they trail the table.
+    indexes_behind: AtomicBool,
     runtime_status: Arc<status::RuntimeStatus>,
     dataset_name: TableReference,
     metrics: Option<Metrics>,
@@ -1099,6 +1117,9 @@ impl Refresher {
             initial_status: None,
             append_cursor_store: None,
             source_schema_evolution: None,
+            index_rebuild: IndexRebuild::Due,
+            searched_on: SearchedOn::ThisInstance,
+            indexes_behind: AtomicBool::new(false),
         }
     }
 
@@ -1375,7 +1396,16 @@ impl Refresher {
     /// index carries that scope, so a replay would let a search answer one principal with the
     /// row ids and match counts of rows another principal cached. Cached rows never reach these
     /// indexes through the caching write path either.
-    async fn rebuild_indexes_from_accelerator(&self) -> super::Result<()> {
+    pub(crate) async fn rebuild_indexes_from_accelerator(&mut self) -> super::Result<()> {
+        if self.index_rebuild == IndexRebuild::Done {
+            return Ok(());
+        }
+        self.replay_into_empty_indexes().await?;
+        self.index_rebuild = IndexRebuild::Done;
+        Ok(())
+    }
+
+    async fn replay_into_empty_indexes(&self) -> super::Result<()> {
         if self.refresh_mode().await == RefreshMode::Caching {
             return Ok(());
         }
@@ -1407,13 +1437,12 @@ impl Refresher {
             .await
         };
         let result = match &self.cpu_runtime {
-            Some(cpu_runtime) => cpu_runtime
-                .spawn(tracing::Instrument::instrument(
-                    rebuild,
-                    tracing::Span::current(),
-                ))
-                .await
-                .unwrap_or_else(|e| Err(datafusion::error::DataFusionError::External(Box::new(e)))),
+            // Owned, so that a cancelled load does not leave the replay running.
+            Some(cpu_runtime) => tokio_util::task::AbortOnDropHandle::new(cpu_runtime.spawn(
+                tracing::Instrument::instrument(rebuild, tracing::Span::current()),
+            ))
+            .await
+            .unwrap_or_else(|e| Err(datafusion::error::DataFusionError::External(Box::new(e)))),
             None => rebuild.await,
         };
 
@@ -1453,6 +1482,30 @@ impl Refresher {
             .into_iter()
             .filter(|index| index.follows_committed_accelerator())
             .collect()
+    }
+
+    pub(crate) fn searched_by_executors(&mut self, searched_by_executors: bool) -> &mut Self {
+        self.searched_on = if searched_by_executors {
+            SearchedOn::Executors
+        } else {
+            SearchedOn::ThisInstance
+        };
+        self
+    }
+
+    /// Whether every index of this dataset that is attached can answer from the
+    /// acceleration's rows ([`spice_table::Index::is_filled`]). A cluster scheduler
+    /// has none to wait for.
+    #[must_use]
+    pub fn indexes_filled(&self) -> bool {
+        self.searched_on == SearchedOn::Executors
+            || (!self.indexes_behind.load(Ordering::Acquire)
+                && crate::accelerated::refresh_task::collect_all_indexes(
+                    &self.accelerator,
+                    &self.federated,
+                )
+                .iter()
+                .all(|index| index.is_filled()))
     }
 
     pub(crate) fn await_index_replay(&self, awaits: bool) {
@@ -1505,8 +1558,15 @@ impl Refresher {
     /// Replays the rows the accelerator holds through every index of this dataset
     /// that reports [`spice_table::Index::follows_committed_accelerator`], in a
     /// replacing window so a later writer refresh is not merged into a stale
-    /// replica index.
+    /// replica index. A failed replay refuses searches until one succeeds.
     pub(crate) async fn replace_sidecar_indexes_from_accelerator(&self) -> super::Result<()> {
+        let replaced = self.replace_following_indexes().await;
+        self.indexes_behind
+            .store(replaced.is_err(), Ordering::Release);
+        replaced
+    }
+
+    async fn replace_following_indexes(&self) -> super::Result<()> {
         if self.refresh_mode().await == RefreshMode::Caching {
             return Ok(());
         }

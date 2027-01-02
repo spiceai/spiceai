@@ -25,7 +25,9 @@ use crate::component::dataset::DatasetSpec;
 use crate::component::{ComponentInitialization, dataset::acceleration::RefreshMode};
 use crate::dataconnector::{DataConnector, DataConnectorError, DataConnectorResult};
 use crate::federated::FederatedTable;
-use crate::search::full_text::table::{add_full_text_search_to_table, dataset_attaches_stream};
+use crate::search::full_text::table::{
+    add_full_text_search_to_table, dataset_attaches_stream, dataset_index_lifetime,
+};
 use data_connector_api::accelerated::{AcceleratorSetup, RegisteredAcceleratedTable};
 use data_connector_api::federated::FederatedTableProvider;
 use futures::StreamExt;
@@ -36,11 +38,21 @@ use spice_table::LayerWalk;
 #[derive(Debug)]
 pub struct FullTextConnector {
     inner_connector: Arc<dyn DataConnector>,
+    /// `runtime.params.cayenne_vnext`; see [`dataset_index_lifetime`].
+    object_native: bool,
 }
 
 impl FullTextConnector {
-    pub fn new(inner_connector: Arc<dyn DataConnector>) -> Self {
-        Self { inner_connector }
+    /// The connector whose tables this one indexes.
+    pub(crate) fn source(&self) -> &Arc<dyn DataConnector> {
+        &self.inner_connector
+    }
+
+    pub fn new(inner_connector: Arc<dyn DataConnector>, object_native: bool) -> Self {
+        Self {
+            inner_connector,
+            object_native,
+        }
     }
 
     /// The pieces a change/append stream needs from an indexed table: the indexes
@@ -91,6 +103,7 @@ impl DataConnector for FullTextConnector {
             &dataset.columns,
             &dataset.name,
             dataset_attaches_stream(&self.inner_connector, dataset),
+            dataset_index_lifetime(&self.inner_connector, dataset, self.object_native),
         )
         .map(|idx| idx as Arc<dyn TableProvider>)
         .map_err(|e| full_text_setup_error(dataset, e))
@@ -112,6 +125,7 @@ impl DataConnector for FullTextConnector {
                     &dataset.columns,
                     &dataset.name,
                     dataset_attaches_stream(&self.inner_connector, dataset),
+                    dataset_index_lifetime(&self.inner_connector, dataset, self.object_native),
                 )
                 .map(|idx| idx as Arc<dyn TableProvider>)
                 .map_err(|e| full_text_setup_error(dataset, e)),
