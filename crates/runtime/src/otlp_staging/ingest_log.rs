@@ -1826,7 +1826,7 @@ mod tests {
         );
         drop(log);
         assert_eq!(
-            ingest_wal::Log::snapshot(dir.path(), ingest_wal::Options::new(8192, 2), 1)
+            ingest_wal::Log::snapshot(dir.path(), ingest_wal::Options::default(), 1)
                 .expect("no rows were written"),
             [] as [(u64, Vec<u8>); 0],
         );
