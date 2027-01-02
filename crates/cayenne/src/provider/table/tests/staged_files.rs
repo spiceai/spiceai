@@ -13498,6 +13498,10 @@ mod text_runs {
 
     impl Indexed {
         async fn new(name: &'static str, ctx: &SessionContext) -> Self {
+            Self::with_schema(name, ctx, text_schema()).await
+        }
+
+        async fn with_schema(name: &'static str, ctx: &SessionContext, schema: SchemaRef) -> Self {
             let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
             let catalog = open_catalog(&bucket).await;
             let data_url = format!(
@@ -13510,7 +13514,7 @@ mod text_runs {
                 .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
                 .create(CreateTableOptions {
                     table_name: name.to_string(),
-                    schema: text_schema(),
+                    schema,
                     primary_key: Vec::new(),
                     on_conflict: None,
                     base_path: data_url.clone(),
@@ -13709,6 +13713,155 @@ mod text_runs {
             "an earlier write could not confirm whether it committed, so writes and queries are refused until the dataset reloads"
         ), "{error}");
         assert!(table.writer.ensure_publication_outcome_known().is_err());
+    }
+
+    /// A filter picks the rows a search ranks, in data files and in writes that
+    /// are acknowledged but not committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_text_search_filters_acknowledged_rows_before_its_limit() {
+        use crate::provider::held_rows::{HeldRows, TableHeldRows};
+
+        let ctx = SessionContext::new();
+        let table = Indexed::new("indexed_held_filter", &ctx).await;
+        let staged = table
+            .stage(&[(1, "red red red"), (2, "red apple pie")], "s", 1)
+            .await;
+        table.commit(&staged).await.expect("commit");
+        let dir = tempfile::tempdir().expect("a unique log directory");
+        let rows = HeldRows::of(dir.path(), || table.writer.inline_cache_memory.new_empty());
+        table
+            .writer
+            .held_rows
+            .set(Some(Arc::new(TableHeldRows::new(
+                Arc::clone(&rows),
+                0,
+                None,
+            ))))
+            .expect("attach the log to the indexed fixture");
+        rows.hold(
+            1,
+            vec![
+                RecordBatch::try_new(
+                    text_schema(),
+                    vec![
+                        Arc::new(arrow::array::Int64Array::from(vec![3, 4])),
+                        Arc::new(arrow::array::StringArray::from(vec![
+                            "red red rose",
+                            "red sky at night",
+                        ])),
+                    ],
+                )
+                .expect("a batch of documents"),
+            ],
+        );
+        for id in 1..=4_i64 {
+            let found = ctx
+                .read_table(
+                    table
+                        .writer
+                        .local_text_search("red", Some(1), false)
+                        .expect("plan a native text search"),
+                )
+                .expect("read the hits")
+                .filter(datafusion::prelude::col("id").eq(datafusion::prelude::lit(id)))
+                .expect("filter on id")
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await
+                .expect("run the search");
+            let ids: Vec<i64> = found
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("id is Int64")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(ids, vec![id]);
+        }
+    }
+
+    /// Acknowledged rows are read at the type a query was planned with, when
+    /// the column was widened since.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_text_query_planned_before_a_widening_reads_acknowledged_rows() {
+        use crate::provider::held_rows::{HeldRows, TableHeldRows};
+        use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
+        use datafusion::prelude::{col, lit};
+
+        let schema = |id| {
+            Arc::new(Schema::new(vec![
+                Field::new("id", id, false),
+                Field::new("body", DataType::Utf8, true),
+            ]))
+        };
+        let (before, after) = (schema(DataType::Int32), schema(DataType::Int64));
+        let ctx = SessionContext::new();
+        let table = Indexed::with_schema("indexed_held_widened", &ctx, Arc::clone(&before)).await;
+        let search = table
+            .writer
+            .local_text_search("red", None, false)
+            .expect("plan a native text search");
+        let matches = table
+            .writer
+            .local_text_match("red")
+            .expect("plan a native text match");
+        let context = EvolutionContext {
+            constraint_columns: &[],
+        };
+        let SchemaEvolution::Widening(plan) = classify(&before, &after, &context) else {
+            panic!("Int32 widens to Int64");
+        };
+        table
+            .writer
+            .evolve_schema_live(&plan)
+            .await
+            .expect("widen id");
+        let dir = tempfile::tempdir().expect("a unique log directory");
+        let rows = HeldRows::of(dir.path(), || table.writer.inline_cache_memory.new_empty());
+        table
+            .writer
+            .held_rows
+            .set(Some(Arc::new(TableHeldRows::new(
+                Arc::clone(&rows),
+                0,
+                None,
+            ))))
+            .expect("attach the log to the indexed fixture");
+        let batch = RecordBatch::try_new(
+            after,
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![3, 4])),
+                Arc::new(arrow::array::StringArray::from(vec!["red rose", "red sky"])),
+            ],
+        )
+        .expect("a batch of documents");
+        rows.hold(1, vec![batch]);
+        for query in [search, matches] {
+            let found = ctx
+                .read_table(query)
+                .expect("read the hits")
+                .filter(col("id").gt(lit(3_i32)))
+                .expect("filter on id")
+                .collect()
+                .await
+                .expect("run the query");
+            datafusion::assert_batches_eq!(
+                [
+                    "+----+---------+",
+                    "| id | body    |",
+                    "+----+---------+",
+                    "| 4  | red sky |",
+                    "+----+---------+"
+                ],
+                &found
+            );
+        }
     }
 
     /// A replica's declaration carries the text runs and source position
