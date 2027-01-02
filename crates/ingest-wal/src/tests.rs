@@ -30,6 +30,7 @@ fn options(blocks: usize, max_segments: usize) -> Options {
         segment_bytes: blocks * BLOCK,
         max_segments,
         max_group_bytes: 2 * BLOCK,
+        recovered_size: None,
     }
 }
 
@@ -1446,7 +1447,7 @@ fn stop_after_releases(releases: usize) -> ([crate::Result<u64>; 4], u64, Record
     let acks = [(); 4].map(|()| {
         let (reply, ack) = tokio::sync::oneshot::channel();
         commands
-            .send(crate::Command::Append(Vec::new(), reply))
+            .send(crate::Command::Append(Vec::new().into(), reply))
             .expect("queue an empty frame");
         ack
     });
@@ -1523,7 +1524,7 @@ fn frame_after_third_record(releases: &[u64]) -> (u64, bool, u64) {
         }
         let (reply, ack) = tokio::sync::oneshot::channel();
         commands
-            .send(crate::Command::Append(payload(seq, 100), reply))
+            .send(crate::Command::Append(payload(seq, 100).into(), reply))
             .expect("queue record");
         ack
     });
@@ -1574,7 +1575,7 @@ fn a_deferred_release_frees_the_only_reusable_segment() {
     let (commands, receiver) = std::sync::mpsc::channel();
     let (send_ack, ack) = tokio::sync::oneshot::channel();
     commands
-        .send(crate::Command::Append(payload(4, 100), send_ack))
+        .send(crate::Command::Append(payload(4, 100).into(), send_ack))
         .expect("queue record");
     for through in [1, 2] {
         commands
@@ -1622,7 +1623,7 @@ fn a_full_group_of_empty_records_is_published_before_a_queued_stop() {
     let acks = [1, 2].map(|id| {
         let (reply, ack) = tokio::sync::oneshot::channel();
         commands
-            .send(crate::Command::Append(Vec::new(), reply))
+            .send(crate::Command::Append(Vec::new().into(), reply))
             .expect("queue empty record");
         (id, ack)
     });
@@ -1655,7 +1656,7 @@ fn an_append_queued_after_stop_is_explicitly_refused() {
         .send(crate::Command::Stop(stop_reply))
         .expect("queue stop");
     commands
-        .send(crate::Command::Append(payload(1, 100), append_reply))
+        .send(crate::Command::Append(payload(1, 100).into(), append_reply))
         .expect("queue append after stop");
     drop(commands);
 
@@ -1695,7 +1696,10 @@ fn an_append_rejected_after_writer_failure_was_not_written() {
     let (commands, receiver) = std::sync::mpsc::channel();
     let (first_reply, first_ack) = tokio::sync::oneshot::channel();
     commands
-        .send(crate::Command::Append(b"first".to_vec(), first_reply))
+        .send(crate::Command::Append(
+            b"first".to_vec().into(),
+            first_reply,
+        ))
         .expect("queue first append");
     let writer = std::thread::spawn(move || crate::write(engine, &receiver, test_cursor()));
     assert!(matches!(
@@ -1704,7 +1708,10 @@ fn an_append_rejected_after_writer_failure_was_not_written() {
     ));
     let (second_reply, second_ack) = tokio::sync::oneshot::channel();
     commands
-        .send(crate::Command::Append(b"second".to_vec(), second_reply))
+        .send(crate::Command::Append(
+            b"second".to_vec().into(),
+            second_reply,
+        ))
         .expect("queue second append after writer failure");
     assert!(matches!(
         second_ack.blocking_recv(),
@@ -1727,10 +1734,13 @@ fn a_failed_group_refuses_its_unattempted_suffix() {
     let (first_reply, first_ack) = tokio::sync::oneshot::channel();
     let (second_reply, second_ack) = tokio::sync::oneshot::channel();
     commands
-        .send(crate::Command::Append(payload(1, 3000), first_reply))
+        .send(crate::Command::Append(payload(1, 3000).into(), first_reply))
         .expect("queue first append");
     commands
-        .send(crate::Command::Append(payload(2, 3000), second_reply))
+        .send(crate::Command::Append(
+            payload(2, 3000).into(),
+            second_reply,
+        ))
         .expect("queue unattempted append");
     drop(commands);
     crate::write(engine, &receiver, test_cursor());
@@ -1759,7 +1769,7 @@ fn a_failed_segment_setup_refuses_all_unattempted_exports() {
         (b"second".to_vec(), second_reply),
     ] {
         commands
-            .send(crate::Command::Append(payload, reply))
+            .send(crate::Command::Append(payload.into(), reply))
             .expect("queue append");
     }
     drop(commands);
@@ -2107,7 +2117,7 @@ fn a_failed_full_log_witness_answers_the_waiting_append() {
     let (commands, receiver) = std::sync::mpsc::channel();
     let (reply, ack) = tokio::sync::oneshot::channel();
     commands
-        .send(crate::Command::Append(payload(3, 100), reply))
+        .send(crate::Command::Append(payload(3, 100).into(), reply))
         .expect("queue");
     let writer = std::thread::spawn(move || crate::write(engine, &receiver, test_cursor()));
     let (send, result) = std::sync::mpsc::channel();
@@ -2131,10 +2141,13 @@ fn a_failed_position_update_refuses_the_unattempted_group_suffix() {
     let (first_reply, first_ack) = tokio::sync::oneshot::channel();
     let (second_reply, second_ack) = tokio::sync::oneshot::channel();
     commands
-        .send(crate::Command::Append(payload(1, 3000), first_reply))
+        .send(crate::Command::Append(payload(1, 3000).into(), first_reply))
         .expect("queue first append");
     commands
-        .send(crate::Command::Append(payload(2, 3000), second_reply))
+        .send(crate::Command::Append(
+            payload(2, 3000).into(),
+            second_reply,
+        ))
         .expect("queue second append");
     let file = tempfile::NamedTempFile::new().expect("test cursor");
     let mut cursor = test_cursor();
@@ -2232,37 +2245,48 @@ fn followers_read_an_inactive_log_without_taking_over_or_repairing_it() {
 
 #[test]
 fn adopting_two_damaged_segments_leaves_room_to_continue() {
-    let disk = SimDisk::default();
-    let opts = options(4, 2);
-    let mut engine = open(&disk, opts, 1).0.expect("open");
-    for (id, len) in [(1, 9000), (2, 100)] {
-        assert_eq!(engine.append(&[&payload(id, len)]).expect("append"), 1);
-    }
-    idle(&mut engine);
-    drop(engine);
-    for slot in 0..=1 {
-        disk.flip(slot, BLOCK + 32);
-    }
-    for slot in 0..=1 {
+    for encoded in [false, true] {
+        let disk = SimDisk::default();
+        let mut opts = options(4, 2);
+        if encoded {
+            opts = opts.with_recovered_size(|bytes| Some(bytes.len()));
+        }
+        let mut engine = open(&disk, opts, 1).0.expect("open");
+        for (id, len) in [(1, 9000), (2, 100)] {
+            assert_eq!(engine.append(&[&payload(id, len)]).expect("append"), 1);
+        }
+        idle(&mut engine);
+        drop(engine);
+        for slot in 0..=1 {
+            disk.flip(slot, BLOCK + 32);
+        }
+        for slot in 0..=1 {
+            let (opened, rows) = open(&disk, opts, 1);
+            assert_eq!(rows, [] as [(u64, std::vec::Vec<u8>); 0]);
+            let engine = opened.expect("open with damaged segment");
+            assert_eq!(
+                engine.unreadable().map(|u| u.seq),
+                Some(u64::from(slot) + 1)
+            );
+            drop(engine);
+            disk.remove(slot).expect("move damaged segment out");
+        }
         let (opened, rows) = open(&disk, opts, 1);
         assert_eq!(rows, [] as [(u64, std::vec::Vec<u8>); 0]);
-        let engine = opened.expect("open with damaged segment");
-        assert_eq!(
-            engine.unreadable().map(|u| u.seq),
-            Some(u64::from(slot) + 1)
-        );
+        let mut engine = opened.expect("recover copies");
+        assert_eq!(engine.next_seq(), 3);
+        let next = payload(3, 100);
+        let taken = if encoded {
+            engine.append_records(std::iter::once((next.as_slice(), Some(4096))))
+        } else {
+            engine.append(&[&next])
+        };
+        assert_eq!(taken.expect("continue"), 1, "encoded={encoded}");
         drop(engine);
-        disk.remove(slot).expect("move damaged segment out");
+        let (opened, rows) = open(&disk, opts, 1);
+        assert_eq!(opened.expect("reopen").next_seq(), 4);
+        assert_eq!(rows, vec![(3, payload(3, 100))]);
     }
-    let (opened, rows) = open(&disk, opts, 1);
-    assert_eq!(rows, [] as [(u64, std::vec::Vec<u8>); 0]);
-    let mut engine = opened.expect("recover copies");
-    assert_eq!(engine.next_seq(), 3);
-    assert_eq!(engine.append(&[&payload(3, 100)]).expect("continue"), 1);
-    drop(engine);
-    let (opened, rows) = open(&disk, opts, 1);
-    assert_eq!(opened.expect("reopen").next_seq(), 4);
-    assert_eq!(rows, vec![(3, payload(3, 100))]);
 }
 
 fn test_cursor() -> crate::Cursor {
@@ -2488,7 +2512,7 @@ fn a_failed_position_update_refuses_an_acknowledgement() {
     let mut cursor = test_cursor();
     cursor.file = std::fs::File::open(file.path()).expect("read-only cursor");
     commands
-        .send(crate::Command::Append(payload(1, 100), reply))
+        .send(crate::Command::Append(payload(1, 100).into(), reply))
         .expect("queue");
     drop(commands);
     crate::write(engine, &receiver, cursor);
@@ -2517,7 +2541,7 @@ fn a_failed_cursor_data_sync_refuses_the_acknowledgement() {
     let (commands, receiver) = std::sync::mpsc::channel();
     let (reply, ack) = tokio::sync::oneshot::channel();
     commands
-        .send(crate::Command::Append(payload(1, 100), reply))
+        .send(crate::Command::Append(payload(1, 100).into(), reply))
         .expect("queue export");
     drop(commands);
     crate::write(engine, &receiver, cursor);
@@ -2532,5 +2556,42 @@ fn a_failed_cursor_data_sync_refuses_the_acknowledgement() {
             }) if source.kind() == std::io::ErrorKind::InvalidInput
         ),
         "{result:?}"
+    );
+}
+#[test]
+fn a_group_stops_at_the_last_record_that_fits_decoded() {
+    let disk = SimDisk::default();
+    let opts = options(8, 2);
+    let (result, seen) = open(&disk, opts, 1);
+    let mut engine = result.expect("open");
+    assert!(seen.is_empty());
+    // A raw segment has one header block plus a frame and a witness
+    // header. The decoded part may fill its usable payload exactly.
+    let capacity = opts.segment_bytes - BLOCK - 2 * FRAME_HEADER;
+    let first = (&b"a"[..], Some(capacity / 2));
+    let second = (&b"b"[..], Some(capacity / 2));
+    let expansion = (&b"c"[..], Some(2));
+    let inputs = [first, second, expansion];
+    assert_eq!(engine.append_records(inputs.into_iter()).expect("group"), 2);
+    // The remaining budget is usable by bytes with no expansion. Fill
+    // the entire segment exactly, then require the next byte to roll.
+    let rest = vec![b'd'; opts.segment_bytes - capacity];
+    let last = (&b"e"[..], None);
+    assert_eq!(
+        engine
+            .append_records([(rest.as_slice(), None), last].into_iter())
+            .expect("raw bytes"),
+        1
+    );
+    assert_eq!(
+        engine.append_records([last].into_iter()).expect("suffix"),
+        1
+    );
+    drop(engine);
+    let (result, records) = open(&disk, opts, 1);
+    assert_eq!(result.expect("recover").unreadable(), None);
+    assert_eq!(
+        records,
+        [(1, vec![b'a']), (2, vec![b'b']), (3, rest), (4, vec![b'e'])]
     );
 }
