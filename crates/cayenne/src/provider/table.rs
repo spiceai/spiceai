@@ -4377,6 +4377,9 @@ pub struct CayenneTableProvider {
     /// bytes, so a test drives the grouped merge on any host and any file size.
     #[cfg(test)]
     test_merge_groups: Arc<AtomicUsize>,
+    /// Measure the cost of storing JSON keys on identical merge inputs.
+    #[cfg(test)]
+    test_skip_json_shred: bool,
     /// Test-only: while set, a grouped subset rewrite plans every group but writes
     /// all but the last, as a lost group would, so a test sees the pass refuse to
     /// commit a merge missing rows.
@@ -19321,6 +19324,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_merge_groups: Arc::default(),
             #[cfg(test)]
+            test_skip_json_shred: false,
+            #[cfg(test)]
             test_drop_last_merge_group: Arc::default(),
             #[cfg(test)]
             test_fail_merge_group_planning: Arc::default(),
@@ -22593,6 +22598,8 @@ impl CayenneTableProvider {
             test_fail_subset_rewrite: Arc::clone(&self.test_fail_subset_rewrite),
             #[cfg(test)]
             test_merge_groups: Arc::clone(&self.test_merge_groups),
+            #[cfg(test)]
+            test_skip_json_shred: self.test_skip_json_shred,
             #[cfg(test)]
             test_drop_last_merge_group: Arc::clone(&self.test_drop_last_merge_group),
             #[cfg(test)]
@@ -31013,6 +31020,10 @@ impl CayenneTableProvider {
         use datafusion::execution::memory_pool::MemoryConsumer;
 
         if !self.writes_object_native_formats() {
+            return Ok((data, None, Vec::new()));
+        }
+        #[cfg(test)]
+        if self.test_skip_json_shred {
             return Ok((data, None, Vec::new()));
         }
         let candidates = json_shred::StoredJsonKeys::candidates(write_schema, &self.table_schema());

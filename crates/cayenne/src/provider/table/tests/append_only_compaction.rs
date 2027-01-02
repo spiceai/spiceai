@@ -23,8 +23,12 @@ use super::*;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
+use crate::provider::partition_key::PartitionKeyField;
 use arrow::array::{StringArray, TimestampNanosecondArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+
+#[cfg(unix)]
+mod merge_cpu;
 
 /// `id` first, as [`scan_sorted_ids`] reads column 0.
 fn id_value_schema() -> SchemaRef {
@@ -3341,6 +3345,15 @@ impl PlacedTable {
     }
 
     async fn with_schema(name: &str, vortex_config: VortexConfig, schema: SchemaRef) -> Self {
+        Self::with_partition_key(name, vortex_config, schema, Vec::new()).await
+    }
+
+    async fn with_partition_key(
+        name: &str,
+        vortex_config: VortexConfig,
+        schema: SchemaRef,
+        key: Vec<PartitionKeyField>,
+    ) -> Self {
         let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let catalog = open_placed_catalog(&bucket).await;
         let data_url = format!(
@@ -3350,6 +3363,7 @@ impl PlacedTable {
         );
         let ctx = SessionContext::new();
         let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+            .with_partition_key(key)
             .with_object_store(crate::metadata::ObjectStoreConfig {
                 url: url::Url::parse(&data_url).expect("data url"),
                 store: Arc::clone(&bucket),
