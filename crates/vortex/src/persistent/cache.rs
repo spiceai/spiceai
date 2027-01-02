@@ -306,7 +306,7 @@ impl StoreFooters {
         let Some(to) = to else {
             return;
         };
-        // A move keeps the size, so another size is an older file's footer.
+        // A move keeps the size, so another size rules out the moved file.
         if entry.meta.size != to.size || self.own_footer(&entry).is_none() {
             return;
         }
