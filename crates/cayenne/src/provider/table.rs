@@ -5565,7 +5565,7 @@ pub struct CayenneTableProvider {
     /// a file once [`crate::metastore_layout::data_file_reclaim_after`] has passed.
     /// In memory: a restart or a takeover observes every file again, which only
     /// delays its deletion.
-    retired_file_timers: Arc<ParkingMutex<HashMap<String, Instant>>>,
+    retired_file_timers: Arc<ParkingMutex<RetiredFileTimers>>,
     /// The same timers for the snapshots a committed record replaced, which the
     /// state keeps so a query that captured one can still resolve its files:
     /// (replaced snapshot, generation) → when this process's sweep first
@@ -6328,6 +6328,55 @@ struct RetiredRelease {
     snapshot_dir: Option<String>,
 }
 
+/// The retention timers of a table's retired files: when this process first
+/// observed each one retired, and which version of the committed retired set
+/// those observations reflect.
+#[derive(Debug, Default)]
+pub(crate) struct RetiredFileTimers {
+    pub(crate) observed: HashMap<String, Instant>,
+    /// The commit at which the newest retired set applied by
+    /// [`Self::apply`] last changed. `None` until a catalog that versions the
+    /// set reports one.
+    applied_at: Option<u64>,
+}
+
+impl RetiredFileTimers {
+    /// Apply the committed retired set `keys`, which last changed at commit
+    /// `at_commit`: stop timing the files it no longer names, and time the
+    /// files it names that are not timed yet from `now`. Returns those files.
+    ///
+    /// Returns `None` and changes nothing when a newer set was applied
+    /// already. Two observers can read the set on either side of a commit and
+    /// finish in the other order; applying the older read last would stop
+    /// timing the files the commit retired, and the next observation would
+    /// restart their retention.
+    fn apply(
+        &mut self,
+        keys: &[String],
+        at_commit: Option<u64>,
+        now: Instant,
+    ) -> Option<Vec<String>> {
+        if matches!(
+            (self.applied_at, at_commit),
+            (Some(applied), Some(at)) if at < applied
+        ) {
+            return None;
+        }
+        self.applied_at = self.applied_at.max(at_commit);
+        let named: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        self.observed.retain(|key, _| named.contains(key.as_str()));
+        let newly_retired: Vec<String> = keys
+            .iter()
+            .filter(|key| !self.observed.contains_key(key.as_str()))
+            .cloned()
+            .collect();
+        for key in &newly_retired {
+            self.observed.insert(key.clone(), now);
+        }
+        Some(newly_retired)
+    }
+}
+
 /// What a sweep consults before deleting a snapshot directory: in-flight scan
 /// ref-counts, each directory's last listing time, and the retired-directory
 /// ledger. A reload opens its replacement provider over the replaced provider's
@@ -6338,7 +6387,7 @@ pub struct SnapshotDirPins {
     scan_refs: Arc<ParkingMutex<super::scan::SnapshotScanRefs>>,
     last_listed: Arc<ParkingMutex<HashMap<String, Instant>>>,
     retired: Arc<ParkingMutex<HashMap<String, Instant>>>,
-    retired_files: Arc<ParkingMutex<HashMap<String, Instant>>>,
+    retired_files: Arc<ParkingMutex<RetiredFileTimers>>,
     replaced_snapshots: Arc<ParkingMutex<HashMap<(String, u64), Instant>>>,
     retired_orphans: Arc<ParkingMutex<HashMap<String, u64>>>,
     retired_deleted: Arc<ParkingMutex<HashSet<String>>>,
@@ -16401,7 +16450,8 @@ impl CayenneTableProvider {
     /// metastore) no longer names: forgotten, by this process or another. Then
     /// queue the release of what the Vortex caches hold for the files this
     /// process has not observed yet, and start their retention from when this
-    /// call saw them.
+    /// call saw them. A record older than one already observed changes
+    /// nothing ([`RetiredFileTimers::apply`]).
     ///
     /// No committed snapshot names a retired file, so only a scan that was
     /// already reading an older snapshot can still open one, and it reads the
@@ -16419,20 +16469,12 @@ impl CayenneTableProvider {
     /// (the sweep, the disk-cache reconcile, a replica following the head)
     /// only the first to see a file queues it.
     async fn observe_retired_files(&self, keys: &[String], at_commit: Option<u64>) {
-        let now = Instant::now();
-        let newly_retired: Vec<String> = {
-            let mut timers = self.retired_file_timers.lock();
-            let named: HashSet<&str> = keys.iter().map(String::as_str).collect();
-            timers.retain(|key, _| named.contains(key.as_str()));
-            let newly_retired: Vec<String> = keys
-                .iter()
-                .filter(|key| !timers.contains_key(key.as_str()))
-                .cloned()
-                .collect();
-            for key in &newly_retired {
-                timers.insert(key.clone(), now);
-            }
-            newly_retired
+        let Some(newly_retired) =
+            self.retired_file_timers
+                .lock()
+                .apply(keys, at_commit, Instant::now())
+        else {
+            return;
         };
         if newly_retired.is_empty() {
             return;
@@ -17215,7 +17257,7 @@ impl CayenneTableProvider {
             let timers = self.retired_file_timers.lock();
             keys.iter()
                 .filter(|key| {
-                    let Some(&observed) = timers.get(key.as_str()) else {
+                    let Some(&observed) = timers.observed.get(key.as_str()) else {
                         return false;
                     };
                     let waited = now.duration_since(observed);
@@ -17361,7 +17403,7 @@ impl CayenneTableProvider {
                 Ok(true) => {
                     let mut timers = self.retired_file_timers.lock();
                     for key in batch {
-                        timers.remove(key);
+                        timers.observed.remove(key);
                     }
                     drop(timers);
                     let mut orphans = self.retired_orphan_sizes.lock();
@@ -17429,7 +17471,7 @@ impl CayenneTableProvider {
         else {
             return;
         };
-        for observed in self.retired_file_timers.lock().values_mut() {
+        for observed in self.retired_file_timers.lock().observed.values_mut() {
             *observed = past;
         }
         for observed in self.replaced_snapshot_timers.lock().values_mut() {
@@ -17438,6 +17480,12 @@ impl CayenneTableProvider {
         self.retired_snapshot_follow_up
             .hasten(tokio::time::Instant::now());
         self.retention_elapsed.notify_waiters();
+    }
+
+    /// Test-only: when this process started the retention of retired file `key`.
+    #[cfg(test)]
+    pub(crate) fn retired_file_timer(&self, key: &str) -> Option<Instant> {
+        self.retired_file_timers.lock().observed.get(key).copied()
     }
 
     /// Test-only: end the retention of every replaced snapshot this process has
@@ -37790,7 +37838,7 @@ impl CayenneTableProvider {
                 .chain(&named_now)
                 .map(String::as_str)
                 .chain(manifest_rows.iter().map(|row| row.file_path.as_str()))
-                .chain(timers.keys().map(String::as_str))
+                .chain(timers.observed.keys().map(String::as_str))
                 .collect();
             let retired_deletion_files: HashSet<&str> = named_keys
                 .iter()
@@ -37872,7 +37920,7 @@ impl CayenneTableProvider {
             let now = Instant::now();
             let mut timers = self.retired_file_timers.lock();
             for key in &retired {
-                timers.entry(key.clone()).or_insert(now);
+                timers.observed.entry(key.clone()).or_insert(now);
             }
             drop(timers);
             self.follow_up_retired_snapshot_dirs(crate::metastore_layout::data_file_reclaim_after());
@@ -38144,7 +38192,7 @@ impl CayenneTableProvider {
                 let now = Instant::now();
                 let mut timers = self.retired_file_timers.lock();
                 for key in pending {
-                    timers.entry(key).or_insert(now);
+                    timers.observed.entry(key).or_insert(now);
                 }
                 drop(timers);
                 self.follow_up_retired_snapshot_dirs(
@@ -38501,6 +38549,7 @@ impl CayenneTableProvider {
         let timers = self.retired_file_timers.lock();
         left.iter().filter(|key| retired.contains(key)).any(|key| {
             timers
+                .observed
                 .get(key)
                 .is_none_or(|observed| observed.elapsed() < reclaim_after)
         })
