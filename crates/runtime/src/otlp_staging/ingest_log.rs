@@ -670,7 +670,7 @@ fn open_with_requirement(
         // Measure on this blocking thread. Installation waits for the
         // checkpoint recheck in attach, which runs on a Tokio worker.
         Ok((schema, batches)) => {
-            replayed.push((record, schema, RetainedBatches::from_ipc_decoded(batches)))
+            replayed.push((record, schema, RetainedBatches::from_ipc_decoded(batches)));
         }
         Err(error) => {
             undecoded.get_or_insert_with(|| {
