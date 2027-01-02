@@ -41,8 +41,8 @@ use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
 use cayenne_text_search::query::{
-    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, TextSearchConfig, matches,
-    search,
+    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, TextSearchConfig,
+    count_matches, matches, search,
 };
 use cayenne_text_search::{IndexedFile, IndexedRow, Token, encode_run};
 use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
@@ -343,6 +343,18 @@ async fn compare(regexes_allowed: bool) -> String {
         .map_err(|error| error.to_string());
         // `matches` (unscored, every row) must find Tantivy's rows too.
         if let (Ok(want), Ok(_)) = (&expected, &actual) {
+            let counted = count_matches(
+                &store,
+                &headers,
+                &runs,
+                &snapshot,
+                &mut analyzer(),
+                &request,
+                &TextSearchConfig::default(),
+            )
+            .await
+            .expect("count runs where search runs");
+            assert_eq!(counted, want.len() as u64, "{query:?} [{source}]");
             let matched: BTreeSet<u64> = matches(
                 &store,
                 &headers,

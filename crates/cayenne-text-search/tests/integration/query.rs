@@ -1954,3 +1954,485 @@ async fn dictionary_counts_accept_dense_full_and_partial_blocks() {
         );
     }
 }
+
+/// A later run has a conflicting copy of file A. Its delayed header must not
+/// hold up the first owner's dictionary or (for scores) its postings.
+#[tokio::test]
+async fn earlier_runs_progress_while_later_headers_are_pending() {
+    use cayenne_text_search::query::{count_matches, plan_matches};
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let first = build_run(&[("A", &["red", "red"])]);
+    let index = RunHeader::decode(&first, first.len() as u64).expect("decode run");
+    let block = index.dictionary.page_bytes(0).start;
+    let rows = index.dictionary.rows_bytes().start;
+    let runs = [
+        upload(&local, "first", first).await,
+        upload(
+            &local,
+            "late",
+            build_run(&[("A", &["tan", "tan"]), ("B", &["red", "tan"])]),
+        )
+        .await,
+        upload(&local, "last", build_run(&[("C", &["tan", "red"])])).await,
+    ];
+    let mut store = read_store::ReadStore::new(local, BTreeMap::new());
+    let files = BTreeMap::from([
+        (
+            "A".to_owned(),
+            FileVisibility {
+                row_count: 2,
+                deleted_rows: &[0],
+            },
+        ),
+        (
+            "B".to_owned(),
+            FileVisibility {
+                row_count: 2,
+                deleted_rows: &[],
+            },
+        ),
+        (
+            "C".to_owned(),
+            FileVisibility {
+                row_count: 2,
+                deleted_rows: &[],
+            },
+        ),
+    ]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 15,
+    };
+    let config = TextSearchConfig {
+        read_concurrency: NonZeroUsize::new(2).expect("two reads"),
+        ..Default::default()
+    };
+    let request = SearchRequest::new("red", "Body", usize::MAX);
+    store.hold_header("late", "first", block);
+    let plan = tokio::time::timeout(
+        Duration::from_secs(5),
+        plan_matches(
+            &store,
+            &headers(),
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &config,
+        ),
+    )
+    .await
+    .expect("dictionary must progress before the late header")
+    .expect("plan a term")
+    .expect("nonempty query");
+    assert_eq!(plan.files().collect::<Vec<_>>(), ["A", "B", "C"]);
+    store.check_released();
+
+    store.hold_header("late", "first", rows);
+    let hits = tokio::time::timeout(
+        Duration::from_secs(5),
+        search(
+            &store,
+            &headers(),
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &config,
+        ),
+    )
+    .await
+    .expect("postings must progress before the late header")
+    .expect("score matches");
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.file.as_str(), hit.row))
+            .collect::<Vec<_>>(),
+        [("A", 1), ("B", 0), ("C", 1)]
+    );
+    store.check_released();
+
+    // With two slots, the last run can release the first only once the
+    // second has completed. It must never take ownership of file A.
+    for (held, release, offset) in [("first", "last", 0), ("late", "first", rows)] {
+        store.hold_header(held, release, offset);
+        let count = tokio::time::timeout(
+            Duration::from_secs(5),
+            count_matches(
+                &store,
+                &headers(),
+                &runs,
+                &snapshot,
+                &mut analyzer(),
+                &request,
+                &config,
+            ),
+        )
+        .await
+        .expect("count reads must not stall behind a slower run")
+        .expect("count matches");
+        assert_eq!(count, 3);
+        store.check_released();
+    }
+
+    // No read releases this header. Propagate the second run's failure
+    // without waiting for it, and cancel the held read.
+    store.hold_header("first", "never", 0);
+    let missing = RunObject {
+        path: Path::from("missing"),
+        size_bytes: runs[0].size_bytes,
+    };
+    let first = runs.into_iter().next().expect("first run");
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        count_matches(
+            &store,
+            &headers(),
+            &[first, missing],
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &config,
+        ),
+    )
+    .await
+    .expect("later read error must cancel an earlier read")
+    .expect_err("missing run");
+    tokio::time::timeout(Duration::from_secs(5), store.wait_for_read())
+        .await
+        .expect("the held header must have started before cancellation");
+    assert!(
+        matches!(error, Error::Read{path, source: object_store::Error::NotFound { .. }} if path.as_ref() == "missing")
+    );
+    store.check_released();
+}
+
+#[tokio::test]
+async fn counts_sharing_runs_cancel_independently_and_validate_coverage() {
+    use cayenne_text_search::query::count_matches;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let first = build_run(&[("A", &["red", "red"])]);
+    let index = RunHeader::decode(&first, first.len() as u64).expect("decode run");
+    let rows = index.dictionary.rows_bytes().start;
+    let runs = [
+        upload(&local, "first", first).await,
+        upload(&local, "second", build_run(&[("B", &["red", "red"])])).await,
+    ];
+    let mut store = read_store::ReadStore::new(local, BTreeMap::new());
+    let visible = || FileVisibility {
+        row_count: 2,
+        deleted_rows: &[],
+    };
+    let both = BTreeMap::from([("A".to_owned(), visible()), ("B".to_owned(), visible())]);
+    let snapshot = Snapshot {
+        files: &both,
+        total_field_bytes: 12,
+    };
+    let request = SearchRequest::new("red", "Body", usize::MAX);
+    let config = TextSearchConfig {
+        read_concurrency: std::num::NonZeroUsize::MIN,
+        ..Default::default()
+    };
+
+    // A missing owner is known at the last header. Do not wait on A's postings.
+    store.hold_read(("first", rows), "never", 0);
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        count_matches(
+            &store,
+            &headers(),
+            &runs[..1],
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &config,
+        ),
+    )
+    .await
+    .expect("reject incomplete coverage before reading postings")
+    .expect_err("no index for B");
+    assert!(matches!(
+        error,
+        Error::InvalidSnapshot {
+            reason: "at least one live file has no index run"
+        }
+    ));
+    store.check_released();
+
+    let cache = headers();
+    let second = BTreeMap::from([(
+        "B".to_owned(),
+        FileVisibility {
+            row_count: 2,
+            deleted_rows: &[1],
+        },
+    )]);
+    let other = Snapshot {
+        files: &second,
+        total_field_bytes: 3,
+    };
+    store.hold_read(("first", rows), "never", 0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut first_analyzer = analyzer();
+        tokio::select! {
+            result = count_matches(&store, &cache, &runs, &snapshot, &mut first_analyzer, &request, &config) => panic!("A must be held: {result:?}"),
+            result = async {
+                store.wait_for_read().await;
+                count_matches(&store, &cache, &runs, &other, &mut analyzer(), &request, &config).await
+            } => assert_eq!(result.expect("independent count"), 1),
+        }
+    }).await.expect("second snapshot must progress while A is stalled");
+    store.check_released();
+}
+
+#[tokio::test]
+async fn a_buffered_header_can_reject_incomplete_coverage_before_dictionary_reads() {
+    use cayenne_text_search::query::count_matches;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let config = TextSearchConfig {
+        read_concurrency: std::num::NonZeroUsize::new(2).expect("two reads"),
+        ..Default::default()
+    };
+    let cache = headers();
+    let mut runs = Vec::new();
+    let mut files = BTreeMap::new();
+    let mut blocks = BTreeMap::new();
+    for name in ["A", "B", "C", "D"] {
+        files.insert(
+            name.to_owned(),
+            FileVisibility {
+                row_count: 1,
+                deleted_rows: &[],
+            },
+        );
+        if name != "D" {
+            let bytes = build_run(&[(name, &["red"])]);
+            let index = RunHeader::decode(&bytes, bytes.len() as u64).expect("decode run");
+            blocks.insert(Path::from(name), index.dictionary.page_bytes(0));
+            let run = upload(&local, name, bytes).await;
+            if name != "A" {
+                cache
+                    .read(&local, &run, &config)
+                    .await
+                    .expect("warm header");
+            }
+            runs.push(run);
+        }
+    }
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 12,
+    };
+    let request = SearchRequest::new("red", "Body", usize::MAX);
+    let first_block = blocks[&Path::from("A")].clone();
+    let mut store = read_store::ReadStore::new(local, blocks);
+    // Hold A while B and C return from the cache. Claim the entire prefix
+    // on A's completion, even though there are only two dictionary slots.
+    store.hold_header("A", "never", 0);
+    let mut text = analyzer();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            count_matches(
+                &store, &cache, &runs, &snapshot, &mut text, &request, &config
+            ),
+            async {
+                store.wait_for_read().await;
+                store.release();
+            }
+        )
+    })
+    .await
+    .expect("coverage validation");
+    assert!(matches!(
+        result,
+        Err(Error::InvalidSnapshot {
+            reason: "at least one live file has no index run"
+        })
+    ));
+    assert_eq!(
+        store.take_total_bytes(),
+        first_block.end - first_block.start,
+        "only the header prefix of A touches a dictionary page"
+    );
+    store.check_released();
+}
+
+/// A large owner must not drain all its postings before later runs get
+/// a chance to claim files. One of the two slots waits on the last header.
+#[tokio::test]
+async fn posting_backlog_leaves_room_for_later_run_discovery() {
+    use cayenne_text_search::query::count_matches;
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let first = build_run(&names.map(|name| (name, &["red"][..])));
+    let rows = RunHeader::decode(&first, first.len() as u64)
+        .expect("first header")
+        .dictionary
+        .rows_bytes();
+    let bytes = rows.end - rows.start;
+    let runs = [
+        upload(&local, "first", first).await,
+        upload(&local, "late", build_run(&[("i", &["red"])])).await,
+        upload(&local, "last", build_run(&[("j", &["red"])])).await,
+    ];
+    let files = names
+        .into_iter()
+        .chain(["i", "j"])
+        .map(|name| {
+            (
+                name.to_owned(),
+                FileVisibility {
+                    row_count: 1,
+                    deleted_rows: &[],
+                },
+            )
+        })
+        .collect();
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 30,
+    };
+    let mut store =
+        read_store::ReadStore::new(local, BTreeMap::from([(Path::from("first"), rows)]));
+    store.hold_header("late", "last", 0);
+    let config = TextSearchConfig {
+        read_concurrency: NonZeroUsize::new(2).expect("two reads"),
+        ..Default::default()
+    };
+    let count = tokio::time::timeout(
+        Duration::from_secs(5),
+        count_matches(
+            &store,
+            &headers(),
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &SearchRequest::new("red", "Body", usize::MAX),
+            &config,
+        ),
+    )
+    .await
+    .expect("header progress")
+    .expect("count");
+    assert_eq!(count, 10);
+    // All eight equal-size postings are in the header prefix. One is
+    // fetched separately before the next free slot goes to discovery.
+    assert_eq!(store.bytes_at_release(), bytes + bytes / names.len() as u64);
+    assert_eq!(store.take_payload_bytes(), bytes);
+    store.check_released();
+}
+
+#[tokio::test]
+async fn concurrent_phrase_streams_share_a_plan_but_not_candidate_batches() {
+    use cayenne_text_search::query::{FileMatches, plan_matches};
+    use futures::TryStreamExt;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let wide = format!("{}red fox", "pad ".repeat(64));
+    let a = build_run(&[("A", &["red fox", "red blue fox", &wide])]);
+    let b = build_run(&[("B", &["fox red", "red fox red fox", "red fox"])]);
+    let start = |bytes: &[u8]| {
+        Header::decode(bytes, bytes.len() as u64)
+            .expect("run header")
+            .terms
+            .iter()
+            .find(|entry| entry.term == "fox")
+            .expect("phrase term")
+            .listings[0]
+            .rows_bytes
+            .start
+    };
+    let mut store = read_store::ReadStore::new(local, BTreeMap::new());
+    store.hold_read(("first", start(&a)), "second", start(&b));
+    let runs = [
+        upload(&store, "first", a).await,
+        upload(&store, "second", b).await,
+    ];
+    let files = BTreeMap::from([
+        (
+            "A".to_owned(),
+            FileVisibility {
+                row_count: 3,
+                deleted_rows: &[],
+            },
+        ),
+        (
+            "B".to_owned(),
+            FileVisibility {
+                row_count: 3,
+                deleted_rows: &[2],
+            },
+        ),
+    ]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 0,
+    };
+    let config = TextSearchConfig {
+        match_batch_size: std::num::NonZeroUsize::MIN,
+        ..Default::default()
+    };
+    let plan = plan_matches(
+        &store,
+        &headers(),
+        &runs,
+        &snapshot,
+        &mut analyzer(),
+        &SearchRequest::new("\"red fox\"", "Body", usize::MAX),
+        &config,
+    )
+    .await
+    .expect("plan")
+    .expect("non-empty phrase");
+    let a = plan.stream(
+        &store,
+        &runs,
+        vec!["A".into(), "B".into()],
+        Arc::new(|_| true),
+        1,
+    );
+    let b = plan.stream(
+        &store,
+        &runs,
+        vec!["B".into(), "A".into()],
+        Arc::new(|name| name == "B"),
+        1,
+    );
+    let (both, only_b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(a.try_collect::<Vec<_>>(), async {
+            store.wait_for_read().await;
+            b.try_collect::<Vec<_>>().await
+        })
+    })
+    .await
+    .expect("both streams progress")
+    .expect("both streams read");
+    let hits_a = || FileMatches {
+        file: "A".into(),
+        rows: [0, 2].into_iter().collect(),
+    };
+    let hits_b = || FileMatches {
+        file: "B".into(),
+        rows: [1].into_iter().collect(),
+    };
+    assert_eq!(both, [hits_a(), hits_b()]);
+    assert_eq!(only_b, [hits_b()]);
+    store.check_released();
+}

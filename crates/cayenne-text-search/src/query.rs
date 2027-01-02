@@ -50,13 +50,15 @@ use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use tantivy::tokenizer::TextAnalyzer;
 
 use crate::{ROW_LENGTH_BLOCK, RowLengthsIndex};
-use candidates::{PhraseCounts, ROW_BATCH_SIZE, find_candidates};
-use postings::{Scoring, load_files, plan_reads};
+use candidates::{CandidateReader, PhraseCounts, ROW_BATCH_SIZE};
+use postings::{ReadPlan, Reader, Scoring, load_file};
 use scoring::Weights;
 use top_hits::TopHits;
 
 pub use headers::{RunFile, RunHeaderCache, RunIndex};
-pub use matching::{FileMatches, MatchPlan, TextSearchConfig, matches, plan_matches};
+pub use matching::{
+    FileMatches, MatchPlan, TextSearchConfig, count_matches, matches, plan_matches,
+};
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {
@@ -217,7 +219,7 @@ pub async fn search(
     request: &SearchRequest<'_>,
     config: &TextSearchConfig,
 ) -> Result<Vec<Hit>> {
-    let Some(mut plan) = plan::plan(
+    let Some(plan) = plan::plan(
         request.query,
         request.column,
         request.regexes_allowed,
@@ -230,18 +232,23 @@ pub async fn search(
         return Ok(Vec::new());
     }
     let total_docs = count_live_rows(snapshot)?;
-    let (reads, shape) = plan_reads(
+    // BM25 needs statistics from every file. Start loading a file as soon as
+    // its run can supply the postings, and restore file order before scoring.
+    let ReadPlan { plan, files, .. } = Reader {
         store,
-        headers,
+        cache: headers,
         runs,
         snapshot,
-        &mut plan,
         config,
-        Scoring::Scored,
-    )
+    }
+    .read(plan, Scoring::Scored, |read, shape, _| {
+        load_file(store, &runs[read.run_id()].path, read, shape)
+    })
     .await?;
-    // BM25 statistics need every file's postings before the first score.
-    let files = load_files(store, runs, reads, shape, config).await?;
+    let files = files
+        .into_iter()
+        .map(|file| (file.name.clone(), file))
+        .collect::<BTreeMap<_, _>>();
     if total_docs == 0 {
         return Ok(Vec::new());
     }
@@ -278,13 +285,15 @@ pub async fn search(
         let (_, possible) = row_sets::evaluate(&plan.expr, &plan, file, &universe).into_parts();
         let possible = possible.into_rows(&universe);
         let mut rows = possible.iter().map(u64::from);
+        let mut reader = CandidateReader::new(store, path);
         loop {
             let batch = rows.by_ref().take(ROW_BATCH_SIZE).collect::<Vec<_>>();
             if batch.is_empty() {
                 break;
             }
             let cutoff = top.threshold().map(|threshold| (&weights, threshold));
-            let hits = find_candidates(store, path, file, &plan, &batch, cutoff, PhraseCounts::All)
+            let hits = reader
+                .find_candidates(file, &plan, &batch, cutoff, PhraseCounts::All)
                 .await?;
             let rows = hits.iter().map(|hit| hit.row).collect::<Vec<_>>();
             let hit_lengths = lengths.read(store, path, file, &rows).await?;
@@ -443,4 +452,26 @@ fn invalid_payload(reason: &'static str) -> Error {
     Error::Format {
         source: crate::Error::InvalidRun { reason },
     }
+}
+
+/// Whether this unfiltered count can use the pipelined posting reader.
+/// A single term or regex can count dictionary listings directly. Phrase
+/// verification needs separate partitions to run candidate decoding in parallel.
+///
+/// # Errors
+/// Returns a query planning error for invalid syntax or an unknown column.
+pub fn use_posting_count(analyzer: &mut TextAnalyzer, request: &SearchRequest<'_>) -> Result<bool> {
+    Ok(plan::plan(
+        request.query,
+        request.column,
+        request.regexes_allowed,
+        analyzer,
+    )?
+    .is_some_and(|p| {
+        matches!(p.expr, plan::Expr::Clause(_))
+            && p.single_term().is_none()
+            && p.expansions.is_empty()
+            && p.phrases.is_empty()
+            && p.prefix_phrases.is_empty()
+    }))
 }

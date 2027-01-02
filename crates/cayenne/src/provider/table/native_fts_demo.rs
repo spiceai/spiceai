@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use cayenne_text_search::object_path;
 use cayenne_text_search::query::{
     FileMatches, FileVisibility, MatchPlan, RunHeaderCache, RunObject, SearchRequest, Snapshot,
-    TextSearchConfig, plan_matches, search,
+    TextSearchConfig, count_matches, plan_matches, search, use_posting_count,
 };
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
@@ -634,7 +634,22 @@ impl NativeTextQuery {
             None => self.schema(),
         };
         let request = self.query.request(&self.text, &self.column);
-        let plan = {
+        let posting_count = if schema.fields().is_empty()
+            && predicate.is_none()
+            && limit.is_none()
+            && use_posting_count(&mut demo_analyzer(), &request).map_err(external)?
+        {
+            Some(PostingCount {
+                headers: self.table.context.full_text_index().run_headers().clone(),
+                column: self.column.clone(),
+                config: self.config.text_search,
+            })
+        } else {
+            None
+        };
+        let plan = if posting_count.is_some() {
+            None
+        } else {
             let visibility = visibility(&live);
             plan_matches(
                 data.store.as_ref(),
@@ -673,6 +688,7 @@ impl NativeTextQuery {
         let inputs = MatchInputs {
             text: self.text.clone(),
             plan,
+            posting_count,
             count,
             data,
             file_order: self.table.sorted_file_order(&table_schema),
@@ -1300,9 +1316,10 @@ fn files_failing_statistics(
 /// What every partition of a [`NativeMatchExec`] reads: the table's data files and index
 /// runs, pinned by the scan view until the plan is dropped.
 struct MatchInputs {
+    posting_count: Option<PostingCount>,
     text: String,
     /// The posting reads of every live file, planned once for all partitions. `None` when
-    /// the query matches nothing.
+    /// the query matches nothing or the count reader plans its own work.
     plan: Option<MatchPlan>,
     /// The number of matching rows, when it is known without reading the matches. Used only
     /// when the scan returns no column and applies no filter.
@@ -1498,7 +1515,11 @@ impl DisplayAs for NativeMatchExec {
             f,
             "NativeMatchExec: query={:?}, files={}, with_statistics={}, runs={}, limit={:?}, pushed={}, count={:?}",
             self.inputs.text,
-            self.files.len(),
+            if self.inputs.posting_count.is_some() {
+                self.inputs.live.len()
+            } else {
+                self.files.len()
+            },
             self.inputs
                 .live
                 .values()
@@ -1509,6 +1530,11 @@ impl DisplayAs for NativeMatchExec {
             self.pushed.len(),
             self.inputs.count
         )?;
+        if self.inputs.posting_count.is_some() {
+            write!(f, ", count_matches")?;
+        } else if self.schema.fields().is_empty() && self.inputs.count.is_none() {
+            write!(f, ", partitioned_matches")?;
+        }
         if let Some(top_k) = &self.top_k {
             write!(f, ", {top_k}")?;
         }
@@ -1585,7 +1611,11 @@ impl ExecutionPlan for NativeMatchExec {
             .map(|result| Arc::clone(&result.filter))
             .collect();
         let propagation = FilterPushdownPropagation::all_unsupported(child_pushdown_result);
-        if self.top_k.is_some() || phase != FilterPushdownPhase::Post || filters.is_empty() {
+        if self.inputs.posting_count.is_some()
+            || self.top_k.is_some()
+            || phase != FilterPushdownPhase::Post
+            || filters.is_empty()
+        {
             return Ok(propagation);
         }
         let mut pushed = self.pushed.clone();
@@ -1621,6 +1651,22 @@ impl ExecutionPlan for NativeMatchExec {
         }
         let inputs = Arc::clone(&self.inputs);
         let schema = Arc::clone(&self.schema);
+        if inputs.posting_count.is_some() {
+            if partition != 0
+                || !self.pushed.is_empty()
+                || !schema.fields().is_empty()
+                || inputs.predicate.is_some()
+                || inputs.limit.is_some()
+            {
+                return Err(invalid(
+                    "Unexpected filter, limit, projection or partition on a native count",
+                ));
+            }
+            let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
+            let tx = builder.tx();
+            builder.spawn(async move { count_partition(&inputs, &schema, tx).await });
+            return Ok(builder.build());
+        }
         let check = RowCheck::new(
             &inputs.table_schema,
             inputs.predicate.as_ref(),
@@ -2004,6 +2050,48 @@ async fn read_file(
         batches.push(RecordBatch::from(array.as_struct().clone()));
     }
     Ok(batches)
+}
+
+struct PostingCount {
+    headers: RunHeaderCache,
+    column: String,
+    config: TextSearchConfig,
+}
+
+async fn count_partition(
+    inputs: &MatchInputs,
+    schema: &SchemaRef,
+    tx: tokio::sync::mpsc::Sender<Result<RecordBatch>>,
+) -> Result<()> {
+    let spec = inputs
+        .posting_count
+        .as_ref()
+        .ok_or_else(|| invalid("Native text count requires a count plan"))?;
+    let visible = visibility(&inputs.live);
+    let rows = count_matches(
+        inputs.data.store.as_ref(),
+        &spec.headers,
+        &inputs.runs,
+        &Snapshot {
+            files: &visible,
+            total_field_bytes: 0,
+        },
+        &mut demo_analyzer(),
+        &LocalTextQuery::Match.request(&inputs.text, &spec.column),
+        &spec.config,
+    )
+    .await
+    .map_err(external)?;
+    for batch in count_batches(
+        schema,
+        usize::try_from(rows).map_err(external)?,
+        inputs.output_batch_rows,
+    ) {
+        if tx.send(Ok(batch?)).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

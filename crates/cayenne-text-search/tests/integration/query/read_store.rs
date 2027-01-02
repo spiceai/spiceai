@@ -25,10 +25,22 @@ use futures::stream::BoxStream;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
 };
+
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
+
+/// Hold one read until a known dictionary or posting read from another run.
+#[derive(Debug)]
+struct Gate {
+    held: (Path, u64),
+    entered: Notify,
+    release: (Path, u64),
+    ready: Notify,
+    slots: Semaphore,
+    tracked_at_release: AtomicU64,
+}
 
 #[derive(Debug)]
 struct ReadGates {
@@ -40,23 +52,65 @@ struct ReadGates {
 #[derive(Debug)]
 pub(super) struct ReadStore {
     inner: LocalFileSystem,
-    sections: BTreeMap<Path, Range<u64>>,
-    length_bytes: AtomicU64,
     gates: Option<ReadGates>,
+    gate: Option<Gate>,
+    sections: BTreeMap<Path, (Range<u64>, AtomicU64)>,
+    length_bytes: AtomicU64,
 }
 
 impl ReadStore {
     pub(super) fn new(inner: LocalFileSystem, sections: BTreeMap<Path, Range<u64>>) -> Self {
         Self {
             inner,
-            sections,
-            length_bytes: AtomicU64::new(0),
             gates: None,
+            gate: None,
+            sections: sections
+                .into_iter()
+                .map(|(path, section)| (path, (section, AtomicU64::new(0))))
+                .collect(),
+            length_bytes: AtomicU64::new(0),
         }
     }
 
-    pub(super) fn take_length_bytes(&self) -> u64 {
-        self.length_bytes.swap(0, Ordering::Relaxed)
+    pub(super) fn hold_header(&mut self, held: &str, release: &str, offset: u64) {
+        self.hold_read((held, 0), release, offset);
+    }
+
+    pub(super) fn hold_read(&mut self, held: (&str, u64), release: &str, offset: u64) {
+        self.gate = Some(Gate {
+            held: (Path::from(held.0), held.1),
+            entered: Notify::new(),
+            release: (Path::from(release), offset),
+            ready: Notify::new(),
+            slots: Semaphore::new(2),
+            tracked_at_release: AtomicU64::new(0),
+        });
+    }
+
+    pub(super) async fn wait_for_read(&self) {
+        self.gate
+            .as_ref()
+            .expect("held read")
+            .entered
+            .notified()
+            .await;
+    }
+
+    pub(super) fn release(&self) {
+        self.gate.as_ref().expect("held read").ready.notify_one();
+    }
+
+    pub(super) fn bytes_at_release(&self) -> u64 {
+        self.gate
+            .as_ref()
+            .expect("held read")
+            .tracked_at_release
+            .load(Ordering::Relaxed)
+    }
+
+    pub(super) fn check_released(&mut self) {
+        let gate = self.gate.take().expect("a read was gated");
+        assert_eq!(gate.slots.available_permits(), 2, "all reads dropped");
     }
 
     /// For both header and dictionary reads, the third run releases the first.
@@ -87,17 +141,53 @@ impl ReadStore {
         Some(slot)
     }
 
+    pub(super) fn take_length_bytes(&self) -> u64 {
+        let prefix: u64 = self
+            .sections
+            .values()
+            .map(|(_, bytes)| bytes.swap(0, Ordering::Relaxed))
+            .sum();
+        self.take_total_bytes()
+            .checked_sub(prefix)
+            .expect("header included in total")
+    }
+
+    pub(super) fn take_total_bytes(&self) -> u64 {
+        self.length_bytes.swap(0, Ordering::Relaxed)
+    }
+
+    /// These fixtures fit inside the default header read. Each search with
+    /// a fresh cache reads every tracked section once in that prefix. Check
+    /// that independently of the payload reads the query issues afterwards.
+    pub(super) fn take_payload_bytes(&self) -> u64 {
+        let mut prefix = 0;
+        for (path, (section, bytes)) in &self.sections {
+            let read = bytes.swap(0, Ordering::Relaxed);
+            assert_eq!(
+                read,
+                section.end - section.start,
+                "prefix coverage of {path}"
+            );
+            prefix += read;
+        }
+        self.take_total_bytes()
+            .checked_sub(prefix)
+            .expect("prefix is part of the total")
+    }
+
     fn account(&self, path: &Path, ranges: impl IntoIterator<Item = Range<u64>>) {
-        if let Some(section) = self.sections.get(path) {
-            // A read from offset zero is the header read, which can cover a small run whole.
+        if let Some((section, prefix_bytes)) = self.sections.get(path) {
             let bytes = ranges
                 .into_iter()
-                .filter(|range| range.start > 0)
                 .map(|range| {
-                    section
+                    let overlap = section
                         .end
                         .min(range.end)
-                        .saturating_sub(section.start.max(range.start))
+                        .saturating_sub(section.start.max(range.start));
+                    if range.start == 0 {
+                        prefix_bytes.fetch_add(overlap, Ordering::Relaxed);
+                    }
+                    overlap
                 })
                 .sum();
             self.length_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -132,8 +222,34 @@ impl ObjectStore for ReadStore {
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
+        let _slot = if let Some(gate) = &self.gate {
+            let slot = gate
+                .slots
+                .try_acquire()
+                .expect("two concurrent reads at most");
+            // Row length indexes also use get_opts. Only the read at
+            // offset zero is the header that this fixture holds back.
+            let start = match &options.range {
+                Some(GetRange::Bounded(range)) => Some(range.start),
+                Some(GetRange::Offset(offset)) => Some(*offset),
+                Some(GetRange::Suffix(_)) => None,
+                None => Some(0),
+            };
+            if path == &gate.release.0 && start == Some(gate.release.1) {
+                gate.tracked_at_release
+                    .store(self.length_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+                gate.ready.notify_one();
+            }
+            if path == &gate.held.0 && start == Some(gate.held.1) {
+                gate.entered.notify_one();
+                gate.ready.notified().await;
+            }
+            Some(slot)
+        } else {
+            None
+        };
+        let _phase = self.gate(path, 0).await;
         let head = options.head;
-        let _slot = self.gate(path, 0).await;
         let result = self.inner.get_opts(path, options).await?;
         if !head {
             self.account(path, [result.range.clone()]);
@@ -142,10 +258,27 @@ impl ObjectStore for ReadStore {
     }
 
     async fn get_ranges(&self, path: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        let _slot = self.gate(path, 1).await;
-        let result = self.inner.get_ranges(path, ranges).await?;
+        let _slot = if let Some(gate) = &self.gate {
+            let slot = gate
+                .slots
+                .try_acquire()
+                .expect("two concurrent reads at most");
+            if path == &gate.release.0 && ranges.iter().any(|r| r.start == gate.release.1) {
+                gate.tracked_at_release
+                    .store(self.length_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+                gate.ready.notify_one();
+            }
+            if path == &gate.held.0 && ranges.iter().any(|r| r.start == gate.held.1) {
+                gate.entered.notify_one();
+                gate.ready.notified().await;
+            }
+            Some(slot)
+        } else {
+            None
+        };
+        let _phase = self.gate(path, 1).await;
         self.account(path, ranges.iter().cloned());
-        Ok(result)
+        self.inner.get_ranges(path, ranges).await
     }
 
     fn delete_stream(
