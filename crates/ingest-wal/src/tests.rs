@@ -2564,7 +2564,7 @@ fn a_group_stops_at_the_last_record_that_fits_decoded() {
     let opts = options(8, 2);
     let (result, seen) = open(&disk, opts, 1);
     let mut engine = result.expect("open");
-    assert!(seen.is_empty());
+    assert_eq!(seen, Records::new());
     // A raw segment has one header block plus a frame and a witness
     // header. The decoded part may fill its usable payload exactly.
     let capacity = opts.segment_bytes - BLOCK - 2 * FRAME_HEADER;
