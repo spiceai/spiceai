@@ -165,10 +165,11 @@ steps:
     oracle-sql: SELECT count(*) AS n FROM items WHERE id <= 10
     eventually: 180s
   # Change the definition before startup has dispatched the fourth load.
-  # Assert that the initialization window is still open, rather than relying
-  # on a sleep to choose which side of dispatch receives the edit.
+  # The store is frozen, not stopped: a refused connection fails at once, and
+  # the store client can use up its retries before the edit arrives. Assert
+  # that the initialization window is still open.
   - kill-spiced: {}
-  - stop-source: lake
+  - pause-source: lake
   - start: { wait: false }
   - assert-status: { dataset: items, status: Initializing }
     eventually: 10s
@@ -180,7 +181,7 @@ steps:
   - http: { path: /v1/spicepods }
     expect: { status: 200, body-contains: changed-during-initialization }
     eventually: 60s
-  - start-source: lake
+  - unpause-source: lake
   - query: SELECT * FROM items
     oracle-sql: SELECT * FROM items WHERE id <= 5
     eventually: 180s
