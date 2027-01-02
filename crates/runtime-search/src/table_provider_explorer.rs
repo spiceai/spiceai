@@ -53,4 +53,8 @@ pub trait TableProviderExplorer: Send + Sync + std::fmt::Debug {
     /// [`Self::find_concrete`]; a provider whose readiness lives under a
     /// wrapper is otherwise silently reported ready.
     fn not_ready_error(&self, tbl: &Arc<dyn TableProvider>) -> Option<DataFusionError>;
+
+    /// The error searching all of this provider's indexes would fail with: that of a
+    /// scan, or one because an index still lacks rows that a scan returns.
+    fn search_not_ready_error(&self, tbl: &Arc<dyn TableProvider>) -> Option<DataFusionError>;
 }

@@ -1,0 +1,101 @@
+name: replica-of-written-dataset
+duration: 10s
+description: >
+  A dataset with no source holds only what clients write to it. A read replica
+  that starts on a copy of its state location must be ready and serve every row.
+
+sources:
+  lake: { kind: rustfs, shared: true }
+
+variants:
+  writer: {}
+  replica:
+    spicepod:
+      runtime: { state: { location: 's3://${sources.lake.shared_bucket}/copy' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: replica-of-written-dataset
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/writer
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: sink:events
+      name: events
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+    # Search over two columns wraps the connector that takes the writes.
+    - from: otlp:traces
+      name: spans
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+      columns:
+        - { name: timestamp }
+        - { name: span_id }
+        - { name: span_name, full_text_search: { enabled: true, row_id: [span_id] } }
+        - { name: service_name, full_text_search: { enabled: true, row_id: [span_id] } }
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  query-timeout: 5s
+
+steps:
+  - start: { ready: false }
+    only: writer
+  - assert-log: { contains: Dataset spans registered }
+    eventually: 20s
+    only: writer
+  - assert-log: { contains: Dataset events registered }
+    eventually: 20s
+    only: writer
+  # The first write gives the dataset its schema.
+  - flight-put:
+      dataset: events
+      columns: [{ id: Int64 }, { name: Utf8 }]
+      rows: [[1, a], [2, b]]
+    only: writer
+  - query: INSERT INTO spans (timestamp, span_id, span_name, service_name) VALUES (now(), 'eee19b7ec3c1b174', 'retry', 'checkout')
+    expect: { rows: [['1']] }
+    only: writer
+  - query: &spans SELECT span_name, service_name FROM spans
+    expect: { rows: [[retry, checkout]] }
+    only: writer
+  - query: INSERT INTO events VALUES (3, 'c')
+    expect: { rows: [['1']] }
+    only: writer
+  - query: &events SELECT id, name FROM events ORDER BY id
+    expect: { rows: [['1', a], ['2', b], ['3', c]] }
+    only: writer
+  - stop: {}
+    only: writer
+  - source-exec: { lake: 'replicate writer copy' }
+    only: writer
+  - start: { ready: false }
+    only: replica
+  - assert-log:
+      count: { 'State location ''s3://shared/copy'' is a copy of ''s3://shared/writer'', so this instance is a read replica': 1 }
+    eventually: 5s
+    only: replica
+  - http: { path: /v1/ready, method: GET }
+    expect: { status: 200 }
+    eventually: 15s
+    only: replica
+  - query: *events
+    expect: { rows: [['1', a], ['2', b], ['3', c]] }
+    only: replica
+  - query: *spans
+    expect: { rows: [[retry, checkout]] }
+    only: replica
