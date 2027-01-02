@@ -224,9 +224,11 @@ jobs:
   # spiced finished, and every Linux test job waited for them. Push and dispatch runs upload
   # `build_linux_x86_64` (spiced) and `build_linux_x86_64_cli` (spice); a test job
   # downloads both with the pattern `build_linux_x86_64*`.
-  # The queue passes binaries through RustFS. Only the queue copies of the Linux
-  # build jobs need OIDC. Sharing the steps keeps the same builds on pushes and
-  # dispatches without giving those builds a token on trunk.
+  # The queue passes binaries through RustFS and compiles through the compiler cache
+  # (.github/actions/setup-sccache). Only the queue copies of the Linux build jobs need
+  # OIDC, for both. Sharing the steps keeps the same builds on pushes and dispatches
+  # without giving those builds a token on trunk, where they compile everything: a
+  # trunk build takes nothing from a cache that other refs can write.
   build_linux:
     name: Build Linux x64 binaries
     runs-on: spiceai-dev-runners
@@ -234,8 +236,8 @@ jobs:
     needs: check_changes
     if: github.event_name != 'merge_group' && needs.check_changes.outputs.relevant_changes == 'true'
     # A backstop above the compile step's own bound below, leaving room for the artifact
-    # upload and the post steps, including rust-cache's save on a trunk push.
-    timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 260 || 200 }}
+    # upload.
+    timeout-minutes: 260
     env: &linux_build_env
       # `http-functions` for test/spicescript/secret-redaction.yaml, which registers
       # remote functions. `snapshots` for test/spicescript/snapshots-disabled.yaml, so
@@ -251,18 +253,22 @@ jobs:
       - name: Set REL_VERSION from version.txt
         run: python3 ./.github/scripts/get_release_version.py
 
+      # The registry and git dependencies that integration.yml's build saves, so cargo
+      # fetches only what a new Cargo.lock adds.
+      - &cargo-registry
+        name: Restore Cargo registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       - name: Set up Rust
         uses: $/.github/actions/setup-rust
-
-      # rust-cache names its entry after the job id unless `shared-key` is set. Trunk pushes
-      # save this entry and merge groups restore it, so a new job id would leave every
-      # merge group with no entry to restore until a trunk push saved one under the new
-      # name. `build` is the id this job had while it was one leg of a matrix, so the key
-      # stays `v0-rust-build-Linux-x64-…`, the entry trunk already saves.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: build
-          save-if: ${{ github.ref == 'refs/heads/trunk' }}
 
       - name: Set up make
         uses: $/.github/actions/setup-make
@@ -273,41 +279,59 @@ jobs:
       - name: Install Protoc
         uses: $/.github/actions/install-protoc
 
-      # No compiler cache. rust-cache above restores the dependencies, and the time goes to
-      # the workspace crates a commit changes and everything built on them, which no cache
-      # can serve: in a `merge_group` run with sccache, 98.6% of cacheable compiles hit and
-      # `spiced` still took 57 min, against 54 min the same day with rust-cache alone. The
-      # queue job exchanges OIDC for RustFS credentials only after compilation.
-      # Keep the request credentials out of the build scripts and installed tools.
+      # The merge queue compiles through the compiler cache, whose runs share one prefix,
+      # so a merge group starts from what the groups before it compiled. What is left is
+      # the workspace crates a merge group changes and everything built on them (#16536
+      # measured 57 minutes at 98.6% hits). The credentials reach the compiler cache alone
+      # (.github/store-policies/compiler-cache.json) and go to the cache server, not to a
+      # step: the build below runs every dependency's build script. Without them the build
+      # compiles uncached, so a store that does not answer costs the cache and not the
+      # merge group.
+      - &compiler-cache-credentials
+        name: Get RustFS credentials for the compiler cache
+        id: compiler-cache
+        if: github.event_name == 'merge_group' && vars.TEST_MINIO_ENDPOINT != ''
+        continue-on-error: true
+        uses: $/.github/actions/rustfs-credentials
+        with:
+          endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          # The queue job's bound.
+          duration-seconds: '15600'
+          session-policy: compiler-cache
+          export-env: 'false'
+
+      - &compiler-cache
+        name: Set up sccache
+        if: github.event_name == 'merge_group' && steps.compiler-cache.outcome == 'success'
+        uses: $/.github/actions/setup-sccache
+        with:
+          minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          minio_access_key: ${{ steps.compiler-cache.outputs.access-key-id }}
+          minio_secret_key: ${{ steps.compiler-cache.outputs.secret-access-key }}
+          minio_session_token: ${{ steps.compiler-cache.outputs.session-token }}
+
       - name: Build spiced and spice CLI
         # 65 minutes was the slowest this build had taken across ten successful `merge_group`
         # runs when the bound was set; on 2026-08-28 that worst case moved. Four consecutive
         # `merge_group` runs hit 90 minutes with only the last few crates left, on four
-        # different runners, each restoring the same rust-cache entry (full match) with the
+        # different runners, each starting from the same compiled dependencies with the
         # disk preflight reporting 40 TiB free and no compile error anywhere in the log.
         # The same PR had built in 39 minutes ninety minutes earlier, on a batch carrying
         # strictly more code, so the slowdown is not the diff: measured phase by phase the
-        # work ran ~2.5x slower throughout (cache restore 3m14s -> 5m19s, the `runtime`
-        # crate ~21m -> ~48m), which is what a contended pool looks like.
+        # work ran ~2.5x slower throughout (the `runtime` crate ~21m -> ~48m), which is what
+        # a contended pool looks like.
         #
         # A legitimate contended build therefore needs ~100 minutes, and firing at 90 costs
         # the queue more than waiting does: it discards a nearly finished compile, dequeues
         # the PR, and makes the queue re-run the whole batch chain, adding load to the pool
-        # that caused the slowdown in the first place. 150 keeps roughly the margin over
-        # worst-observed that the macOS build below uses, and stays clear of the job's 200
-        # so that a wedge here is cut by *this step* — which attributes the failure to the
-        # compile — rather than by the job bound, which GitHub renders as the whole job
-        # being cancelled.
-        #
-        # A trunk push gets 210. It is the only run that saves the rust-cache entry
-        # (`save-if` above), and it saves only when the build succeeds. When a
-        # dependency change gives the entry a new key, every build restores the previous
-        # entry by prefix and recompiles most dependencies, which takes 130-160 minutes. A
-        # trunk build cut at 150 then saves nothing, so every later build is nearly cold
-        # too, and merge groups keep timing out until one trunk build happens to finish
-        # under the bound. Letting the trunk build finish ends that after one push. Merge
-        # groups keep 150, for the dequeue cost described above.
-        timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 210 || 150 }}
+        # that caused the slowdown in the first place. A build with no cache compiles
+        # everything, which has taken 130-160 minutes on a contended pool: every push and
+        # dispatch does, and a merge group does when the compiler cache holds nothing for
+        # its toolchain or does not answer. 210 leaves that room, and stays clear of the
+        # job's 260 so that a wedge here is cut by *this step* — which attributes the
+        # failure to the compile — rather than by the job bound, which GitHub renders as
+        # the whole job being cancelled.
+        timeout-minutes: 210
         id: build
         uses: $/.github/actions/build-spiced
         with:
@@ -363,6 +387,11 @@ jobs:
           fi
           "$HOME/.spice/bin/spiced" --version
 
+      - &compiler-cache-stats
+        name: Show sccache stats
+        if: always() && env.SCCACHE_SETUP == 'true'
+        run: bash .github/actions/setup-sccache/show_compiler_cache_stats.sh
+
       - name: Pass spiced to the Linux tests
         if: github.event_name == 'merge_group'
         id: publish
@@ -381,15 +410,15 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 200
+    timeout-minutes: 260
     outputs:
       spiced: ${{ steps.publish.outputs.spiced }}
     env: *linux_build_env
     steps: *build_linux
 
   # The spice CLI for the Linux test jobs, built beside `build_linux` (see the note
-  # above it). Its own rust-cache entry, saved by trunk pushes like the spiced one, holds
-  # the dependencies the CLI compiles with its own features.
+  # above it). The CLI compiles its dependencies with features of its own, which the
+  # compiler cache keys apart from spiced's.
   build_linux_cli:
     name: Build Linux x64 CLI binaries
     runs-on: spiceai-dev-runners
@@ -399,19 +428,17 @@ jobs:
     # It stays off the critical path while it finishes before `build_linux`, which
     # takes 45 minutes or more. The bounds are `build_linux`'s: this job runs beside it,
     # so they add no time a wedge could hold the queue, and a tighter one could fail a
-    # merge group whose CLI build is cold and contended while spiced still finishes. A
-    # trunk push gets the longer bound for the reason `build_linux` gives: it is the only
-    # run that saves this job's rust-cache entry, and only when it finishes.
-    timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 260 || 200 }}
+    # merge group whose CLI build is cold and contended while spiced still finishes.
+    timeout-minutes: 260
     steps: &build_linux_cli
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 1
 
-      # The check the build-spiced action runs before spiced, before the cache restore
-      # writes anything: a volume without room for the build refuses it here, by name,
-      # rather than failing mid-compile on `No space left on device` (#12794).
+      # The check the build-spiced action runs before spiced: a volume without room for
+      # the build refuses it here, by name, rather than failing mid-compile on
+      # `No space left on device` (#12794).
       - name: Preflight disk space
         run: |
           bash scripts/preflight_build_disk.sh \
@@ -422,13 +449,10 @@ jobs:
       - name: Set REL_VERSION from version.txt
         run: python3 ./.github/scripts/get_release_version.py
 
+      - *cargo-registry
+
       - name: Set up Rust
         uses: $/.github/actions/setup-rust
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: build-cli
-          save-if: ${{ github.ref == 'refs/heads/trunk' }}
 
       - name: Set up make
         uses: $/.github/actions/setup-make
@@ -439,12 +463,16 @@ jobs:
       - name: Install Protoc
         uses: $/.github/actions/install-protoc
 
+      - *compiler-cache-credentials
+
+      - *compiler-cache
+
       # The repository's `make install-cli` target (CONTRIBUTING.md), which is the build:
       # `build-cli` is the same cargo command the build-spiced action runs for the CLI.
       # `HOME` points at a directory of this job's own, as in `build_linux`.
       - name: Build the spice CLI with make install-cli
         id: build
-        timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 210 || 150 }}
+        timeout-minutes: 210
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           CARGO_INCREMENTAL: 0
@@ -461,6 +489,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cli"
           cp "$HOME/.spice/bin/spice" "$RUNNER_TEMP/cli/spice"
           "$RUNNER_TEMP/cli/spice" version
+
+      - *compiler-cache-stats
 
       - name: Upload the spice CLI
         if: github.event_name != 'merge_group'
@@ -490,7 +520,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 200
+    timeout-minutes: 260
     outputs:
       spice: ${{ steps.publish.outputs.spice }}
     steps: *build_linux_cli
@@ -535,16 +565,6 @@ jobs:
 
       - name: Set up Rust
         uses: $/.github/actions/setup-rust
-
-      # No rust-cache here. This pool's self-hosted runner instances share one user, so one
-      # `~/.cargo`, and rust-cache's save step deletes every file it found in
-      # `~/.cargo/bin` when it restored — the rustup proxies (`cargo`, `rustc`,
-      # `rustup`) included. A trunk push saving the cache therefore pulls `cargo` out
-      # from under whatever job a sibling instance on the same Mac is running, which
-      # then fails `cargo: command not found` (exit 127) mid-build. setup-rust now gives
-      # each job there its own CARGO_HOME, so that race is gone, but the restore of this
-      # multi-GB cache spends up to ten minutes before it lands or gives up, while
-      # sccache serves the compile.
 
       - name: Install Protoc
         uses: $/.github/actions/install-protoc
@@ -1835,6 +1855,7 @@ jobs:
         uses: $/.github/actions/build-tool
         with:
           package: testoperator
+          minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
 
   # Runs the scenario scripts not tagged `long` against this run's spiced and
   # spice CLI, plus every script this run adds or changes. Every script, the

@@ -941,10 +941,12 @@ impl TableProvider for LocationPruningListingTable {
 
             let meta = match self.object_store.head(&path).await {
                 Ok(m) => m,
-                Err(err) => {
+                Err(err @ object_store::Error::NotFound { .. }) => {
                     tracing::warn!(%err, location = loc, "Failed to head object for location predicate");
                     continue;
                 }
+                // The file may hold rows, so leaving it out would be a wrong answer.
+                Err(err) => return Err(DataFusionError::ObjectStore(Box::new(err))),
             };
 
             // `ListingTable` never reads a zero-byte object (see
@@ -1156,7 +1158,11 @@ fn extract_location_predicates(filters: &[datafusion_expr::Expr]) -> Option<Vec<
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectVersionType {
+    /// The object's version, or its `ETag` when the store keeps no versions.
     Version,
+    /// The `ETag` of the listing. An object replaced during a scan fails the scan with a
+    /// precondition error, which a refresh retries on the new object.
+    ETag,
 }
 
 #[async_trait]
@@ -2147,6 +2153,9 @@ pub trait ListingTableConnector: DataConnector {
             options.with_object_versioning_type(self.object_versioning_type().map(|v| match v {
                 ObjectVersionType::Version => {
                     datafusion::parquet::arrow::async_reader::ObjectVersionType::Version
+                }
+                ObjectVersionType::ETag => {
+                    datafusion::parquet::arrow::async_reader::ObjectVersionType::ETag
                 }
             }));
 
@@ -11327,6 +11336,7 @@ mod tests {
         struct MatrixStore {
             metas: Vec<ObjectMeta>,
             forbid_list: bool,
+            refuse_heads: bool,
             list_calls: AtomicUsize,
             head_calls: AtomicUsize,
         }
@@ -11336,6 +11346,17 @@ mod tests {
                 Arc::new(Self {
                     metas,
                     forbid_list,
+                    refuse_heads: false,
+                    list_calls: AtomicUsize::new(0),
+                    head_calls: AtomicUsize::new(0),
+                })
+            }
+            /// A store that answers every HEAD with "permission denied".
+            fn refusing(metas: Vec<ObjectMeta>) -> Arc<Self> {
+                Arc::new(Self {
+                    metas,
+                    forbid_list: true,
+                    refuse_heads: true,
                     list_calls: AtomicUsize::new(0),
                     head_calls: AtomicUsize::new(0),
                 })
@@ -11412,12 +11433,21 @@ mod tests {
                     });
                 }
                 self.head_calls.fetch_add(1, Ordering::SeqCst);
+                if self.refuse_heads {
+                    return Err(object_store::Error::PermissionDenied {
+                        path: location.to_string(),
+                        source: "refused".into(),
+                    });
+                }
                 let meta = self
                     .metas
                     .iter()
                     .find(|m| &m.location == location)
                     .cloned()
-                    .expect("head() for a controlled object");
+                    .ok_or_else(|| object_store::Error::NotFound {
+                        path: location.to_string(),
+                        source: "no such object".into(),
+                    })?;
                 Ok(object_store::GetResult {
                     payload: object_store::GetResultPayload::Stream(Box::pin(
                         futures::stream::empty(),
@@ -11501,6 +11531,10 @@ mod tests {
         /// Plan `sql` against a freshly registered provider and return the indented
         /// physical plan string.
         async fn plan_of(store: Arc<MatrixStore>, sql: &str) -> String {
+            try_plan_of(store, sql).await.expect("build physical plan")
+        }
+
+        async fn try_plan_of(store: Arc<MatrixStore>, sql: &str) -> DFResult<String> {
             let ctx = SessionContext::new_with_config(
                 datafusion::prelude::SessionConfig::new().with_collect_statistics(false),
             );
@@ -11511,9 +11545,42 @@ mod tests {
                 .await
                 .expect("build logical plan")
                 .create_physical_plan()
-                .await
-                .expect("build physical plan");
-            displayable(plan.as_ref()).indent(true).to_string()
+                .await?;
+            Ok(displayable(plan.as_ref()).indent(true).to_string())
+        }
+
+        // A file that cannot be looked up may hold rows: leaving it out would answer
+        // without them, and a refresh would replace the accelerated ones with none.
+        #[tokio::test]
+        async fn a_refused_lookup_fails_the_scan() {
+            let store = MatrixStore::refusing(vec![old_meta()]);
+            let err = try_plan_of(
+                Arc::clone(&store),
+                &format!("SELECT other_col FROM t WHERE _location = '{OLD_LOC}'"),
+            )
+            .await
+            .expect_err("the file was not read");
+            assert_eq!(store.heads(), 1);
+            assert!(
+                matches!(
+                    err.find_root(),
+                    DataFusionError::ObjectStore(e)
+                        if matches!(**e, object_store::Error::PermissionDenied { .. })
+                ),
+                "{err}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_file_that_does_not_exist_has_no_rows() {
+            let store = MatrixStore::new(vec![new_meta()], true);
+            let plan = plan_of(
+                Arc::clone(&store),
+                &format!("SELECT other_col FROM t WHERE _location = '{OLD_LOC}'"),
+            )
+            .await;
+            assert_eq!(store.heads(), 1);
+            assert!(plan.contains("EmptyExec"), "{plan}");
         }
 
         // Case 1: `_location = X` — no LIST, opens the object, no residual filter.

@@ -965,9 +965,10 @@ async fn a_merge_records_the_files_it_wrote_back_only_once_its_commit_lands() {
 }
 
 /// Rows of an append whose file is in the Mid tier of [`Keyless`]'s 1 MiB target,
-/// 256 to 512 KiB, at 16 bytes a row. A Mid merge needs 1 MiB, so more than 65,000
-/// of these rows.
-const MID_ROWS: std::ops::RangeInclusive<i64> = 16_500..=32_000;
+/// 256 to 512 KiB, at 16 bytes a row and 8 KiB of Bloom filter for each 8,192 rows
+/// or fewer. A Mid merge needs 1 MiB: 65,250 of these rows, with or without filters,
+/// are enough, and 60,000 in three files are not.
+const MID_ROWS: std::ops::RangeInclusive<i64> = 16_384..=30_000;
 
 /// A keyless table with one unmerged Mid file per entry of `rows_per_file`, the
 /// first of them recorded as a file the last merge wrote back.
@@ -1063,8 +1064,8 @@ async fn assert_the_wait_holds(provider: &CayenneTableProvider, name: &str) {
 /// another write or tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_written_back_merges_with_a_file_that_arrives_later() {
-    const FILES: [i64; 3] = [22_000, 23_000, 23_500];
-    const NEW: i64 = 16_600;
+    const FILES: [i64; 3] = [21_700, 21_750, 21_800];
+    const NEW: i64 = 16_384;
     let table = mid_files_with_the_first_written_back("written_back_new_file", &FILES).await;
     let provider = &table.provider;
     let written_back = file_with_rows(provider, FILES[0]).await;

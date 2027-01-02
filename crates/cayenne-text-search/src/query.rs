@@ -42,16 +42,21 @@ mod top_hits;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
+use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
+use roaring::RoaringBitmap;
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use tantivy::tokenizer::TextAnalyzer;
 
 use crate::WORD;
-use candidates::{PhraseCounts, ROW_BATCH_SIZE, find_candidates};
-use postings::{Scoring, load_files, plan_reads};
+use candidates::{PhraseCounts, find_candidates};
+use plan::Plan;
+use postings::{FilePostings, Scoring, load_files, plan_reads};
 use scoring::Weights;
 use top_hits::TopHits;
 
@@ -85,6 +90,23 @@ pub struct Snapshot<'a> {
     pub total_field_bytes: u64,
 }
 
+/// Error of a [`RowFilter`].
+pub type FilterError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The rows that a search may return, besides matching its query.
+pub trait RowFilter: Send + Sync {
+    /// Whether the data file at table-relative path `file` can hold a row to keep. The search
+    /// reads no phrase positions and no row lengths of other files.
+    fn may_keep(&self, file: &str) -> bool;
+
+    /// The rows to keep among `rows`, which are rows of `file` that match the query.
+    fn keep(
+        &self,
+        file: &str,
+        rows: RoaringBitmap,
+    ) -> BoxFuture<'static, std::result::Result<RoaringBitmap, FilterError>>;
+}
+
 /// A search of one indexed column.
 pub struct SearchRequest<'a> {
     /// Query text in Tantivy syntax.
@@ -94,6 +116,7 @@ pub struct SearchRequest<'a> {
     /// Maximum number of hits to return.
     pub limit: usize,
     regexes_allowed: bool,
+    filter: Option<&'a dyn RowFilter>,
 }
 
 impl<'a> SearchRequest<'a> {
@@ -105,6 +128,7 @@ impl<'a> SearchRequest<'a> {
             column,
             limit,
             regexes_allowed: false,
+            filter: None,
         }
     }
 
@@ -115,6 +139,15 @@ impl<'a> SearchRequest<'a> {
     /// over every term in the run dictionaries.
     pub fn allow_regexes(&mut self) {
         self.regexes_allowed = true;
+    }
+
+    /// Rank only the rows that `filter` keeps, so [`search`] returns the best `limit` of
+    /// them. Scores do not change: BM25 statistics cover every live row. The filter sees only
+    /// rows that match the query, at most [`TextSearchConfig::search_batch_size`] at a time, and
+    /// [`search`] reads the lengths of only the rows it keeps.
+    /// [`matches`] and [`plan_matches`] reject a request with a filter.
+    pub fn filter_rows(&mut self, filter: &'a dyn RowFilter) {
+        self.filter = Some(filter);
     }
 }
 
@@ -180,6 +213,12 @@ pub enum Error {
     /// A payload value or aggregate cannot be represented.
     #[snafu(display("Full-text query value overflow"))]
     Overflow,
+    /// The request's row filter failed.
+    #[snafu(display("Filter full-text matches: {source}"))]
+    Filter {
+        /// Filter error.
+        source: FilterError,
+    },
     /// A decode task was cancelled before it finished.
     #[snafu(display("Full-text decode task was cancelled"))]
     Cancelled,
@@ -230,7 +269,7 @@ pub async fn search(
         return Ok(Vec::new());
     }
     let total_docs = count_live_rows(snapshot)?;
-    let (reads, shape) = plan_reads(
+    let (mut reads, shape) = plan_reads(
         store,
         headers,
         runs,
@@ -240,6 +279,13 @@ pub async fn search(
         Scoring::Scored,
     )
     .await?;
+    if let Some(filter) = request.filter {
+        for read in &mut reads {
+            if !filter.may_keep(read.name()) {
+                read.skip_eager_positions();
+            }
+        }
+    }
     // BM25 statistics need every file's postings before the first score.
     let files = load_files(store, runs, reads, shape, config).await?;
     if total_docs == 0 {
@@ -267,38 +313,105 @@ pub async fn search(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let prune = limit < candidate_bound && plan.can_prune_lengths();
-    let mut top = TopHits::new(limit, prune)?;
-    for (name, file) in &files {
-        let path = &runs[file.run_id].path;
+    // A filter can fail, so it sees every matching row: which rows pruning leaves out depends
+    // on the order in which files finish.
+    let prune = request.filter.is_none() && limit < candidate_bound && plan.can_prune_lengths();
+    let scorer = FileScorer {
+        store,
+        plan: &plan,
+        weights: &weights,
+        filter: request.filter,
+        batch_size: config.search_batch_size.get(),
+        top: Mutex::new(TopHits::new(limit, prune)),
+    };
+    // Futures are built up front: a stream whose closure borrows `store` makes callers'
+    // futures fail `Send` inside `async_trait`.
+    let files = files
+        .iter()
+        .map(|(name, file)| scorer.score(&runs[file.run_id].path, name, file))
+        .collect::<Vec<_>>();
+    futures::stream::iter(files)
+        .buffer_unordered(config.read_concurrency.get())
+        .try_collect::<()>()
+        .await?;
+    Ok(scorer
+        .top
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .into_hits())
+}
+
+/// Scores the matches of each file into one top-k that all files share.
+struct FileScorer<'a> {
+    store: &'a dyn ObjectStore,
+    plan: &'a Plan,
+    weights: &'a Weights,
+    filter: Option<&'a dyn RowFilter>,
+    batch_size: usize,
+    top: Mutex<TopHits<'a>>,
+}
+
+impl<'a> FileScorer<'a> {
+    async fn score(&self, path: &Path, name: &'a str, file: &FilePostings) -> Result<()> {
+        if self.filter.is_some_and(|filter| !filter.may_keep(name)) {
+            return Ok(());
+        }
         // Only rows that can match are candidates: set operations on the posting lists
         // decide every row except those a phrase decides.
-        let universe = file.universe();
-        let (_, possible) = row_sets::evaluate(&plan.expr, &plan, file, &universe).into_parts();
-        let possible = possible.into_rows(&universe);
+        let possible = {
+            let universe = file.universe();
+            let (_, possible) =
+                row_sets::evaluate(&self.plan.expr, self.plan, file, &universe).into_parts();
+            possible.into_rows(&universe).into_owned()
+        };
         let mut rows = possible.iter().map(u64::from);
         loop {
-            let batch = rows.by_ref().take(ROW_BATCH_SIZE).collect::<Vec<_>>();
+            let batch = rows.by_ref().take(self.batch_size).collect::<Vec<_>>();
             if batch.is_empty() {
-                break;
+                return Ok(());
             }
-            let cutoff = top.threshold().map(|threshold| (&weights, threshold));
-            let hits = find_candidates(store, path, file, &plan, &batch, cutoff, PhraseCounts::All)
-                .await?;
+            // Other files can raise the threshold meanwhile. A lower one only prunes less.
+            let cutoff = self
+                .top()
+                .threshold()
+                .map(|threshold| (self.weights, threshold));
+            let mut hits = find_candidates(
+                self.store,
+                path,
+                file,
+                self.plan,
+                &batch,
+                cutoff,
+                PhraseCounts::All,
+            )
+            .await?;
+            if let Some(filter) = self.filter
+                && !hits.is_empty()
+            {
+                let rows = hits
+                    .iter()
+                    .map(|hit| u32::try_from(hit.row).ok().context(OverflowSnafu))
+                    .collect::<Result<RoaringBitmap>>()?;
+                let kept = filter.keep(name, rows).await.context(FilterSnafu)?;
+                hits.retain(|hit| u32::try_from(hit.row).is_ok_and(|row| kept.contains(row)));
+            }
             let ranges = row_length_ranges(file.lengths.start, hits.iter().map(|hit| hit.row));
-            let buffers = read_ranges(store, path, &ranges).await?;
+            let buffers = read_ranges(self.store, path, &ranges).await?;
             let lengths = buffers
                 .iter()
                 .flat_map(|bytes| bytes.as_chunks::<{ size_of::<u64>() }>().0);
             for (hit, bytes) in hits.iter().zip(lengths) {
                 tokio::task::consume_budget().await;
                 let length = u64::from_le_bytes(*bytes);
-                let relevance = weights.score(&plan, file, hit, Some(length))?;
-                top.push(relevance, (name.as_str(), hit.row));
+                let relevance = self.weights.score(self.plan, file, hit, Some(length))?;
+                self.top().push(relevance, (name, hit.row));
             }
         }
     }
-    Ok(top.into_hits())
+
+    fn top(&self) -> std::sync::MutexGuard<'_, TopHits<'a>> {
+        self.top.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 // Matches are ordered by row. Read adjacent lengths together without pulling

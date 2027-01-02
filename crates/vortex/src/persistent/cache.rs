@@ -69,10 +69,15 @@ fn footer_memory_size(footer: &Footer) -> usize {
         .as_struct_fields_opt()
         .map_or(1, StructFields::nfields);
     let segments = footer.segment_map().len();
+    // A column without filters has empty segments in their place, which no layout owns.
+    let stored = footer
+        .segment_map()
+        .iter()
+        .filter(|segment| segment.length > 0);
     FOOTER_BASE_BYTES
         .saturating_add(footer.approx_byte_size().unwrap_or_default())
         .saturating_add(columns.saturating_mul(FOOTER_BYTES_PER_COLUMN))
-        .saturating_add(segments.saturating_mul(FOOTER_BYTES_PER_SEGMENT))
+        .saturating_add(stored.count().saturating_mul(FOOTER_BYTES_PER_SEGMENT))
         // The footer holds its segment table twice: as parsed, and with the metadata segments
         // appended, precomputed so a cached footer opens a file without copying the table.
         .saturating_add(segments.saturating_mul(size_of::<SegmentSpec>()))

@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
+use arrow_tools::batch_bytes::RetainedBatches;
 use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, WideningPlan, classify};
 use async_trait::async_trait;
 use cayenne::CayenneTransaction;
@@ -449,6 +450,10 @@ impl HeldRows for Held {
 
     fn hold(&self, position: u64, rows: Vec<RecordBatch>) {
         self.table.rows().hold(position, rows);
+    }
+
+    fn hold_replayed(&self, position: u64, rows: RetainedBatches) {
+        self.table.rows().hold_replayed(position, rows);
     }
 
     fn release_through(&self, position: u64) {

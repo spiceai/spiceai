@@ -36,7 +36,7 @@ use runtime_proto::{
     BytesArray, ExecutorControlMessage, ExecutorStatistics, FlightEndpoint, GpuInventory,
     HeldModels, PartitionsLoaded, executor_control_message::Message as ExecutorMessage,
 };
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Notify, RwLock, mpsc};
 
 /// Per-scheduler timeout for queueing an outbound message. Keeps a stuck/slow
 /// scheduler from blocking sends to its peers.
@@ -99,6 +99,8 @@ struct ExecutorOutboundBroadcasterInner {
     /// readiness ack would be broadcast to zero schedulers and lost, leaving
     /// the dataset (and the cluster) stuck in `Refreshing` forever.
     latest_partitions_loaded: RwLock<HashMap<String, CachedAck>>,
+    /// Wakes the statistics reporter; see [`ExecutorOutboundBroadcaster::statistics_requested`].
+    statistics_request: Notify,
     /// The last load sequence handed out; see [`ExecutorOutboundBroadcaster::next_load_sequence`].
     load_sequence: AtomicU64,
     /// Per table with a load running, the sequence of the newest load started;
@@ -126,6 +128,7 @@ impl ExecutorOutboundBroadcaster {
                 streams: RwLock::new(HashMap::new()),
                 executor_id: RwLock::new(executor_id),
                 latest_partitions_loaded: RwLock::new(HashMap::new()),
+                statistics_request: Notify::new(),
                 load_sequence: AtomicU64::new(0),
                 loads_in_flight: parking_lot::Mutex::default(),
                 flight_endpoint: RwLock::new(None),
@@ -294,6 +297,9 @@ impl ExecutorOutboundBroadcaster {
                     break;
                 }
             }
+        }
+        if replayed > 0 {
+            self.inner.statistics_request.notify_one();
         }
         if replayed == total {
             tracing::info!(
@@ -542,7 +548,23 @@ impl ExecutorOutboundBroadcaster {
                 }
             }
         }
+        if sent > 0 {
+            self.inner.statistics_request.notify_one();
+        }
         sent
+    }
+
+    /// Asks the reporter for a pass over the tables this executor serves.
+    pub fn request_statistics(&self) {
+        self.inner.statistics_request.notify_one();
+    }
+
+    /// Resolves when statistics were requested since the previous call. A
+    /// scheduler marks a loaded table with partitions `Ready` only once an
+    /// executor has reported statistics for it, so the reporter follows a load
+    /// report with them instead of waiting for its next interval.
+    pub async fn statistics_requested(&self) {
+        self.inner.statistics_request.notified().await;
     }
 
     /// Broadcasts a per-table [`ExecutorStatistics`] report to every connected
@@ -649,6 +671,40 @@ mod tests {
             Some(ExecutorMessage::PartitionsLoaded(loaded)) => loaded,
             other => panic!("expected PartitionsLoaded, got {other:?}"),
         }
+    }
+
+    /// A scheduler marks a loaded table with partitions `Ready` only once it has
+    /// statistics for it, so a load report queued for a scheduler, first or
+    /// replayed, asks the reporter for them.
+    #[tokio::test]
+    async fn a_load_report_requests_statistics() {
+        let requested = async |broadcaster: &ExecutorOutboundBroadcaster| {
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                broadcaster.statistics_requested(),
+            )
+            .await
+            .is_ok()
+        };
+        let broadcaster = ExecutorOutboundBroadcaster::new("exec-1".to_string());
+        let report = || {
+            broadcaster.broadcast_partitions_loaded("spice.public.region".to_string(), vec![], 1)
+        };
+        report().await;
+        assert!(!requested(&broadcaster).await, "no scheduler was reached");
+
+        let (tx, _rx) = mpsc::channel(8);
+        broadcaster
+            .register("scheduler-1".to_string(), tx.clone())
+            .await;
+        broadcaster
+            .replay_partitions_loaded("scheduler-1", &tx)
+            .await;
+        assert!(requested(&broadcaster).await, "after the replay");
+
+        report().await;
+        assert!(requested(&broadcaster).await, "after a load");
+        assert!(!requested(&broadcaster).await, "without another report");
     }
 
     /// Regression test for the small-dataset readiness race (#11152): a

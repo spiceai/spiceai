@@ -1488,6 +1488,11 @@ impl Runtime {
         // step so the planner's view of executor partitions never gets ahead
         // of what the AcceleratedTables actually know about.
         *partition_assignments.write().await = prospective.clone();
+        // A table of this update may have reported its load already, and the
+        // statistics reporter lists the tables of this map.
+        if let Some(broadcaster) = self.executor_outbound_broadcaster() {
+            broadcaster.request_statistics();
+        }
 
         for resolved in repeated_tables {
             self.repair_partition_load(resolved, &prospective).await?;
@@ -1796,6 +1801,9 @@ impl Runtime {
     /// table had no data at initial-load time). A periodic rebroadcast keeps the
     /// coordinator's join-sizing statistics fresh as the executor's local data grows.
     pub(crate) async fn run_executor_statistics_reporter(self: Arc<Self>) {
+        let Some(broadcaster) = self.executor_outbound_broadcaster() else {
+            return;
+        };
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(45));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // The statistics source (`local_executor_table_statistics`) reads the
@@ -1805,11 +1813,12 @@ impl Runtime {
         // simply broadcasts the current aggregate.
         loop {
             // Rebroadcast on write completion (debounced so a burst of segment
-            // publishes coalesces into one pass) with the interval tick as the
-            // idle heartbeat.
+            // publishes coalesces into one pass) and when a scheduler has been
+            // told of a loaded table, with the interval tick as the idle heartbeat.
             let df_for_notify = self.datafusion();
             tokio::select! {
                 _ = interval.tick() => {}
+                () = broadcaster.statistics_requested() => {}
                 () = df_for_notify.write_completed_notified() => {
                     // Debounce, then drain the (at most one) permit stored by
                     // writes that completed during the sleep so a burst yields
@@ -1824,9 +1833,6 @@ impl Runtime {
                     interval.reset();
                 }
             }
-            let Some(broadcaster) = self.executor_outbound_broadcaster() else {
-                continue;
-            };
             let df = self.datafusion();
 
             // Enumerate the tables this executor serves locally. The q18 tables

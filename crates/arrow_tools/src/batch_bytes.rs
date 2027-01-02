@@ -40,6 +40,41 @@ use arrow::record_batch::RecordBatch;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
+/// IPC-decoded batches kept together with the cost of their shared allocations.
+/// Measure them on the thread that decodes an IPC stream. A consumer can then
+/// reserve memory without traversing every array again. The batches stay
+/// immutable so the cost always describes the data the consumer receives.
+#[derive(Debug, PartialEq)]
+pub struct RetainedBatches {
+    batches: Vec<RecordBatch>,
+    bytes: usize,
+}
+
+impl RetainedBatches {
+    /// Measure distinct allocations in batches decoded directly from IPC.
+    ///
+    /// Do not pass transformed or sliced batches: Arrow may omit a retained
+    /// parent validity buffer from their `ArrayData` when all values in a
+    /// slice are valid.
+    #[must_use]
+    pub fn from_ipc_decoded(batches: Vec<RecordBatch>) -> Self {
+        let bytes = usize::try_from(RetainedBytes::of(&batches)).unwrap_or(usize::MAX);
+        Self { batches, bytes }
+    }
+
+    /// Borrow the measured batches.
+    #[must_use]
+    pub fn as_slice(&self) -> &[RecordBatch] {
+        &self.batches
+    }
+
+    /// Take ownership of the batches and their memory charge in bytes.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<RecordBatch>, usize) {
+        (self.batches, self.bytes)
+    }
+}
+
 /// Accumulates the resident memory of a set of batches, counting each physical
 /// allocation once however many buffers, columns, batches or slices point into
 /// it.
@@ -207,6 +242,51 @@ mod tests {
             "the fixture no longer shares one allocation across its buffers, so this test has \
              stopped covering the over-count"
         );
+    }
+
+    /// IPC sends a shared dictionary only once. Each batch owns its own keys
+    /// and validity bitmap, both slices of that batch's message body.
+    #[test]
+    fn a_replayed_stream_retains_one_dictionary_and_two_message_bodies() {
+        use arrow::array::{ArrayRef, AsArray, DictionaryArray, Int32Array};
+        use arrow::datatypes::Int32Type;
+        use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
+
+        let keys = Int32Array::from(vec![Some(1), None, Some(0)]);
+        let values = Arc::new(StringArray::from(vec!["alpha", "beta"]));
+        let dict = DictionaryArray::try_new(keys, values).expect("valid dictionary indices");
+        let source = RecordBatch::try_from_iter([("name", Arc::new(dict) as ArrayRef)])
+            .expect("dictionary batch");
+        let mut writer = StreamWriter::try_new(Vec::new(), &source.schema()).expect("IPC writer");
+        writer.write(&source).expect("first batch");
+        writer.write(&source).expect("same dictionary");
+        let ipc = writer.into_inner().expect("complete stream");
+        let decoded = StreamReader::try_new(ipc.as_slice(), None)
+            .expect("IPC reader")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("both messages decode");
+        let measured = RetainedBatches::from_ipc_decoded(decoded);
+        let [first, second] = measured.as_slice() else {
+            panic!("expected two batches");
+        };
+        assert_eq!(first, &source);
+        assert_eq!(second, &source);
+        let a = first.column(0).as_dictionary::<Int32Type>();
+        let b = second.column(0).as_dictionary::<Int32Type>();
+        let values = a.values().as_string::<i32>().values();
+        assert_eq!(
+            values.data_ptr(),
+            b.values().as_string::<i32>().values().data_ptr()
+        );
+        let first_keys = a.keys().values().inner();
+        let second_keys = b.keys().values().inner();
+        assert_ne!(first_keys.data_ptr(), second_keys.data_ptr());
+        let expected = values.capacity()
+            + first_keys.capacity()
+            + second_keys.capacity()
+            + 2 * (size_of::<DictionaryArray<Int32Type>>() + size_of::<StringArray>());
+        let (_, bytes) = measured.into_parts();
+        assert_eq!(bytes, expected);
     }
 
     /// Slices of one parent spread across a burst hold the parent's allocations
