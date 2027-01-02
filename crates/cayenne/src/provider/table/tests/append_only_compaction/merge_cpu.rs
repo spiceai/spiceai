@@ -24,6 +24,7 @@ use arrow::compute::{cast, concat_batches, take_record_batch};
 use datafusion::prelude::{col, lit};
 use futures::StreamExt;
 use std::time::Instant;
+use telemetry::metrics_reader::MetricsReader;
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
@@ -147,12 +148,20 @@ fn number(n: u64) -> f64 {
 }
 
 async fn log_table(schema: SchemaRef) -> PlacedTable {
-    PlacedTable::with_partition_key(
-        "logs",
+    configured_log_table(
+        schema,
         VortexConfig {
             sort_columns: vec!["scope_name".into(), "timestamp".into()],
             ..one_file_per_append()
         },
+    )
+    .await
+}
+
+async fn configured_log_table(schema: SchemaRef, config: VortexConfig) -> PlacedTable {
+    PlacedTable::with_partition_key(
+        "logs",
+        config,
         schema,
         vec![PartitionKeyField {
             name: "hour".into(),
@@ -179,7 +188,58 @@ struct Counts {
     matches: [i64; TERMS.len()],
 }
 
+struct Queries {
+    cases: [QueryCase; 2],
+    reader: MetricsReader,
+}
+
+impl Queries {
+    async fn measure(&mut self, table: Arc<CayenneTableProvider>, dataset: &str) {
+        for case in &mut self.cases {
+            case.measure(&table, dataset, &self.reader).await;
+        }
+    }
+}
+
+fn kept_rows(reader: &MetricsReader) -> u64 {
+    use opentelemetry_sdk::metrics::data::{
+        AggregatedMetrics, MetricData, ResourceMetrics, ScopeMetrics,
+    };
+    use opentelemetry_sdk::metrics::reader::MetricReader as _;
+    let mut metrics = ResourceMetrics::default();
+    reader.collect(&mut metrics).expect("collect open ranges");
+    let mut rows = 0;
+    for metric in metrics.scope_metrics().flat_map(ScopeMetrics::metrics) {
+        if metric.name() == "cayenne_open_row_range_rows_total"
+            && let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data()
+        {
+            for point in sum.data_points() {
+                if point
+                    .attributes()
+                    .any(|a| a.key.as_str() == "outcome" && a.value.as_str() == "kept")
+                {
+                    rows += point.value();
+                }
+            }
+        }
+    }
+    rows
+}
+
+// DataFusion counts an open per byte-range split, including repeated opens of a file.
+fn files_opened(plan: &dyn ExecutionPlan) -> usize {
+    if let Some(count) = plan.metrics().and_then(|m| m.sum_by_name("files_opened")) {
+        return count.as_usize();
+    }
+    plan.children()
+        .iter()
+        .map(|p| files_opened(p.as_ref()))
+        .sum()
+}
+
 struct QueryCase {
+    tenant: &'static str,
+    default_cpu: [Option<f64>; 3],
     scope: String,
     term: &'static str,
     rows: i64,
@@ -187,7 +247,7 @@ struct QueryCase {
 }
 
 impl QueryCase {
-    // Count directly from the input so both SQL scans have an independent oracle.
+    // Count directly from the input so all SQL scans have an independent oracle.
     fn observe(counts: &mut BTreeMap<String, Counts>, batch: &RecordBatch) {
         let scopes = batch
             .column_by_name("scope_name")
@@ -209,31 +269,46 @@ impl QueryCase {
         }
     }
 
-    fn from_counts(counts: BTreeMap<String, Counts>) -> Self {
-        let (scope, count) = counts
-            .into_iter()
-            .max_by_key(|(_, c)| c.rows)
-            .expect("a tenant");
-        let (term, matches) = TERMS
-            .into_iter()
-            .zip(count.matches)
-            .find(|(_, n)| *n > 0 && *n < count.rows)
-            .expect("selective body substring");
-        Self {
-            scope,
-            term,
-            rows: count.rows,
-            matches,
-        }
+    fn from_counts(counts: BTreeMap<String, Counts>) -> [Self; 2] {
+        let mut tenants: Vec<_> = counts.into_iter().collect();
+        assert!(tenants.len() >= 2, "need two tenants");
+        // Stable ties keep the largest tenant and give a distinct lower median.
+        tenants.sort_by_key(|(_, c)| c.rows);
+        let median = (tenants.len() - 1) / 2;
+        let largest = tenants.pop().expect("largest tenant");
+        [
+            ("largest", largest),
+            ("median", tenants.swap_remove(median)),
+        ]
+        .map(|(tenant, (scope, count))| {
+            let (term, matches) = TERMS
+                .into_iter()
+                .zip(count.matches)
+                .find(|(_, n)| *n > 0 && *n < count.rows)
+                .expect("selective body substring");
+            Self {
+                tenant,
+                default_cpu: [None; 3],
+                scope,
+                term,
+                rows: count.rows,
+                matches,
+            }
+        })
     }
 
-    async fn measure(&self, table: Arc<CayenneTableProvider>, arm: Arm) {
+    async fn measure(
+        &mut self,
+        table: &Arc<CayenneTableProvider>,
+        dataset: &str,
+        reader: &MetricsReader,
+    ) {
         use datafusion::scalar::ScalarValue;
         let ctx = table.create_session_context();
-        ctx.register_table("logs", Arc::clone(&table) as Arc<dyn TableProvider>)
+        ctx.register_table("logs", Arc::clone(table) as Arc<dyn TableProvider>)
             .expect("register logs");
         let like = "SELECT count(*) FROM logs WHERE scope_name = $1 AND body LIKE $2";
-        for (kind, sql, expected) in [
+        for (baseline, (kind, sql, expected)) in self.default_cpu.iter_mut().zip([
             ("like", like, self.matches),
             ("like_refill", like, self.matches),
             (
@@ -241,7 +316,7 @@ impl QueryCase {
                 "SELECT count(*) FROM logs WHERE scope_name = $1",
                 self.rows,
             ),
-        ] {
+        ]) {
             let mut params = vec![ScalarValue::from(self.scope.as_str())];
             if sql == like {
                 params.push(ScalarValue::from(format!("%{}%", self.term)));
@@ -249,9 +324,12 @@ impl QueryCase {
             let mut wall = [0.0; 20];
             let mut cpu = [0.0; 20];
             let mut before = table.predicate_cache_counters();
+            let mut kept_before = 0;
+            let mut opens = 0;
             for i in 0..22 {
                 if i == 2 {
                     before = table.predicate_cache_counters();
+                    kept_before = kept_rows(reader);
                 }
                 // A repeated LIKE can reuse matching positions instead of reading text.
                 if kind == "like_refill" {
@@ -259,15 +337,17 @@ impl QueryCase {
                 }
                 let start_cpu = process_cpu();
                 let start = Instant::now();
-                let batches = ctx
+                let frame = ctx
                     .sql(sql)
                     .await
                     .expect("plan count")
                     .with_param_values(params.clone())
-                    .expect("bind filters")
-                    .collect()
+                    .expect("bind filters");
+                let task = Arc::new(frame.task_ctx());
+                let plan = frame.create_physical_plan().await.expect("plan scan");
+                let batches = datafusion::physical_plan::collect(Arc::clone(&plan), task)
                     .await
-                    .expect("scan mid-size files");
+                    .expect("scan logs");
                 let elapsed = start.elapsed().as_secs_f64();
                 let used = process_cpu() - start_cpu;
                 assert_eq!(batches.len(), 1);
@@ -278,6 +358,7 @@ impl QueryCase {
                 if i >= 2 {
                     wall[i - 2] = elapsed * 1e3;
                     cpu[i - 2] = used * 1e3;
+                    opens += files_opened(plan.as_ref());
                 }
             }
             let after = table.predicate_cache_counters();
@@ -286,13 +367,25 @@ impl QueryCase {
             if kind == "like_refill" {
                 assert_eq!((hits, reused), (0, 0));
             }
+            let mean = cpu.iter().sum::<f64>() / 20.0;
+            if dataset == "Default" {
+                *baseline = Some(mean);
+            }
+            let ratio = mean / baseline.expect("Default measured first");
+            let kept = kept_rows(reader) - kept_before;
+            assert!(
+                opens > 0 && kept > 0,
+                "missing scan metrics for {dataset} {kind}"
+            );
             println!(
-                "query {arm:?} {kind} term={} count={expected} n=20 hits={hits} reused={reused} wall_mean_ms={:.6} wall_max_ms={:.6} cpu_mean_ms={:.6} cpu_max_ms={:.6}",
+                "query {dataset} {kind} term={} count={expected} n=20 hits={hits} reused={reused} wall_mean_ms={:.6} wall_max_ms={:.6} cpu_mean_ms={mean:.6} cpu_max_ms={:.6} tenant={} cpu_vs_default={ratio:.6} file_split_opens={:.2} open_rows_kept={:.2}",
                 self.term,
                 wall.iter().sum::<f64>() / 20.0,
                 wall.into_iter().fold(0.0, f64::max),
-                cpu.iter().sum::<f64>() / 20.0,
-                cpu.into_iter().fold(0.0, f64::max)
+                cpu.into_iter().fold(0.0, f64::max),
+                self.tenant,
+                number(opens as u64) / 20.0,
+                number(kept) / 20.0
             );
         }
     }
@@ -337,7 +430,71 @@ async fn query_table(
     Arc::new(table)
 }
 
-async fn inputs() -> (PlacedTable, usize, u64, bool, QueryCase) {
+fn table_batch(batch: &RecordBatch, schema: &SchemaRef) -> RecordBatch {
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(array, field)| cast(array, field.data_type()).expect("cast to table type"))
+        .collect();
+    RecordBatch::try_new(Arc::clone(schema), columns).expect("log run")
+}
+
+// Append one group at a time without a sort key. Read back each file to catch
+// a writer splitting the group or changing the order of its sorted runs.
+async fn joined_table(source: &CayenneTableProvider, listed: &Listed) -> Arc<CayenneTableProvider> {
+    let schema = source.table_schema();
+    let table = configured_log_table(
+        Arc::clone(&schema),
+        VortexConfig {
+            stream_publish_interval_ms: 0,
+            write_concurrency: Some(1),
+            target_vortex_file_size_mb: 2048,
+            ..one_file_per_append()
+        },
+    )
+    .await
+    .provider;
+    let guard = table.compaction_lock.write().await;
+    let mut previous = Vec::new();
+    for group in listed.files.as_chunks::<FILES>().0 {
+        let mut batches = Vec::with_capacity(FILES);
+        for (path, _) in group {
+            let bytes = source
+                .read_data_file_bytes(&listed.snapshot_id, path)
+                .await
+                .expect("small file");
+            batches.push(table_batch(&decode(bytes).await, &schema));
+        }
+        let joined = concat_batches(&schema, &batches).expect("join sorted runs");
+        drop(batches);
+        insert_batch(&table, joined.clone()).await;
+        let current = list_current(&table).await;
+        assert_eq!(current.files.len(), previous.len() + 1);
+        let (path, size) = current
+            .files
+            .iter()
+            .find(|&f| !previous.contains(f))
+            .expect("joined file");
+        let bytes = table
+            .read_data_file_bytes(&current.snapshot_id, path)
+            .await
+            .expect("read joined file");
+        assert!(
+            table_batch(&decode(bytes).await, &schema) == joined,
+            "joined rows changed order"
+        );
+        println!(
+            "joined runs={FILES} rows={} bytes={size}",
+            joined.num_rows()
+        );
+        previous = current.files;
+    }
+    release_compaction_quiet(&table, guard).await;
+    Arc::new(table)
+}
+
+async fn inputs() -> (PlacedTable, usize, u64, bool, [QueryCase; 2]) {
     let real = if let Some(path) = std::env::var_os("MERGE_BENCH_LOG_FILE") {
         let bytes = tokio::fs::read(path).await.expect("read log file");
         let len = bytes.len() as u64;
@@ -388,13 +545,7 @@ async fn inputs() -> (PlacedTable, usize, u64, bool, QueryCase) {
         let batch = if let Some(data) = &real {
             let indices = UInt64Array::from_iter_values((run as u64..rows).step_by(runs));
             let run = take_record_batch(data, &indices).expect("round-robin run");
-            let columns = run
-                .columns()
-                .iter()
-                .zip(schema.fields())
-                .map(|(array, field)| cast(array, field.data_type()).expect("cast to table type"))
-                .collect();
-            RecordBatch::try_new(Arc::clone(&schema), columns).expect("log run")
+            table_batch(&run, &schema)
         } else {
             logs(&schema, run as u64)
         };
@@ -642,7 +793,7 @@ async fn run_arm(
     real: bool,
     arm: Arm,
     compare: Option<&mut Option<RecordBatch>>,
-    query: Option<&QueryCase>,
+    query: Option<&mut Queries>,
 ) -> [Sample; 2] {
     let mut writer = provider.clone_for_write();
     writer.merge_string_views = arm == Arm::StringViews;
@@ -664,7 +815,7 @@ async fn run_arm(
         .expect("first merge records");
     if let Some(query) = query {
         let table = query_table(&writer, &mid, &manifest).await;
-        query.measure(table, arm).await;
+        query.measure(table, &format!("{arm:?}")).await;
     }
     let prefix = writer
         .data_files_prefix(&mid)
@@ -707,8 +858,16 @@ fn spread(values: [f64; ROUNDS]) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "release benchmark using process-wide CPU time"]
 async fn small_file_merge_cpu() {
-    let (placed, runs, rows, real, query) = inputs().await;
-    let provider = &placed.provider;
+    let (placed, runs, rows, real, cases) = inputs().await;
+    let reader = MetricsReader::new_cumulative();
+    opentelemetry::global::set_meter_provider(
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build(),
+    );
+    let mut query = Queries { cases, reader };
+    let small = Arc::new(placed.provider);
+    let provider = small.as_ref();
     println!(
         "light_level={} full_level={}",
         crate::provider::delta_encoding::AUTO_LIGHT_LEVEL,
@@ -776,7 +935,7 @@ async fn small_file_merge_cpu() {
             let compare = (round == 0 && matches!(arm, Arm::Default | Arm::StringViews))
                 .then_some(&mut reference);
             let sql =
-                (round == 0 && matches!(arm, Arm::Default | Arm::LightFirst)).then_some(&query);
+                (round == 0 && matches!(arm, Arm::Default | Arm::LightFirst)).then_some(&mut query);
             results[index] = run_arm(
                 provider,
                 &listed.snapshot_id,
@@ -787,6 +946,13 @@ async fn small_file_merge_cpu() {
                 sql,
             )
             .await;
+            if round == 0 && arm == Arm::Default {
+                // The merge writes to a private snapshot. The inputs are still unmerged.
+                query.measure(Arc::clone(&small), "Small").await;
+                query
+                    .measure(joined_table(provider, &listed).await, "Joined")
+                    .await;
+            }
             for (stage, s) in results[index].iter().enumerate() {
                 println!(
                     "round={} {arm:?} stage={} input={} output={} wall_s={:.6} cpu_s={:.6} cpu_s/MB={:.9} cpu_s/Mrows={:.6} plan=SortPreservingMergeExec",
