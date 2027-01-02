@@ -78,6 +78,7 @@ fn main() -> Result<(), String> {
                 "table-seq",
                 "delete-coverage",
                 "delete-coverage-inline",
+                "delete-coverage-inline-settle",
                 "pk-index-checkpoint",
                 "mem-tier-seal-delete-only",
                 "seq-order-2-exhaust",

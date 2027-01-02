@@ -1134,10 +1134,15 @@ impl Committer {
         staged_ingest::staged_rows_bound(&self.df, &self.dataset.get(), Some(self.signal)).await
     }
 
-    fn late_at(&self) -> Option<tokio::time::Instant> {
+    /// When the committer, with room for a batch it did not take, looks again without a change
+    /// announced: once the oldest export is late. `None` when that would not start its batch
+    /// ([`starts_batch`]), for which the committer would look again at once, without end.
+    fn late_at(&self, carried: Option<StagedRowsBound>) -> Option<tokio::time::Instant> {
         let after = self.stager.late_after()?;
-        let oldest = self.log.pending.lock().queue.front()?.at;
-        Some(oldest + after)
+        let pending = self.log.pending.lock();
+        let oldest = pending.queue.front()?.at;
+        let (_, rows, bytes) = front_batch(&pending.queue);
+        starts_batch(self.open(), rows, bytes, true, carried).then(|| oldest + after)
     }
 
     fn take(&mut self, carried: Option<StagedRowsBound>) -> Option<Batch> {
@@ -1514,7 +1519,7 @@ impl Committer {
                     self.stage(batch);
                     continue;
                 }
-                late_at = self.late_at();
+                late_at = self.late_at(carried);
             }
             tokio::select! {
                 biased;
@@ -2168,6 +2173,79 @@ mod tests {
             !starts_batch(IN_FLIGHT, FLUSH_ROWS, FLUSH_BYTES, true, None),
             "never past the dataset's bound on open batches"
         );
+    }
+
+    #[tokio::test]
+    async fn the_committer_does_not_wake_for_a_late_export_that_starts_no_batch() {
+        let dir = tempfile::tempdir().expect("directory");
+        let wal = ingest_wal::Log::open(
+            dir.path(),
+            ingest_wal::Options::new(8192, 2),
+            1,
+            &mut |_, _| {},
+        )
+        .expect("log");
+        let (log, _) = ingest_log(wal);
+        let at = tokio::time::Instant::now();
+        log.pending.lock().queue.push_back(Acknowledged {
+            record: 1,
+            schema: schema(),
+            batches: Vec::new(),
+            rows: 10,
+            bytes: 10,
+            at,
+        });
+        let dataset = datafusion::common::TableReference::bare("no_such_dataset");
+        let stager = Arc::new(Stager::new(&dataset));
+        stager.staged_in(Duration::from_millis(10));
+        let late = Some(at + Duration::from_millis(10) * super::super::LATE_AFTER_STAGES);
+        let mut committer = Committer {
+            df: Arc::new(
+                crate::staged_ingest::tests::instance(
+                    &["--allow-insecure-connections"],
+                    util::instance_id::instance_id(),
+                    "http://unused",
+                )
+                .await,
+            ),
+            dataset: DatasetName::new(&dataset),
+            source: String::new(),
+            signal: OtlpSignal::Logs,
+            stager,
+            log: Arc::new(log),
+            owner_slice_prefix: String::new(),
+            generation: 0,
+            next_number: 2,
+            slice_committed: watch::Sender::new(0),
+            position: 0,
+            taken: 0,
+            staging: VecDeque::new(),
+            sending: VecDeque::from([Sending {
+                batch: Batch {
+                    number: 1,
+                    after: 0,
+                    position: 0,
+                    exports: Vec::new(),
+                },
+                task: tokio::spawn(std::future::pending()),
+            }]),
+            files_until_committed: false,
+            last_staged: None,
+            logged_out_of_order: Arc::new(AtomicBool::new(false)),
+            failures: 0,
+        };
+        let small = Some(StagedRowsBound {
+            max_rows: 100,
+            max_bytes: 1000,
+        });
+        assert_eq!(
+            committer.late_at(small),
+            None,
+            "it carries its rows, so it waits for the batch ahead of it"
+        );
+        assert_eq!(committer.late_at(None), late, "a batch of data files");
+        committer.sending.clear();
+        assert_eq!(committer.late_at(small), late, "no batch is ahead of it");
     }
 
     #[test]
