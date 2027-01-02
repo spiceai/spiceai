@@ -2980,6 +2980,22 @@ impl MetadataCatalog for CayenneCatalog {
         Ok(())
     }
 
+    async fn table_change_revision(&self, _table_id: &str) -> Option<u64> {
+        // Every change commits as it is made, so none is held back.
+        None
+    }
+
+    async fn commit_held(
+        &self,
+        table_id: &str,
+        _base: u64,
+        _actions: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<bool> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: held_change_unsupported_message(table_id),
+        })
+    }
+
     async fn commit_pending_for_joining(
         &self,
         _table_id: &str,
@@ -4169,6 +4185,19 @@ impl MetadataCatalog for CayenneCatalog {
             txn.execute(ExecuteParams { sql: &sql, params }).await?;
         }
         txn.commit().await
+    }
+
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        _replaced_ids: &[String],
+        _replacement: DeleteFile,
+    ) -> CatalogResult<bool> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: format!(
+                "Cannot replace the key deletion vectors of table_id '{table_id}': the SQLite metastore keeps no retirement record"
+            ),
+        })
     }
 
     async fn clear_delete_files(&self, table_id: &str) -> CatalogResult<()> {
@@ -5412,6 +5441,7 @@ impl MetadataCatalog for CayenneCatalog {
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
+                        layout: None,
                     })
                 },
             )
@@ -5516,6 +5546,7 @@ impl MetadataCatalog for CayenneCatalog {
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
+                        layout: None,
                     })
                 },
             )
@@ -8638,11 +8669,27 @@ fn log_runtime_footer_cache_drift(
     }
 }
 
+/// What a metastore that commits every change as it is made refuses a held
+/// change of `table` with.
+fn held_change_unsupported_message(table: &str) -> String {
+    format!(
+        "Failed to update table '{table}': its metastore can't commit the UPDATE as one change. Nothing was changed. Report this at https://github.com/spiceai/spiceai/issues"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::metadata::DeletionType;
     use std::sync::Arc;
+
+    #[test]
+    fn a_held_change_is_refused_by_name() {
+        assert_eq!(
+            super::held_change_unsupported_message("t"),
+            "Failed to update table 't': its metastore can't commit the UPDATE as one change. Nothing was changed. Report this at https://github.com/spiceai/spiceai/issues"
+        );
+    }
 
     #[tokio::test]
     async fn lookup_index_publication_refusal_names_index_runs() {
@@ -8946,6 +8993,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         let second = SnapshotFile {
             row_count: 10,
@@ -9044,6 +9092,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         catalog
             .set_snapshot_sequence(
@@ -9099,6 +9148,7 @@ mod tests {
                 recorded_statistics: None,
                 partition_values: None,
                 sketch_pending: false,
+                layout: None,
             })
             .collect();
 
@@ -12521,6 +12571,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         catalog
             .replace_snapshot_files(&table_id, &snapshot_id, std::slice::from_ref(&old))
@@ -12617,6 +12668,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         for file in [
             row(&current_snapshot_id, "c0.vortex", 10, 100),
@@ -12832,6 +12884,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
 
         // The per-file stats cache (`cayenne_snapshot_file_statistics`) is the
@@ -13025,6 +13078,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
 
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
@@ -13154,6 +13208,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
             table_id: table_id.clone(),
@@ -15789,6 +15844,7 @@ mod tests {
                 recorded_statistics: None,
                 partition_values: None,
                 sketch_pending: false,
+                layout: None,
             });
         }
         catalog
@@ -16009,6 +16065,7 @@ mod tests {
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,
+                    layout: None,
                 }],
             )
             .await
@@ -16509,6 +16566,7 @@ mod tests {
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,
+                    layout: None,
                 }],
             )
             .await

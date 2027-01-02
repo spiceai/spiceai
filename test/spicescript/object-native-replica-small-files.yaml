@@ -178,7 +178,9 @@ steps:
     eventually: 30s
   - query: >
       SELECT split_part(body, '/', 1) AS instance, count(*) AS n, count(DISTINCT body) AS distinct_bodies
-      FROM otel_logs WHERE split_part(body, '/', 2) = 'load' GROUP BY 1 ORDER BY 1
+      FROM otel_logs WHERE split_part(body, '/', 2) = 'load'
+      AND CAST(split_part(body, '/', 3) AS int) BETWEEN 1 AND 2000 AND CAST(split_part(body, '/', 4) AS int) BETWEEN 0 AND 19
+      GROUP BY 1 ORDER BY 1
     expect: { rows: [['a', '40000', '40000'], ['b', '40000', '40000'], ['c', '40000', '40000']] }
     eventually: 30s
   - query: SELECT count(*) = count(DISTINCT body) AS once FROM otel_logs

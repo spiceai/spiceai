@@ -28,7 +28,10 @@ use crate::metadata::ObjectStoreConfig;
 use crate::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
-use crate::provider::{StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows};
+use crate::provider::{
+    INGEST_LOG_CHECKPOINT, StageAs, StagedBatch, StagedBatchId, StagedCheckpoint, StagedCommit,
+    StagedFile, StagedRows,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
@@ -4503,10 +4506,8 @@ async fn a_staged_batch_is_one_encode_stream_and_one_file() {
 }
 
 /// A staged write asks the encode budget for its one encoder's permit, not
-/// the table's whole write concurrency. Asking for 4 of a budget another
-/// writer holds 3 of, it would wait out `DELTA_FULL_WIDTH_WAIT` for its full
-/// width before taking the one permit free, and on a budget of 7 only one such
-/// write could run at a time.
+/// the table's whole write concurrency: of a free budget of 4 it leaves 3, so
+/// other writes can run beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_staged_write_asks_for_one_encode_permit() {
     // Dropped after `_installed`, which removes the budget first.
@@ -4523,21 +4524,26 @@ async fn a_staged_write_asks_for_one_encode_permit() {
         4,
         "premise: the table's writes may fan out to 4 encode shards"
     );
-    let held = crate::provider::write_budget::acquire_encode_permits(
-        3,
-        crate::provider::delta_encoding::WriteClass::Delta,
-        false,
-    )
-    .await
-    .expect("the budget is installed");
-
-    let ids = [1, 2, 3];
-    let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+    let rows = 500_000;
     let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
         schema(),
-        futures::stream::iter(vec![Ok(id_value_batch(schema(), &ids, &values))]),
+        futures::stream::iter(vec![Ok(id_value_batch_for_range(schema(), 1, rows))]),
     ));
-    let start = std::time::Instant::now();
+    let staged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fewest_free = std::thread::spawn({
+        let staged = Arc::clone(&staged);
+        move || {
+            let mut fewest = u64::MAX;
+            while !staged.load(std::sync::atomic::Ordering::SeqCst) {
+                let free = crate::provider::write_budget::encode_budget_snapshot()
+                    .expect("the budget is installed")
+                    .available;
+                fewest = fewest.min(free);
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            fewest
+        }
+    });
     let batch = fixture
         .provider
         .stage_append_files(
@@ -4549,8 +4555,7 @@ async fn a_staged_write_asks_for_one_encode_permit() {
         )
         .await
         .expect("stage the batch");
-    let elapsed = start.elapsed();
-    drop(held);
+    staged.store(true, std::sync::atomic::Ordering::SeqCst);
 
     assert_eq!(
         unpack_write_shape(
@@ -4563,15 +4568,16 @@ async fn a_staged_write_asks_for_one_encode_permit() {
         0,
         "a staged write records no write shape: its one encoder says nothing about how the table's own writes are sharded"
     );
-    assert!(
-        elapsed < crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT,
-        "the write waited {elapsed:?} for permits it did not need"
+    assert_eq!(
+        fewest_free.join().expect("the sampling thread"),
+        3,
+        "the write takes one permit of the 4"
     );
     assert_eq!(names(&batch).len(), 1, "one file: {:?}", names(&batch));
     fixture.commit(batch).await;
     assert_eq!(
         collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
-        rows_of(ids),
+        rows_of(1..=rows),
     );
 
     // And it does take that permit: with the whole budget held, it waits, and
@@ -4594,14 +4600,19 @@ async fn a_staged_write_asks_for_one_encode_permit() {
         4,
         crate::provider::delta_encoding::WriteClass::Delta,
         false,
+        crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT,
     )
     .await
     .expect("the budget is installed");
     assert_eq!(free(), 0, "premise: the whole budget is held");
-    let blocked_ids = [4];
+    let blocked_ids = [rows + 1];
     let blocked = Box::pin(RecordBatchStreamAdapter::new(
         schema(),
-        futures::stream::iter(vec![Ok(id_value_batch(schema(), &blocked_ids, &[40]))]),
+        futures::stream::iter(vec![Ok(id_value_batch(
+            schema(),
+            &blocked_ids,
+            &[(rows + 1) * 10],
+        ))]),
     ));
     let mut waiting = Box::pin(fixture.provider.stage_append_files(
         blocked,
@@ -4631,8 +4642,70 @@ async fn a_staged_write_asks_for_one_encode_permit() {
     fixture.commit(staged).await;
     assert_eq!(
         collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
-        rows_of([1, 2, 3, 4]),
+        rows_of(1..=rows + 1),
     );
+}
+
+/// A table's write that asks for more encode permits than are free: into a table
+/// without a primary key it starts at once on what is free, and into a keyed one
+/// it waits `DELTA_FULL_WIDTH_WAIT` for the rest first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_keyed_tables_write_waits_for_its_full_width() {
+    use crate::provider::write_budget::{DELTA_FULL_WIDTH_WAIT, LAST_DELTA_WIDTH_WAIT};
+
+    let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
+        .lock()
+        .await;
+    let _installed = InstalledEncodeBudget;
+    let config = VortexConfig {
+        // Encode shards of 1 MiB, so the write below asks for all 4.
+        target_vortex_file_size_mb: 1,
+        write_concurrency: Some(4),
+        ..Fixture::staging_every_append(VortexConfig::default())
+    };
+    let ctx = SessionContext::new();
+    let plain = Fixture::with_config("width_wait_plain", &ctx, config.clone()).await;
+    let (keyed, _catalog, _tmp) =
+        create_cdc_upsert_table_with_vortex_config("width_wait_keyed", ctx.runtime_env(), config)
+            .await;
+    let rows = 400_000;
+    for (provider, name, waits) in [
+        (&plain.provider, plain.name, Duration::ZERO),
+        (&keyed, "width_wait_keyed", DELTA_FULL_WIDTH_WAIT),
+    ] {
+        // A write into an empty table is a bulk load, which has its own rules.
+        insert_batch(provider, id_value_batch_for_range(schema(), 0, 1)).await;
+        crate::provider::write_budget::set_global_encode_concurrency(4);
+        let held = crate::provider::write_budget::acquire_encode_permits(
+            1,
+            crate::provider::delta_encoding::WriteClass::Maintenance,
+            false,
+            DELTA_FULL_WIDTH_WAIT,
+        )
+        .await
+        .expect("the budget is installed");
+        LAST_DELTA_WIDTH_WAIT.lock().take();
+        insert_batch(provider, id_value_batch_for_range(schema(), 1, rows)).await;
+        drop(held);
+        assert_eq!(
+            unpack_write_shape(
+                provider
+                    .last_write_shape
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            )
+            .0,
+            4,
+            "premise: the write into {name} asks for 4 permits"
+        );
+        assert_eq!(
+            LAST_DELTA_WIDTH_WAIT.lock().take(),
+            Some(waits),
+            "the wait of the write into {name}"
+        );
+        let found = collect_id_value_pairs(&ctx, provider, name).await;
+        let expected: Vec<(i64, i64)> = (0..=rows).map(|id| (id, id * 10)).collect();
+        assert!(found == expected, "{name} holds every row once");
+    }
 }
 
 /// A store that counts the size reads (`HEAD`s) of data files, each delayed
@@ -11257,6 +11330,7 @@ async fn a_scan_view_plans_from_the_sorted_run_claim_it_captured() {
             Arc::clone(&view),
             ViewScanFor::Query {
                 read_deadline: None,
+                held: Vec::new(),
             },
             &[],
         )
@@ -12242,6 +12316,1235 @@ async fn a_replica_stages_rows_whatever_its_own_count_of_the_write_buffer() {
     );
 }
 
+/// The position the dataset has committed for each checkpoint name, sorted by
+/// name.
+async fn checkpoints(provider: &CayenneTableProvider) -> Vec<(String, u64)> {
+    let mut checkpoints = provider
+        .staged_checkpoints()
+        .await
+        .expect("read the dataset's checkpoints");
+    checkpoints.sort();
+    checkpoints
+}
+
+/// `batch`, holding the rows of the source `name` past `after` through
+/// `position`.
+fn holding(mut batch: StagedBatch, name: &str, after: u64, position: u64) -> StagedBatch {
+    batch.checkpoint = Some(StagedCheckpoint {
+        name: name.to_string(),
+        after,
+        position,
+    });
+    batch
+}
+
+/// Why `answer` refused its batch.
+fn refusal(answer: Result<StagedCommit>) -> String {
+    match answer {
+        Err(Error::StagedBatchRefused { reason, .. }) => reason,
+        other => panic!("expected a refused batch, got: {other:?}"),
+    }
+}
+
+/// A batch that holds a part of a source commits only while the dataset is at
+/// the position the part follows, and moves the dataset to the part's end in
+/// the same commit. The same part staged again as another batch, and a part
+/// past a gap, are refused and change nothing; the part that follows commits.
+/// Each source has a position of its own, and a restart reads them back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_commits_only_where_its_checkpoint_follows_the_datasets() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_checkpoint", &ctx).await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![],
+        "no batch has committed a checkpoint"
+    );
+
+    let plain = stage_as(provider, &[2], "plain", 1).await.encode();
+    assert_eq!(&plain[..2], &[0x08, 1], "a batch without a checkpoint");
+    let first = holding(stage_as(provider, &[10, 11], "a", 1).await, "log", 0, 7).encode();
+    assert_eq!(
+        &first[..2],
+        &[0x08, 3],
+        "a batch with a checkpoint is written in the format that carries one"
+    );
+    assert_eq!(
+        commit_encoded(provider, &first).await.expect("commit"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 7)]);
+    assert_eq!(
+        commit_encoded(provider, &first).await.expect("send again"),
+        StagedCommit::AlreadyCommitted { position: 1 },
+        "the batch sent again is held by its slice"
+    );
+
+    let again = holding(stage_as(provider, &[10, 11], "b", 1).await, "log", 0, 7).encode();
+    assert_eq!(
+        refusal(commit_encoded(provider, &again).await),
+        "its checkpoint follows position 0 of 'log', and the dataset has committed that source through 7",
+        "the same part of the source, staged again as another slice's batch"
+    );
+    let gap = holding(stage_as(provider, &[14], "b", 1).await, "log", 9, 12).encode();
+    assert_eq!(
+        refusal(commit_encoded(provider, &gap).await),
+        "its checkpoint follows position 9 of 'log', and the dataset has committed that source through 7",
+        "a part past one the dataset has not committed"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1, 10, 11]),
+        "a refused batch adds no row"
+    );
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 7)]);
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 1)],
+        "a refused batch leaves its slice where it was"
+    );
+
+    let next = holding(stage_as(provider, &[12, 13], "b", 1).await, "log", 7, 9).encode();
+    assert_eq!(
+        commit_encoded(provider, &next)
+            .await
+            .expect("the part that follows"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let other = holding(stage_as(provider, &[20], "c", 1).await, "traces", 0, 3).encode();
+    assert_eq!(
+        commit_encoded(provider, &other)
+            .await
+            .expect("another source"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    let committed = vec![("log".to_string(), 9), ("traces".to_string(), 3)];
+    assert_eq!(checkpoints(provider).await, committed);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1, 10, 11, 12, 13, 20])
+    );
+
+    let reopened = fixture.reopen(&ctx).await;
+    let restart_ctx = SessionContext::new();
+    assert_eq!(
+        checkpoints(&reopened).await,
+        committed,
+        "a restart reads the checkpoints back"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &reopened, name).await,
+        rows_of([1, 10, 11, 12, 13, 20])
+    );
+}
+
+/// Batches of one round that hold parts of one source commit in the order the
+/// round takes them, each checked against the position the batches ahead of
+/// it in the round leave: consecutive parts commit in one record, and a part
+/// the round reaches before the one it follows is refused and commits when
+/// sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batches_of_a_round_move_one_checkpoint_in_turn() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline(
+        "staged_checkpoint_round",
+        &ctx,
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let rows = |ids: &'static [i64], slice: &'static str, after: u64, position: u64| async move {
+        holding(
+            rows_batch(provider, ids, slice, 1, Some(STAGED_AT)).await,
+            "log",
+            after,
+            position,
+        )
+        .encode()
+    };
+
+    // A round takes its batches by slice name: a, b, then c.
+    let first = rows(&[10, 11], "a", 0, 5).await;
+    let second = rows(&[12], "b", 5, 8).await;
+    let past_gap = rows(&[13], "c", 9, 11).await;
+    let mut answers = commit_together(provider, &[past_gap, second, first])
+        .await
+        .into_iter();
+    assert_eq!(
+        refusal(answers.next().expect("the answer past the gap")),
+        "its checkpoint follows position 9 of 'log', and the dataset has committed that source through 8",
+        "a part past a gap is checked against what the round's earlier batches leave"
+    );
+    for rows in [1, 2] {
+        assert_eq!(
+            answers
+                .next()
+                .expect("an answer")
+                .expect("the consecutive parts commit"),
+            StagedCommit::Committed { rows }
+        );
+    }
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 8)]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1, 10, 11, 12])
+    );
+
+    // Slice d holds the part after slice e's, and the round reaches it first.
+    let later = rows(&[16], "d", 10, 12).await;
+    let earlier = rows(&[14, 15], "e", 8, 10).await;
+    let mut answers = commit_together(provider, &[later.clone(), earlier])
+        .await
+        .into_iter();
+    assert_eq!(
+        refusal(answers.next().expect("the later part's answer")),
+        "its checkpoint follows position 10 of 'log', and the dataset has committed that source through 8"
+    );
+    assert_eq!(
+        answers
+            .next()
+            .expect("the earlier part's answer")
+            .expect("the earlier part commits"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 10)]);
+    assert_eq!(
+        commit_encoded(provider, &later)
+            .await
+            .expect("the later part, sent again"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 12)]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1, 10, 11, 12, 14, 15, 16]),
+        "each committed part's rows read back once"
+    );
+}
+
+/// A batch's rows and its checkpoint are in one record of the dataset's log.
+/// A record the store refuses adds no rows and leaves the checkpoint where it
+/// was, so the batch sent again still follows it and commits. A record that
+/// lands with its answer lost moves the checkpoint with the rows, so the same
+/// part staged again is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_and_its_checkpoint_commit_together() {
+    use object_store_sim::Op;
+    use object_store_sim::fault::{Fault, FaultStore};
+
+    let ctx = SessionContext::new();
+    let faults = Arc::new(FaultStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let fixture = Fixture::in_bucket(
+        "staged_checkpoint_atomic",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+        // No retry: the commit's first answer is its outcome.
+        NativeCatalogConfig {
+            publish_attempts: 0,
+            ..NativeCatalogConfig::default()
+        },
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let first = holding(stage_as(provider, &[10, 11], "a", 1).await, "log", 0, 5).encode();
+    let second = holding(stage_as(provider, &[12], "a", 2).await, "log", 5, 6).encode();
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    let is_head = |path: &ObjectStorePath| path.as_ref().ends_with("/head");
+    let refused_heads = || {
+        faults
+            .blocked()
+            .iter()
+            .filter(|(path, _, _)| is_head(path))
+            .count()
+    };
+
+    // The log's writer sends a record's head three times before it gives
+    // up: refuse all three.
+    let refused_before = refused_heads();
+    for _ in 0..3 {
+        faults.arm(Op::Cas, is_head, Fault::Fail);
+    }
+    let error = commit_encoded(provider, &first)
+        .await
+        .expect_err("a commit the store refused fails");
+    assert_eq!(
+        refused_heads() - refused_before,
+        3,
+        "precondition: the batch's record was refused, got: {error}"
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![],
+        "a refused record moves no checkpoint"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([1]),
+        "a refused record adds no rows"
+    );
+    assert_eq!(
+        commit_encoded(provider, &first).await.expect("send again"),
+        StagedCommit::Committed { rows: 2 },
+        "the batch sent again still follows the dataset's position"
+    );
+    assert_eq!(checkpoints(provider).await, vec![("log".to_string(), 5)]);
+
+    // The record lands and its answer is lost, and the log writer's own read
+    // of the head fails too, so the commit reads its outcome back.
+    let seen = faults.log().len();
+    faults.arm(Op::Cas, is_head, Fault::DropResponse);
+    faults.arm(Op::Get, is_head, Fault::Fail);
+    assert_eq!(
+        commit_encoded(provider, &second)
+            .await
+            .expect("a record that landed commits"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        faults.log()[seen..]
+            .iter()
+            .find(|applied| applied.op == Op::Cas && is_head(&applied.path))
+            .map(|applied| applied.result.is_ok()),
+        Some(true),
+        "precondition: the batch's record was applied and its answer lost"
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![("log".to_string(), 6)],
+        "the checkpoint landed with the rows"
+    );
+    let again = holding(stage_as(provider, &[12], "b", 1).await, "log", 5, 6).encode();
+    assert_eq!(
+        refusal(commit_encoded(provider, &again).await),
+        "its checkpoint follows position 5 of 'log', and the dataset has committed that source through 6",
+        "the same part, staged again after its answer was lost"
+    );
+    let expected = rows_of([1, 10, 11, 12]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        expected,
+        "each part's rows once"
+    );
+
+    let restart_ctx = SessionContext::new();
+    let restarted = fixture.reopen(&restart_ctx).await;
+    assert_eq!(checkpoints(&restarted).await, vec![("log".to_string(), 6)]);
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &restarted, name).await,
+        expected
+    );
+}
+
+/// A checkpoint the dataset cannot record is refused before anything of its
+/// batch is checked, and nothing changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_the_dataset_cannot_record_is_refused() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_checkpoint_refused", &ctx).await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+
+    let empty = holding(stage_as(provider, &[], "e", 1).await, "log", 0, 1);
+    assert_eq!(
+        refusal(provider.commit_staged_files(empty).await),
+        "it carries a checkpoint and no rows for the checkpoint to commit with"
+    );
+    let unnamed = holding(stage_as(provider, &[5], "u", 1).await, "", 0, 1);
+    assert_eq!(
+        refusal(provider.commit_staged_files(unnamed).await),
+        "its checkpoint names no source"
+    );
+    let still = holding(stage_as(provider, &[6], "s", 1).await, "log", 4, 4);
+    assert_eq!(
+        refusal(provider.commit_staged_files(still).await),
+        "its checkpoint reaches position 4, which is not past 4, the position it follows"
+    );
+    let over = holding(stage_as(provider, &[7], "o", 1).await, "log", 0, u64::MAX);
+    assert_eq!(
+        refusal(provider.commit_staged_files(over).await),
+        format!(
+            "its checkpoint, from position 0 to {}, is over {}",
+            u64::MAX,
+            i64::MAX
+        )
+    );
+    assert_eq!(checkpoints(provider).await, vec![]);
+    assert_eq!(slice_positions(provider).await, vec![]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1])
+    );
+}
+
+/// A table in an object-native location that is a local directory, where a
+/// dataset keeps its ingest log beside its data path. Its catalog is in
+/// memory.
+struct OnDisk {
+    _root: tempfile::TempDir,
+    data: std::path::PathBuf,
+    prefix: String,
+    catalog: Arc<dyn ObjectStore>,
+    name: &'static str,
+    provider: CayenneTableProvider,
+}
+
+impl OnDisk {
+    /// A table with exactly `config` and no background compaction.
+    async fn with_config(name: &'static str, ctx: &SessionContext, config: VortexConfig) -> Self {
+        let root = tempfile::tempdir_in(std::env::current_dir().expect("the working directory"))
+            .expect("a directory");
+        let location = root.path().join("state").join("cayenne").join("v1");
+        let data = location
+            .join("datasets")
+            .join(new_dataset_folder(name))
+            .join("data");
+        let prefix = format!("{}/catalog", location.to_string_lossy().trim_matches('/'));
+        let catalog: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let opened = ObjectNativeCatalog::create_with_config(
+            Arc::clone(&catalog),
+            ObjectStorePath::from(prefix.as_str()),
+            NativeCatalogConfig::default(),
+        )
+        .await
+        .expect("create the catalog");
+        let provider = Self::builder(&data, opened, ctx)
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: url::Url::from_file_path(&data)
+                    .expect("the data path as a URL")
+                    .to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    compaction_background_interval_ms: 3_600_000,
+                    ..config
+                },
+            })
+            .await
+            .expect("create the table");
+        // The catalog picks the folder a new dataset is created in.
+        let data = url::Url::parse(provider.table_path_str())
+            .expect("the table's path as a URL")
+            .to_file_path()
+            .expect("the table's directory");
+        Self {
+            _root: root,
+            data,
+            prefix,
+            catalog,
+            name,
+            provider,
+        }
+    }
+
+    fn builder(
+        data: &std::path::Path,
+        catalog: ObjectNativeCatalog,
+        ctx: &SessionContext,
+    ) -> CayenneTableProviderBuilder {
+        CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env()).with_object_store(
+            ObjectStoreConfig {
+                url: url::Url::from_directory_path(data).expect("the data directory as a URL"),
+                store: crate::dataset_storage::local_directory_store(),
+            },
+        )
+    }
+
+    /// The table as the process opens it again: a new catalog read from the
+    /// store, and a new provider.
+    async fn reopen(&self, ctx: &SessionContext) -> CayenneTableProvider {
+        self.provider.quiesce().await;
+        let catalog = ObjectNativeCatalog::open_with_config(
+            Arc::clone(&self.catalog),
+            ObjectStorePath::from(self.prefix.as_str()),
+            NativeCatalogConfig::default(),
+        )
+        .await
+        .expect("open the catalog");
+        Self::builder(&self.data, catalog, ctx)
+            .open(self.name)
+            .await
+            .expect("reopen the table")
+    }
+}
+
+/// The rows of ids `ids`, as a stager holds an acknowledged write's.
+fn held_write(ids: &[i64]) -> Vec<RecordBatch> {
+    let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+    vec![id_value_batch(schema(), ids, &values)]
+}
+
+/// The ids an ordered scan on a cold listing read each time a staged round
+/// was between a record's commit and its publish.
+fn ids_read(scans: &ScansBeforePublish) -> Vec<Vec<i64>> {
+    std::mem::take(&mut *scans.lock().expect("the scans' results"))
+        .into_iter()
+        .map(|(ids, _, _)| ids)
+        .collect()
+}
+
+/// A late lease renewal prevents new admission. It cannot withdraw rows
+/// that the receiver has already synced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_rows_remain_readable_while_the_writer_gate_is_suspended() {
+    const NAME: &str = "held_while_suspended";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let (_, held) = provider.ingest_log().expect("local log");
+    let held = held.rows();
+    held.hold(1, held_write(&[2, 3]));
+    let gate = provider.write_gate();
+    assert!(gate.suspend());
+    assert!(provider.ensure_writes_allowed().is_err());
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2, 3])
+    );
+    gate.set(true);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2, 3])
+    );
+}
+
+/// Rows a stager acknowledged and holds for the dataset are read beside the
+/// table's rows, each row once: before their batch commits, between its
+/// commit and its publish whether the batch holds data files or carries its
+/// rows, and after it, when the table reads them from its own state. A table
+/// opened afterwards reads the writes its dataset has not committed from the
+/// same held rows, and only those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledged_rows_are_read_once_before_and_after_their_batch_commits() {
+    const NAME: &str = "held_rows_read";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let (dir, held) = provider
+        .ingest_log()
+        .expect("a table that writes a dataset in a local directory keeps an ingest log");
+    let held = held.rows();
+    assert_eq!(
+        dir,
+        disk.data
+            .parent()
+            .expect("the dataset's folder")
+            .join("ingest-wal")
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![],
+        "precondition: the dataset has committed none of its log"
+    );
+
+    held.hold(1, held_write(&[10, 11]));
+    held.hold(2, held_write(&[12]));
+    held.hold(3, held_write(&[13]));
+    let all = rows_of([1, 10, 11, 12, 13]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        all,
+        "acknowledged rows are read before their batch commits"
+    );
+    assert_eq!(held.rows(), 4);
+
+    let files = holding(
+        stage_as(provider, &[10, 11], "a", 1).await,
+        INGEST_LOG_CHECKPOINT,
+        0,
+        1,
+    );
+    assert!(
+        files.inline.is_none() && !files.files.is_empty(),
+        "precondition: the first batch declares data files"
+    );
+    let rows = holding(
+        rows_batch(provider, &[12], "a", 2, Some(STAGED_AT)).await,
+        INGEST_LOG_CHECKPOINT,
+        1,
+        2,
+    );
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    let scans = scans_between_commit_and_publish(provider, NAME);
+
+    assert_eq!(
+        commit_encoded(provider, &files.encode())
+            .await
+            .expect("commit the batch of files"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        ids_read(&scans),
+        vec![vec![1, 10, 11, 12, 13]],
+        "between the commit of a batch of files and its publish, a scan that lists the files \
+         reads the batch's rows from them and not from the held rows as well"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        all,
+        "after the publish"
+    );
+    assert_eq!(
+        held.rows(),
+        2,
+        "the publish released the write the batch holds"
+    );
+
+    assert_eq!(
+        commit_encoded(provider, &rows.encode())
+            .await
+            .expect("commit the batch that carries its rows"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        ids_read(&scans),
+        vec![vec![1, 10, 11, 12, 13]],
+        "between the commit of a batch that carries its rows and its publish, a scan reads \
+         the rows from the held rows: the table does not read them before the publish"
+    );
+    *provider.test_staged_round_committed_hook.lock() = None;
+    assert_eq!(collect_id_value_pairs(&ctx, provider, NAME).await, all);
+    assert_eq!(held.rows(), 1);
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![(INGEST_LOG_CHECKPOINT.to_string(), 2)]
+    );
+
+    // A stager that replays its log holds again what it had acknowledged: the
+    // writes the dataset committed are not held twice.
+    held.hold(1, held_write(&[10, 11]));
+    held.hold(2, held_write(&[12]));
+    assert_eq!(held.rows(), 1);
+    let reopened = disk.reopen(&ctx).await;
+    let (_, shared) = reopened
+        .ingest_log()
+        .expect("the reopened table keeps the log");
+    assert!(
+        Arc::ptr_eq(held, shared.rows()),
+        "the tables of a dataset read the same held rows"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, NAME).await,
+        all,
+        "a table opened later reads the committed writes from its own rows and the rest from \
+         the held rows"
+    );
+}
+
+/// While a dataset's stager holds acknowledged rows, the table's statistics
+/// are not exact: a count is read from the rows, and counts the held ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_count_reads_the_acknowledged_rows_the_statistics_do_not_hold() {
+    use datafusion_common::stats::Precision;
+    const NAME: &str = "held_rows_count";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(
+        NAME,
+        &ctx,
+        Fixture::staging_every_append(VortexConfig::default()),
+    )
+    .await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1, 2], &[10, 20])).await;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the write's maintenance");
+    let count = || async {
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(provider.clone_for_write()))
+            .expect("register the table");
+        let counted = ctx
+            .sql("SELECT count(*) FROM t")
+            .await
+            .expect("plan the count")
+            .collect()
+            .await
+            .expect("run the count");
+        counted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("an Int64 column")
+            .value(0)
+    };
+    let row_count = || {
+        TableProvider::statistics(provider)
+            .expect("the table has statistics")
+            .num_rows
+    };
+    assert_eq!(
+        row_count(),
+        Precision::Exact(2),
+        "precondition: the table's row count is exact with no row held"
+    );
+    assert_eq!(count().await, 2);
+
+    let (_, held) = provider
+        .ingest_log()
+        .expect("the table keeps an ingest log");
+    let held = held.rows();
+    held.hold(1, held_write(&[10, 11, 12]));
+    assert!(
+        !matches!(row_count(), Precision::Exact(_)),
+        "the row count is not exact while rows are held: {:?}",
+        row_count()
+    );
+    assert_eq!(count().await, 5);
+
+    // Once the batch that holds them commits, the table's statistics count them.
+    let batch = holding(
+        stage_as(provider, &[10, 11, 12], "a", 1).await,
+        INGEST_LOG_CHECKPOINT,
+        0,
+        1,
+    );
+    assert_eq!(
+        commit_encoded(provider, &batch.encode())
+            .await
+            .expect("commit the batch"),
+        StagedCommit::Committed { rows: 3 }
+    );
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the commit's maintenance");
+    assert_eq!(held.rows(), 0);
+    assert_eq!(row_count(), Precision::Exact(5));
+    assert_eq!(count().await, 5);
+}
+
+/// A delete that starts while its dataset's stager holds acknowledged rows
+/// waits until the table has committed them, then runs against them too: it
+/// deletes the matching rows among them. Rows acknowledged after it started
+/// are not waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_waits_for_the_rows_acknowledged_before_it() {
+    const NAME: &str = "held_rows_delete";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1, 100], &[10, 1000])).await;
+    let (_, held) = provider
+        .ingest_log()
+        .expect("the table keeps an ingest log");
+    let held = held.rows();
+    held.hold(1, held_write(&[101, 2]));
+    let batch = holding(
+        stage_as(provider, &[101, 2], "a", 1).await,
+        INGEST_LOG_CHECKPOINT,
+        0,
+        1,
+    )
+    .encode();
+
+    let delete = tokio::spawn({
+        let provider = provider.clone_for_write();
+        async move {
+            let ctx = SessionContext::new();
+            let plan = provider
+                .delete_from(&ctx.state(), vec![col("id").gt_eq(lit_i64(100))])
+                .await
+                .expect("plan the delete");
+            let deleted = collect(plan, ctx.task_ctx())
+                .await
+                .expect("execute the delete");
+            deleted[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>()
+                .expect("a count of deleted rows")
+                .value(0)
+        }
+    });
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert_eq!(
+            collect_id_value_pairs(&ctx, provider, NAME).await,
+            rows_of([1, 2, 100, 101]),
+            "while the delete waits for the acknowledged rows to commit"
+        );
+    }
+    assert!(
+        !delete.is_finished(),
+        "precondition: the delete waits for the acknowledged rows"
+    );
+    held.hold(2, held_write(&[102]));
+    assert_eq!(
+        commit_encoded(provider, &batch)
+            .await
+            .expect("commit the acknowledged rows"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let deleted = soon("the delete finishes", delete)
+        .await
+        .expect("the delete task");
+    assert_eq!(
+        deleted, 2,
+        "the delete removes the matching row among those acknowledged before it"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2, 102]),
+        "a row acknowledged after the delete started is kept"
+    );
+}
+
+/// A retention pass applies to the rows acknowledged before it: it is put off,
+/// and deletes nothing, until they are committed, and then deletes the ones
+/// its filter matches among them. Rows acknowledged while it is put off are
+/// not waited for; the pass after their commit deletes those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_runs_once_the_rows_acknowledged_before_it_are_committed() {
+    const NAME: &str = "held_rows_retention";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    // Only this table deletes, and only when the test tells it to.
+    let mut retaining = provider.clone_for_write();
+    retaining.retention_filters = vec![col("id").gt_eq(lit_i64(100))];
+    insert_batch(provider, id_value_batch(schema(), &[1, 100], &[10, 1000])).await;
+    let (_, held) = provider
+        .ingest_log()
+        .expect("the table keeps an ingest log");
+    let held = held.rows();
+    held.hold(1, held_write(&[101, 2]));
+    let first = holding(
+        stage_as(provider, &[101, 2], "a", 1).await,
+        INGEST_LOG_CHECKPOINT,
+        0,
+        1,
+    )
+    .encode();
+
+    assert_eq!(
+        retaining
+            .apply_retention_filters()
+            .await
+            .expect("a retention pass"),
+        RetentionPass::DeferredUntilCommitted,
+        "the pass waits for the rows acknowledged before it"
+    );
+    held.hold(2, held_write(&[102]));
+    assert_eq!(
+        retaining
+            .apply_retention_filters()
+            .await
+            .expect("a retention pass"),
+        RetentionPass::DeferredUntilCommitted,
+        "the pass still waits for the rows acknowledged before it was put off"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2, 100, 101, 102]),
+        "a pass that is put off deletes nothing"
+    );
+
+    assert_eq!(
+        commit_encoded(provider, &first)
+            .await
+            .expect("commit the acknowledged rows"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        retaining
+            .apply_retention_filters()
+            .await
+            .expect("a retention pass"),
+        RetentionPass::Deleted(2),
+        "the pass deletes the matching row among those acknowledged before it"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2, 102]),
+        "a row acknowledged while the pass was put off is kept"
+    );
+
+    let second = holding(
+        stage_as(provider, &[102], "a", 2).await,
+        INGEST_LOG_CHECKPOINT,
+        1,
+        2,
+    )
+    .encode();
+    assert_eq!(
+        commit_encoded(provider, &second)
+            .await
+            .expect("commit the row acknowledged later"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        retaining
+            .apply_retention_filters()
+            .await
+            .expect("a retention pass"),
+        RetentionPass::Deleted(1),
+        "the next pass deletes the row acknowledged later"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 2]),
+    );
+}
+
+/// A table's scan reads the writes its dataset's held rows gave up from the
+/// table. When another table of the dataset released writes this table has
+/// not published, its scans are refused until it is reloaded, and never
+/// answer without those rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_is_refused_when_held_rows_were_released_past_what_the_table_published() {
+    const NAME: &str = "held_rows_released_elsewhere";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let (_, held) = provider
+        .ingest_log()
+        .expect("the table keeps an ingest log");
+    let held = held.rows();
+    held.hold(1, held_write(&[10]));
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([1, 10])
+    );
+
+    held.release_through(1);
+    let registered = SessionContext::new();
+    registered
+        .register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register the table");
+    let error = registered
+        .sql("SELECT id FROM t")
+        .await
+        .expect("plan the read")
+        .collect()
+        .await
+        .expect_err("the scan is refused");
+    assert!(
+        error.to_string().contains(
+            "an earlier write could not confirm whether it committed, so writes and queries \
+             are refused until the dataset reloads"
+        ),
+        "{error}"
+    );
+}
+
+/// The features that the heads of the catalog's logs list, read from the objects the store
+/// holds: what any build reads before it opens a dataset.
+async fn listed_head_features(disk: &OnDisk) -> Vec<String> {
+    use futures::TryStreamExt;
+    let objects: Vec<_> = disk
+        .catalog
+        .list(None)
+        .try_collect()
+        .await
+        .expect("list the catalog's objects");
+    let mut features = Vec::new();
+    for object in objects {
+        if object.location.filename() != Some("head") {
+            continue;
+        }
+        let bytes = disk
+            .catalog
+            .get(&object.location)
+            .await
+            .expect("read a head")
+            .bytes()
+            .await
+            .expect("a head's bytes");
+        let head = <object_store_occ::headlog::Head as prost::Message>::decode(bytes)
+            .expect("decode a head");
+        features.extend(head.features);
+    }
+    features.sort();
+    features
+}
+
+/// A damaged ingest log admits only batches staged by its current log owner
+/// within the verified range. A skipped record inside that range has no held
+/// rows, and a retry may use a new staged slice from the same owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_ingest_log_fences_other_stagers_and_bounds_replay() {
+    const NAME: &str = "damaged_ingest_log_staging";
+    const SPLIT: &str = "damaged_ingest_log_split_replay";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    let checkpoint = INGEST_LOG_CHECKPOINT;
+    let former = holding(
+        stage_as(provider, &[10], "former-1", 1).await,
+        checkpoint,
+        0,
+        1,
+    );
+    let other_source = holding(
+        stage_as(provider, &[20], "current-1", 1).await,
+        "other",
+        0,
+        1,
+    );
+    let beyond = holding(
+        stage_as(provider, &[30], "current-2", 1).await,
+        checkpoint,
+        0,
+        4,
+    );
+    let verified = holding(
+        stage_as(provider, &[40, 50], "current-3", 1).await,
+        checkpoint,
+        0,
+        3,
+    );
+    let held = provider
+        .held_rows()
+        .expect("local table tracks its ingest log");
+    held.rows().hold(1, held_write(&[40]));
+    held.rows().hold(3, held_write(&[50]));
+    assert_eq!(
+        held.rows().captured_through(0),
+        1,
+        "record 2 has no held rows after it was skipped"
+    );
+    held.finish_replay(Some("record 4 is damaged".into()), 3, Some("current-"));
+
+    for (batch, label) in [
+        (former, "former writer"),
+        (other_source, "unrelated checkpoint"),
+        (beyond, "past verified range"),
+    ] {
+        assert_eq!(
+            refusal(provider.commit_staged_files(batch).await),
+            "record 4 is damaged",
+            "{label} cannot commit"
+        );
+    }
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![],
+        "refusals commit no source position"
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![],
+        "refusals commit no slice"
+    );
+
+    assert_eq!(
+        provider
+            .commit_staged_files(verified)
+            .await
+            .expect("commit verified prefix"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![(checkpoint.to_string(), 3)]
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("current-3", 1)]
+    );
+    held.finish_replay(None, 0, None);
+    held.rows().release_through(3);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([40, 50]),
+        "both readable records survive the skipped position and the release"
+    );
+
+    let split = OnDisk::with_config(SPLIT, &ctx, VortexConfig::default()).await;
+    let provider = &split.provider;
+    let first = holding(
+        stage_as(provider, &[40], "current-4", 1).await,
+        checkpoint,
+        0,
+        1,
+    );
+    let last = holding(
+        stage_as(provider, &[50], "current-5", 1).await,
+        checkpoint,
+        1,
+        3,
+    );
+    let former_after = holding(
+        stage_as(provider, &[60], "former-2", 1).await,
+        checkpoint,
+        1,
+        3,
+    );
+    let beyond_after = holding(
+        stage_as(provider, &[70], "current-6", 1).await,
+        checkpoint,
+        1,
+        4,
+    );
+    let held = provider
+        .held_rows()
+        .expect("second local table tracks its ingest log");
+    held.rows().hold(1, held_write(&[40]));
+    held.rows().hold(3, held_write(&[50]));
+    held.finish_replay(Some("record 4 is damaged".into()), 3, Some("current-"));
+    assert_eq!(
+        provider
+            .commit_staged_files(first)
+            .await
+            .expect("commit first record"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![(checkpoint.to_string(), 1)]
+    );
+    held.rows().release_through(1);
+    for (batch, label) in [
+        (former_after, "former writer after checkpoint 1"),
+        (beyond_after, "past verified range after checkpoint 1"),
+    ] {
+        assert_eq!(
+            refusal(provider.commit_staged_files(batch).await),
+            "record 4 is damaged",
+            "{label} cannot commit"
+        );
+        assert_eq!(
+            checkpoints(provider).await,
+            vec![(checkpoint.to_string(), 1)],
+            "{label} cannot advance the checkpoint"
+        );
+    }
+    assert_eq!(
+        provider
+            .commit_staged_files(last)
+            .await
+            .expect("commit after skipped record"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![(checkpoint.to_string(), 3)]
+    );
+    held.finish_replay(None, 0, None);
+    held.rows().release_through(3);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, SPLIT).await,
+        rows_of([40, 50]),
+        "both batches commit their exact readable rows"
+    );
+}
+
+/// From when a stager records that the dataset's ingest log may hold writes until it records
+/// that the log holds none, the head of the dataset's log lists the feature `ingest-log`,
+/// which a build without the log refuses: across the dataset's commits and a table opened
+/// again. The dataset's rows are read the same throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_dataset_head_lists_the_ingest_log_while_it_may_hold_writes() {
+    const NAME: &str = "ingest_log_open";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    assert_eq!(
+        listed_head_features(&disk).await,
+        Vec::<String>::new(),
+        "precondition: a dataset whose log was never opened lists no feature"
+    );
+    assert!(
+        !provider.ingest_log_open().await.expect("read the head"),
+        "precondition: the dataset records no open log"
+    );
+
+    provider
+        .set_ingest_log_open(true)
+        .await
+        .expect("record the open log");
+    assert_eq!(listed_head_features(&disk).await, vec!["ingest-log"]);
+    assert!(provider.ingest_log_open().await.expect("read the head"));
+
+    // Asked again, and across a commit of the dataset's own, the head lists it once.
+    provider
+        .set_ingest_log_open(true)
+        .await
+        .expect("record the open log again");
+    insert_batch(provider, id_value_batch(schema(), &[2], &[20])).await;
+    assert_eq!(listed_head_features(&disk).await, vec!["ingest-log"]);
+
+    let dir = provider.ingest_log_place().expect("ingest log directory");
+    drop(
+        ingest_wal::Log::open(&dir, ingest_wal::Options::default(), 1, &mut |_, _| {})
+            .expect("create the empty ingest log before reopening"),
+    );
+
+    let reopened = disk.reopen(&ctx).await;
+    assert_eq!(
+        listed_head_features(&disk).await,
+        vec!["ingest-log"],
+        "a table opened again keeps what the dataset recorded"
+    );
+    let held = reopened.held_rows().expect("reopened table tracks the log");
+    let refusal = held.read_error().expect("recovery gates reads");
+    assert!(refusal.contains("has not been recovered"), "{refusal}");
+    let third = id_value_batch(schema(), &[3], &[30]);
+    let plan = MemorySourceConfig::try_new_exec(&[vec![third.clone()]], third.schema(), None)
+        .expect("plan the third batch");
+    let error = reopened
+        .insert_into(&ctx.state(), plan, InsertOp::Append)
+        .await
+        .expect_err("an unrecovered log refuses a new insert");
+    let expected_refusal = runtime_datafusion::error::unrecovered_ingest_log_message(NAME);
+    assert_eq!(
+        runtime_datafusion::error::get_spice_df_error(&error).and_then(|error| match error {
+            runtime_datafusion::error::SpiceExternalError::IngestLogUnreadable { message } => {
+                Some(message.as_str())
+            }
+            _ => None,
+        }),
+        Some(expected_refusal.as_str())
+    );
+    assert!(
+        ingest_wal::Log::snapshot_required(&dir, ingest_wal::Options::default(), 1)
+            .expect("inspect the recorded log")
+            .is_empty(),
+        "the recorded log holds no acknowledged exports"
+    );
+    held.finish_replay(None, 0, None);
+    insert_batch(&reopened, third).await;
+    assert_eq!(listed_head_features(&disk).await, vec!["ingest-log"]);
+    assert!(reopened.ingest_log_open().await.expect("read the head"));
+
+    reopened
+        .set_ingest_log_open(false)
+        .await
+        .expect("record that the log holds none");
+    assert_eq!(listed_head_features(&disk).await, Vec::<String>::new());
+    assert!(!reopened.ingest_log_open().await.expect("read the head"));
+    insert_batch(&reopened, id_value_batch(schema(), &[4], &[40])).await;
+    assert_eq!(listed_head_features(&disk).await, Vec::<String>::new());
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, NAME).await,
+        rows_of([1, 2, 3, 4])
+    );
+}
+
 /// Staged batches of a table that indexes a column for full-text search: the
 /// stager builds the runs over its batch's files, the declaration carries
 /// them, and the publisher commits them in the record that names the files.
@@ -12434,6 +13737,119 @@ mod text_runs {
             StagedCommit::Committed { rows: 3 }
         );
         assert_eq!(table.committed_runs().await, declared);
+        assert_eq!(table.matching(&ctx, "red").await, vec![1, 3]);
+        assert_eq!(table.matching(&ctx, "sky").await, vec![2]);
+    }
+
+    /// A second provider of this dataset has released rows missing from
+    /// this writer's cached file set. Search alone must trigger recovery.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_text_match_requests_reload_when_another_table_released_rows() {
+        use crate::provider::held_rows::{HeldRows, TableHeldRows};
+
+        let ctx = SessionContext::new();
+        let table = Indexed::new("indexed_released_elsewhere", &ctx).await;
+        let dir = tempfile::tempdir().expect("a unique log directory");
+        let rows = HeldRows::of(dir.path(), || table.writer.inline_cache_memory.new_empty());
+        table
+            .writer
+            .held_rows
+            .set(Some(Arc::new(TableHeldRows::new(
+                Arc::clone(&rows),
+                0,
+                None,
+            ))))
+            .expect("attach the log to the indexed fixture");
+        let staged = table.stage(&[(1, "red apple")], "s", 1).await;
+        table.commit(&staged).await.expect("commit");
+        assert_eq!(table.matching(&ctx, "red").await, vec![1]);
+
+        let _other = TableHeldRows::new(rows, 1, None);
+        let matches = table
+            .writer
+            .local_text_match("red")
+            .expect("plan the match");
+        let error = ctx
+            .read_table(matches)
+            .expect("read the matches")
+            .collect()
+            .await
+            .expect_err("refuse a view behind the released prefix");
+        assert!(error.to_string().contains(
+            "an earlier write could not confirm whether it committed, so writes and queries are refused until the dataset reloads"
+        ), "{error}");
+        assert!(table.writer.ensure_publication_outcome_known().is_err());
+    }
+
+    /// A replica's declaration carries the text runs and source position
+    /// together. A retry or a gap must never publish another run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn indexed_files_and_checkpoint_commit_together() {
+        let ctx = SessionContext::new();
+        let table = Indexed::new("indexed_checkpoint", &ctx).await;
+        let staged = table
+            .stage(&[(1, "red apple"), (2, "blue sky")], "s", 1)
+            .await;
+        let declared = declared_runs(&staged);
+        assert!(!declared.is_empty(), "the replica built runs");
+        let source = crate::provider::INGEST_LOG_CHECKPOINT;
+        let first = holding(
+            StagedBatch::decode(&staged).expect("first batch"),
+            source,
+            0,
+            7,
+        )
+        .encode();
+        assert_eq!(&first[..2], &[0x08, 3]);
+        assert_eq!(
+            table.commit(&first).await.expect("commit"),
+            StagedCommit::Committed { rows: 2 }
+        );
+        assert_eq!(
+            checkpoints(&table.writer).await,
+            vec![(source.to_owned(), 7)]
+        );
+        assert_eq!(table.committed_runs().await, declared);
+        assert_eq!(table.matching(&ctx, "red").await, vec![1]);
+        assert_eq!(
+            table.commit(&first).await.expect("retry"),
+            StagedCommit::AlreadyCommitted { position: 1 }
+        );
+        let next = table.stage(&[(3, "red rose")], "s", 2).await;
+        let second = |after| {
+            holding(
+                StagedBatch::decode(&next).expect("second batch"),
+                source,
+                after,
+                9,
+            )
+            .encode()
+        };
+        assert_eq!(
+            refusal(table.commit(&second(8)).await),
+            "its checkpoint follows position 8 of 'ingest-wal', and the dataset has committed that source through 7"
+        );
+        assert_eq!(
+            checkpoints(&table.writer).await,
+            vec![(source.to_owned(), 7)]
+        );
+        assert_eq!(table.committed_runs().await, declared);
+        assert_eq!(table.matching(&ctx, "red").await, vec![1]);
+        assert_eq!(
+            table
+                .commit(&second(7))
+                .await
+                .expect("contiguous checkpoint"),
+            StagedCommit::Committed { rows: 1 }
+        );
+        assert_eq!(
+            checkpoints(&table.writer).await,
+            vec![(source.to_owned(), 9)]
+        );
+        let mut expected = declared;
+        expected.extend(declared_runs(&next));
+        expected.sort();
+        assert_eq!(table.committed_runs().await, expected);
         assert_eq!(table.matching(&ctx, "red").await, vec![1, 3]);
         assert_eq!(table.matching(&ctx, "sky").await, vec![2]);
     }

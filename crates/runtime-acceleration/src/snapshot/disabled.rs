@@ -48,7 +48,7 @@ pub fn snapshot_settings_ignored_warning(datasets: &[&str]) -> Option<String> {
 #[must_use]
 pub fn snapshot_only_dataset_message(setting: &str) -> String {
     format!(
-        "acceleration snapshots are disabled, so `{setting}` has no data to serve. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime.state.location`, and `runtime.params.cayenne_vnext: enabled`. Cluster mode is not supported yet. See: {SNAPSHOTS_REMOVAL_DOCS}"
+        "acceleration snapshots are disabled, so `{setting}` has no data to serve. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime.state.location`, and `runtime.params.cayenne_vnext: enabled`. See: {SNAPSHOTS_REMOVAL_DOCS}"
     )
 }
 
@@ -147,7 +147,7 @@ mod tests {
         assert_eq!(
             snapshot_only_dataset_message("refresh_mode: snapshot"),
             format!(
-                "acceleration snapshots are disabled, so `refresh_mode: snapshot` has no data to serve. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime.state.location`, and `runtime.params.cayenne_vnext: enabled`. Cluster mode is not supported yet. See: {DOCS}"
+                "acceleration snapshots are disabled, so `refresh_mode: snapshot` has no data to serve. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime.state.location`, and `runtime.params.cayenne_vnext: enabled`. See: {DOCS}"
             )
         );
     }

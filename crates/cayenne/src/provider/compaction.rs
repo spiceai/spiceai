@@ -891,19 +891,20 @@ pub(crate) fn partitioned_merge_groups<K: Eq + std::hash::Hash>(
     packed
 }
 
-/// The shortest pause [`CompactionBackoff`] holds the small-file pass for after
-/// it runs out of memory, before the spread.
+/// The shortest pause [`CompactionBackoff`] holds a pass for after it runs out of
+/// memory, before the spread.
 pub(crate) const COMPACTION_FAILURE_BACKOFF_MIN: Duration = Duration::from_secs(1);
-/// The longest pause [`CompactionBackoff`] holds the small-file pass for.
+/// The longest pause [`CompactionBackoff`] holds a pass for.
 pub(crate) const COMPACTION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(600);
 
-/// Pauses a table's small-file pass after it runs out of memory (its caller records
-/// only those failures and commits; any `Err` it is given pauses). A pass that fails
-/// again each time it runs (a rewrite the memory pool cannot hold) would otherwise
-/// run after every write. A paused pass spends no file credit, so the first trigger
-/// after the pause runs it. A pass that commits ends the pause and the run of
-/// failures; one that declines (a write in flight, the compaction lock held) keeps
-/// them.
+/// Pauses one of a table's compaction passes after it runs out of memory: its
+/// small-file pass or its seq-prefix bake, each with a pause of its own (the caller
+/// records only those failures and commits; any `Err` it is given pauses). A pass
+/// that fails again each time it runs (a rewrite the memory pool cannot hold) would
+/// otherwise run after every write. A paused small-file pass spends no file credit,
+/// so the first trigger after the pause runs it. A pass that commits ends the pause
+/// and the run of failures; one that declines (a write in flight, the compaction
+/// lock held) keeps them.
 ///
 /// The first failure in a row pauses the pass for as long as it ran, and at least
 /// [`COMPACTION_FAILURE_BACKOFF_MIN`]: a failure the pass would not meet again a

@@ -200,6 +200,17 @@ impl DataFiles {
         }
     }
 
+    /// The first snapshot, in the map's order, that holds a file at `path`:
+    /// one lookup per snapshot with files, however many files they hold.
+    #[must_use]
+    pub fn first_snapshot_with(&self, path: &str) -> Option<&Arc<str>> {
+        let mut key: FileKey = (Arc::from(""), Arc::from(path));
+        self.sizes.keys().find(|snapshot| {
+            key.0 = Arc::clone(snapshot);
+            self.files.contains_key(&key)
+        })
+    }
+
     /// How many files of `snapshot` are below `size` bytes.
     #[must_use]
     pub fn files_below(&self, snapshot: &str, size: u64) -> FilesBelow {
@@ -363,6 +374,16 @@ mod tests {
                 for size in [0, 1, 1000, 1 << 20, 3 << 20, 1 << 25, u64::MAX] {
                     check(&files, other, size);
                 }
+            }
+            for path in (0..40).map(|n| format!("f{n}")) {
+                assert_eq!(
+                    files.first_snapshot_with(&path),
+                    files
+                        .keys()
+                        .find(|(_, held)| held.as_ref() == path)
+                        .map(|(of, _)| of),
+                    "step {step}: the first snapshot with {path}"
+                );
             }
             let copy = files.clone();
             assert_eq!(copy, files);

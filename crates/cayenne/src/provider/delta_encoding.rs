@@ -124,6 +124,9 @@ fn default_compressor() -> BtrBlocksCompressorBuilder {
 /// without it.
 const DATA_BLOCK_MAX_BYTES: usize = 4 << 20;
 
+// Cayenne's point reads are measured with 1 MiB dictionaries. Vortex defaults to 2 MiB.
+const DICTIONARY_MAX_BYTES: usize = 1 << 20;
+
 /// About the most uncompressed bytes a data block of a string or binary column holds,
 /// from the average size of its rows: the writer adds 8,192 rows at a time until a block
 /// has 1 MiB, then splits one over [`DATA_BLOCK_MAX_BYTES`], down to a single row.
@@ -142,6 +145,7 @@ fn write_strategy(compressor: BtrBlocksCompressorBuilder) -> WriteStrategyBuilde
     WriteStrategyBuilder::from_session(&WRITE_SESSION)
         .with_btrblocks_builder(compressor)
         .with_data_block_max_bytes(Some(DATA_BLOCK_MAX_BYTES as u64))
+        .with_dict_max_bytes(DICTIONARY_MAX_BYTES)
 }
 
 /// Build a [`BtrBlocksCompressorBuilder`] restricted to the schemes `ids` name.
@@ -226,11 +230,6 @@ static STORED_JSON_COLUMN_STRATEGY: LazyLock<Arc<dyn LayoutStrategy>> = LazyLock
         .build()
 });
 
-/// The most bytes of values one dictionary of a stored string column's first
-/// chunk may hold for [`FewValuesDictionaryProbe`] to call the column one of few
-/// values: the Vortex dictionary layout's own bound on a dictionary's values.
-const PROBE_DICTIONARY_MAX_BYTES: usize = 1 << 20;
-
 /// Decides which stored string columns the Vortex writer stores as dictionary
 /// layouts: every column whose first chunk holds at most one distinct value per
 /// [`REPEATS_PER_VALUE`] values, whatever another encoding would save.
@@ -270,7 +269,7 @@ impl FewValuesDictionaryProbe {
             return Ok(None);
         }
         let constraints = DictConstraints {
-            max_bytes: PROBE_DICTIONARY_MAX_BYTES,
+            max_bytes: DICTIONARY_MAX_BYTES,
             max_len: (chunk.len() / REPEATS_PER_VALUE).max(1),
         };
         // A constrained encoder stops at the first value past either bound, so a
@@ -1297,13 +1296,12 @@ mod tests {
             )
         }
 
-        fn compress(
+        fn encode(
             &self,
-            _compressor: &vortex_btrblocks::CascadingCompressor,
             _data: &vortex_btrblocks::ArrayAndStats,
-            _compress_ctx: vortex_btrblocks::CompressorContext,
+            _compress_ctx: &vortex_btrblocks::CompressorContext,
             _exec_ctx: &mut ExecutionCtx,
-        ) -> VortexResult<vortex::array::ArrayRef> {
+        ) -> VortexResult<vortex_btrblocks::Encoded> {
             unreachable!("a skipped scheme is never compressed with")
         }
     }
@@ -1421,6 +1419,27 @@ mod tests {
         assert_eq!(read_file(file_without_reuse, &batch).await, batch);
     }
 
+    #[tokio::test]
+    async fn a_full_write_limits_dictionary_runs_to_one_mib() {
+        // A repetitive first block selects dictionary encoding. Each distinct entry costs
+        // 112 bytes plus a 16-byte view, so 32,768 entries fill exactly four 1 MiB runs.
+        let values = arrow::array::StringArray::from_iter_values(
+            (0..8192)
+                .map(|row| row % 3)
+                .chain(0..32_768)
+                .map(|id| format!("{id:0112}")),
+        );
+        let batch = RecordBatch::try_from_iter([("ServiceName", Arc::new(values) as ArrayRef)])
+            .expect("build dictionary probe");
+        let (file, _) = write_file(
+            Some(full_strategy_builder_for(&CompressionStrategy::Btrblocks)),
+            &batch,
+        )
+        .await;
+        assert_eq!(dictionary_runs(file.clone()), 4);
+        assert_eq!(read_file(file, &batch).await, batch);
+    }
+
     /// How many dictionaries the columns of `file` are written with.
     fn dictionary_runs(file: vortex::buffer::ByteBuffer) -> usize {
         use vortex::file::OpenOptionsSessionExt;
@@ -1467,31 +1486,25 @@ mod tests {
             _compress_ctx: vortex_btrblocks::CompressorContext,
             _exec_ctx: &mut ExecutionCtx,
         ) -> vortex_compressor::scheme::CompressionEstimate {
+            // AlwaysUse competes on a sample. The recorder must win on every string block.
             vortex_compressor::scheme::CompressionEstimate::Verdict(
-                vortex_compressor::scheme::EstimateVerdict::AlwaysUse,
+                vortex_compressor::scheme::EstimateVerdict::Ratio(f64::MAX),
             )
         }
 
-        fn compress(
+        fn encode(
             &self,
-            compressor: &vortex_btrblocks::CascadingCompressor,
             data: &vortex_btrblocks::ArrayAndStats,
-            compress_ctx: vortex_btrblocks::CompressorContext,
+            compress_ctx: &vortex_btrblocks::CompressorContext,
             exec_ctx: &mut ExecutionCtx,
-        ) -> VortexResult<vortex::array::ArrayRef> {
+        ) -> VortexResult<vortex_btrblocks::Encoded> {
             if !compress_ctx.is_sample() {
                 STRING_COMPRESSIONS
                     .lock()
                     .expect("no compression panicked")
                     .push(data.array().len());
             }
-            vortex::compressor::Scheme::compress(
-                &string::FSSTScheme,
-                compressor,
-                data,
-                compress_ctx,
-                exec_ctx,
-            )
+            vortex::compressor::Scheme::encode(&string::FSSTScheme, data, compress_ctx, exec_ctx)
         }
     }
 
@@ -1537,7 +1550,7 @@ mod tests {
         like: &arrow::array::RecordBatch,
     ) -> arrow::array::RecordBatch {
         use vortex::array::stream::ArrayStreamExt;
-        use vortex::arrow::ArrowSessionExt;
+        use vortex::arrow::ExecuteArrowExt;
         use vortex::file::OpenOptionsSessionExt;
 
         let session = write_session();
@@ -1554,9 +1567,8 @@ mod tests {
             .expect("read back");
         let mut ctx = vortex::array::VortexSessionExecute::create_execution_ctx(&session);
         let target = arrow::datatypes::Field::new_struct("", like.schema().fields().clone(), false);
-        let read = session
-            .arrow()
-            .execute_arrow(read, Some(&target), &mut ctx)
+        let read = read
+            .execute_arrow(Some(&target), &mut ctx)
             .expect("to arrow");
         arrow::array::RecordBatch::from(arrow::array::AsArray::as_struct(read.as_ref()).clone())
     }

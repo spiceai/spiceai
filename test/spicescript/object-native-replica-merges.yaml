@@ -9,8 +9,9 @@ description: >
   merges the files itself. Started again, B merges and A commits the results.
   B merges for a dataset whose name needs quotes as well, and runs a bake, after
   which A drops the deletes the bake applied.
-  When B loses the location it says once that A merges the files, and C, started
-  then, merges others. The instances answer as the source does.
+  When B loses the location it says once for each dataset that A merges the
+  files, and C, started then, merges others. The instances answer as the source
+  does.
 
 sources:
   src: { kind: postgres, shared: true }
@@ -198,7 +199,7 @@ steps:
     eventually: 60s
     only: [a, b]
 
-  # B says once that it cannot merge, and A's writes go on.
+  # B says once for each dataset that it cannot merge, and A's writes go on.
   - background:
       id: churn_warn
       source-exec: { src: "INSERT INTO orders SELECT 2000000 + ${round} * 20 + i, 'W', i FROM generate_series(1, 20) AS i" }
@@ -213,8 +214,9 @@ steps:
   - stop-background: { id: churn_warn }
     only: a
   - *same_rows
-  - assert-log:
-      count: { "could not merge files for instance": 1 }
+  - &said_once
+    assert-log:
+      count: { "Dataset 'orders' \\(cayenne\\) could not merge files for instance": 1, "Dataset 'Quoted' \\(cayenne\\) could not merge files for instance": '<=1' }
     only: b
 
   # B still takes merges and loses them, and C, started now, merges others.
@@ -243,6 +245,4 @@ steps:
     only: a
   - <<: *same_rows
     only: [a, c]
-  - assert-log:
-      count: { "could not merge files for instance": 1 }
-    only: b
+  - *said_once

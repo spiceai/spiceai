@@ -45,7 +45,7 @@ use datafusion_physical_plan::{RecordBatchStream, SendableRecordBatchStream};
 use datafusion_table_providers::util::on_conflict::OnConflict;
 use hash_index::PrehashedBuildHasher;
 use parking_lot::Mutex as ParkingMutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,6 +70,76 @@ pub(crate) struct StagedInlineTombstones {
     pub(crate) abandoned: AtomicU64,
 }
 
+/// The key-delete sequences of a table's staged upserts that the deletion index does
+/// not hold yet, and whether each is known to have committed. A merge keeps its delete
+/// fence below them (#18647).
+#[derive(Default)]
+pub(crate) struct StagedKeyDeletes(ParkingMutex<BTreeMap<i64, bool>>);
+
+impl StagedKeyDeletes {
+    pub(crate) fn oldest(&self) -> Option<i64> {
+        self.0.lock().keys().next().copied()
+    }
+
+    /// The committed ones, which a load of the catalog that starts now holds.
+    pub(crate) fn committed(&self) -> Vec<i64> {
+        let held = self.0.lock();
+        held.iter()
+            .filter_map(|(sequence, committed)| committed.then_some(*sequence))
+            .collect()
+    }
+
+    /// Lets go of `loaded`, which the deletion index now holds from the catalog.
+    pub(crate) fn release_loaded(&self, loaded: &[i64]) {
+        self.0
+            .lock()
+            .retain(|sequence, _| !loaded.contains(sequence));
+    }
+
+    pub(crate) fn hold(self: &Arc<Self>, sequence: i64) -> StagedKeyDelete {
+        self.0.lock().insert(sequence, false);
+        StagedKeyDelete {
+            deletes: Arc::clone(self),
+            sequence,
+            may_have_committed: false,
+        }
+    }
+}
+
+/// One sequence in [`StagedKeyDeletes`], until this drops. One that may have committed
+/// without its publish stays until the deletes are loaded from the catalog again.
+pub(crate) struct StagedKeyDelete {
+    deletes: Arc<StagedKeyDeletes>,
+    sequence: i64,
+    may_have_committed: bool,
+}
+
+impl StagedKeyDelete {
+    /// Keeps the sequence should this drop: its catalog commit may have landed.
+    pub(crate) fn hold_until_publish(&mut self) {
+        self.may_have_committed = true;
+    }
+
+    pub(crate) fn committed(&mut self) {
+        self.may_have_committed = true;
+        if let Some(committed) = self.deletes.0.lock().get_mut(&self.sequence) {
+            *committed = true;
+        }
+    }
+
+    fn published(mut self) {
+        self.may_have_committed = false;
+    }
+}
+
+impl Drop for StagedKeyDelete {
+    fn drop(&mut self) {
+        if !self.may_have_committed {
+            self.deletes.0.lock().remove(&self.sequence);
+        }
+    }
+}
+
 /// Prepared deletion metadata and process-local visibility state for a staged upsert.
 pub struct PreparedOnConflictDeletionPublish {
     pub(crate) durable_payload: Option<PreparedOnConflictDurablePayload>,
@@ -78,6 +148,8 @@ pub struct PreparedOnConflictDeletionPublish {
     /// The counts that hold this value's inline tombstone as pending, from its
     /// staging until the publish or a rollback, which lower them.
     pub(crate) counted_in: Option<Arc<StagedInlineTombstones>>,
+    /// Holds merges' delete fences below this value's key deletes until its publish.
+    pub(crate) staged_key_delete: Option<StagedKeyDelete>,
     pub(crate) table: CayenneTableProvider,
     pub(crate) publish_as_protected_snapshot: bool,
     pub(crate) target_snapshot_id: String,
@@ -190,6 +262,20 @@ impl PreparedOnConflictDeletionPublish {
     pub fn mark_catalog_committed(&mut self) {
         self.cleanup_armed = false;
         self.pending_inline_tombstone_owned = false;
+        if let Some(staged) = &mut self.staged_key_delete {
+            staged.committed();
+        }
+    }
+
+    /// Lets merges count the key deletes as published. The caller holds the listing
+    /// fence it published them under.
+    pub(crate) fn release_staged_key_delete(&mut self) -> bool {
+        let staged = self.staged_key_delete.take();
+        let held = staged.is_some();
+        if let Some(staged) = staged {
+            staged.published();
+        }
+        held
     }
 
     /// Relinquish process-local bookkeeping without deleting physical files.
@@ -201,6 +287,9 @@ impl PreparedOnConflictDeletionPublish {
     pub fn retain_files_for_wal_recovery(&mut self) {
         self.roll_back_bookkeeping();
         self.cleanup_armed = false;
+        if let Some(staged) = &mut self.staged_key_delete {
+            staged.hold_until_publish();
+        }
     }
 
     fn roll_back_bookkeeping(&mut self) {
@@ -242,6 +331,9 @@ impl Drop for PreparedOnConflictDeletionPublish {
     fn drop(&mut self) {
         if self.cleanup_armed {
             self.roll_back_bookkeeping();
+            if self.staged_key_delete.take().is_some() {
+                self.table.pending_delete_left();
+            }
         }
         if let Some(counts) = self.counted_in.take() {
             counts.abandoned.fetch_add(1, Ordering::Release);
@@ -708,6 +800,7 @@ async fn apply_mem_tier_delete(
     table: &CayenneTableProvider,
     filters: &[Expr],
 ) -> crate::provider::Result<u64> {
+    super::finish_when_dropped::commit_may_start();
     if is_delete_all(filters) {
         table.purge_mem_tier_all().await
     } else {
@@ -822,12 +915,17 @@ impl DeletionSink for InlineAwareDeletionSink {
                 .as_ref()
                 .map_or_default(|prepared| prepared.removed_data_files().clone());
             // Held from before the commit through the publish when the delete takes
-            // data files out of the snapshot (see `lock_delete_publish`).
-            let removal_fences = if removed_files.is_empty() {
-                None
-            } else {
-                Some(self.table.lock_delete_publish().await)
-            };
+            // data files out of the snapshot (see `lock_delete_publish`). Inside a
+            // scope whose owner commits the record, the call below only adds the
+            // removal to that record; the owner takes the fences before its commit
+            // and runs this delete's publish under them (`removable_manifest`).
+            let removal_fences =
+                if removed_files.is_empty() || crate::catalog::commit_left_to_scope_owner() {
+                    None
+                } else {
+                    Some(self.table.lock_delete_publish().await)
+                };
+            super::finish_when_dropped::commit_may_start();
             // The catalog serves the rewrite from when it is applied; readers
             // keep the entries it replaces as they were until the publish.
             let awaiting_publish = self
@@ -840,6 +938,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                     Some(self.table.publication_outcome_flag()),
                 );
             }
+            crate::provider::update_exec::hold_update_for_test("before_delete_commit").await;
             let commit = self
                 .table
                 .metadata_catalog()
@@ -877,8 +976,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                     if let Some(prepared) = &mut prepared_file_delete {
                         prepared.catalog_commit_returned_error();
                     }
-                    self.table
-                        .release_replaced_inlined_entries(&awaiting_publish);
+                    awaiting_publish.release();
                     return Err(error);
                 }
             };
@@ -930,8 +1028,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                         self.table.hide_inline_rows_of_key_delete(removal);
                     }
                 }
-                self.table
-                    .release_replaced_inlined_entries(&awaiting_publish);
+                awaiting_publish.release();
                 if !inline_rewrite.is_empty() {
                     self.table.publish_inlined_rewrite(&inline_rewrite);
                 }
@@ -995,6 +1092,8 @@ pub(crate) struct BatchValidationResult {
     /// Count of reinsert-over-tombstone resurrections among the keys above; see
     /// [`OnConflictDeletions::reinserted_over_tombstone`].
     pub(crate) reinserted_over_tombstone: usize,
+    /// See [`OnConflictDeletions::superseded_in_both_lists`].
+    pub(crate) superseded_in_both_lists: usize,
 }
 
 pub(crate) struct PreparedInsertStream {
@@ -1147,9 +1246,21 @@ pub(crate) struct OnConflictDeletions {
     /// live-row delta. Counted ONCE per resurrected key even though the key is
     /// pushed to both a file and an inline list. See `apply_on_conflict_to_batch`.
     pub(crate) reinserted_over_tombstone: usize,
+    /// How many keys are in both a file and an inline list above for the one row
+    /// they replace ([`super::pk_index::RowLocation::FileOrInlined`]).
+    pub(crate) superseded_in_both_lists: usize,
 }
 
 impl OnConflictDeletions {
+    /// Whether the write supersedes no row, so applying these changes nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.delete_specs.is_empty()
+            && self.deleted_pk_i64.is_empty()
+            && self.deleted_row_keys.is_empty()
+            && self.deleted_inlined_pk_i64.is_empty()
+            && self.deleted_inlined_row_keys.is_empty()
+    }
+
     /// Total number of existing rows superseded (deleted) by this upsert across
     /// all strategies, each superseded row counted exactly ONCE. Used to net the
     /// live row count: an upsert that replaces N existing rows adds
@@ -1181,7 +1292,8 @@ impl OnConflictDeletions {
             (self.deleted_pk_i64.len() + self.deleted_row_keys.len()).saturating_sub(reinserts);
         let inline_key_deletes = (self.deleted_inlined_pk_i64.len()
             + self.deleted_inlined_row_keys.len())
-        .saturating_sub(reinserts);
+        .saturating_sub(reinserts)
+        .saturating_sub(self.superseded_in_both_lists);
         file_key_deletes + position_deletes.saturating_sub(file_key_deletes) + inline_key_deletes
     }
 }
@@ -1487,6 +1599,8 @@ pub(crate) struct ProtectedSnapshotScan<'a> {
     pub(crate) json_keys: &'a [crate::json_shred::JsonKeyColumn],
     /// The query's predicate cache view, shared with its main branch.
     pub(crate) predicate_scan: Option<&'a Arc<super::predicate_cache::PredicateCacheScan>>,
+    /// The order each protected snapshot's files are read in.
+    pub(crate) sorted_ordering: super::sorted_runs::SortedScanOrdering,
 }
 
 pub(crate) struct PreparedProtectedSnapshotUpdate {
@@ -1582,6 +1696,7 @@ pub(crate) struct OnConflictValidationStream {
     pub(crate) deleted_inlined_pk_i64: Vec<i64>,
     pub(crate) deleted_inlined_row_keys: Vec<Box<[u8]>>,
     reinserted_over_tombstone: usize,
+    superseded_in_both_lists: usize,
     post_validation: Arc<ParkingMutex<Option<PostValidationState>>>,
     /// The checkout window `existing_keys` was taken under, held for the whole
     /// (lazily consumed) stream and closed by the restore that stores the keyset
@@ -1639,6 +1754,7 @@ impl OnConflictValidationStream {
             deleted_inlined_pk_i64: Vec::new(),
             deleted_inlined_row_keys: Vec::new(),
             reinserted_over_tombstone: 0,
+            superseded_in_both_lists: 0,
             post_validation,
             pk_checkout,
             repeats_resolved_after_write: false,
@@ -1730,6 +1846,7 @@ impl OnConflictValidationStream {
             deleted_inlined_pk_i64,
             deleted_inlined_row_keys,
             reinserted_over_tombstone,
+            superseded_in_both_lists,
         } = validation_result.map_err(datafusion_common::DataFusionError::from)?;
 
         for (file_path, rows) in batch_delete_specs {
@@ -1742,6 +1859,7 @@ impl OnConflictValidationStream {
         self.deleted_inlined_row_keys
             .extend(deleted_inlined_row_keys);
         self.reinserted_over_tombstone += reinserted_over_tombstone;
+        self.superseded_in_both_lists += superseded_in_both_lists;
 
         self.incoming_keys.extend(kept_keys.digests());
         self.kept_keys.absorb(kept_keys);
@@ -1801,6 +1919,7 @@ impl OnConflictValidationStream {
                 deleted_inlined_pk_i64: std::mem::take(&mut self.deleted_inlined_pk_i64),
                 deleted_inlined_row_keys: std::mem::take(&mut self.deleted_inlined_row_keys),
                 reinserted_over_tombstone: self.reinserted_over_tombstone,
+                superseded_in_both_lists: self.superseded_in_both_lists,
             },
             validated_keys: std::mem::take(&mut self.kept_keys),
         };

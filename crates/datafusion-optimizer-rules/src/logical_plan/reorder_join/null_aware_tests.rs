@@ -209,3 +209,23 @@ async fn a_reordered_not_in_keeps_its_null_aware_semantics() {
         "the reorder turned a NOT IN into a plain anti join: {wrong:#?}"
     );
 }
+
+#[tokio::test]
+async fn explain_analyze_gets_the_join_order_of_the_query() {
+    // The rule enters each input of a `Union`, as it does for a `MaterializedCte`.
+    let side = "SELECT a.x FROM b JOIN a ON b.k = a.x JOIN c ON a.x = c.y";
+    let sql = format!("{side} UNION ALL {side}");
+    let optimized = async |with_reorder: bool, sql: &str| {
+        session(with_reorder)
+            .sql(sql)
+            .await
+            .expect("query plans")
+            .into_optimized_plan()
+            .expect("query optimizes")
+    };
+    let reordered = optimized(true, &sql).await.display_indent().to_string();
+    let from_order = optimized(false, &sql).await.display_indent().to_string();
+    assert_ne!(reordered, from_order, "the rule must move a join");
+    let analyzed = optimized(true, &format!("EXPLAIN ANALYZE {sql}")).await;
+    assert_eq!(analyzed.inputs()[0].display_indent().to_string(), reordered);
+}

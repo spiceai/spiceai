@@ -1421,6 +1421,7 @@ async fn record_contracts_warm_file(
                 recorded_statistics: None,
                 partition_values: None,
                 sketch_pending: false,
+                layout: None,
             }],
         )
         .await?;

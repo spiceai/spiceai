@@ -429,12 +429,16 @@ impl CayenneTableProvider {
     /// Takes the writer's turn to bake, with the compaction lock held alone. `false`
     /// when another instance took the bake while this one waited for its slot.
     pub(super) fn begin_own_bake(&self) -> bool {
-        if self.handed_out_merges.lock().holds_bake() && !self.deletion_index_over_memory_ceiling()
-        {
+        if self.leaves_bake_to_its_holder() {
             return false;
         }
         self.end_bake_turn();
         true
+    }
+
+    /// Whether another instance runs the bake, and this one can wait for it.
+    pub(super) fn leaves_bake_to_its_holder(&self) -> bool {
+        self.handed_out_merges.lock().holds_bake() && !self.deletion_index_over_memory_ceiling()
     }
 
     /// How long ago another instance last asked for a merge. `None` when none
@@ -494,8 +498,12 @@ impl CayenneTableProvider {
     /// The bake that is due, chosen as the writer chooses its own, but without
     /// the snapshots other merges hold.
     async fn choose_bake(&self, max_bytes: Option<u64>, can_bake: bool) -> BakeChoice {
-        // Over the ceiling the writer bakes at once.
-        if !self.bake_owed_now() || self.deletion_index_over_memory_ceiling() {
+        // Over the ceiling the writer bakes at once. A bake that ran out of memory here is
+        // paused for the merges' sake (#18570), and a claim would keep them off its inputs.
+        if !self.bake_owed_now()
+            || self.deletion_index_over_memory_ceiling()
+            || self.bake_backoff.current_pause().is_some()
+        {
             return BakeChoice::NotDue;
         }
         {
@@ -573,9 +581,10 @@ impl CayenneTableProvider {
         // Read after the claim: a merge that lost these inputs since they were
         // chosen gave them to the writer as it released its own.
         let writers_own = {
+            let paused = self.bake_backoff.current_pause().is_some();
             let writers = &self.handed_out_merges.lock().writers;
             if chosen.bake_prefix.is_some() {
-                !writers.bake.is_empty()
+                paused || !writers.bake.is_empty()
             } else {
                 writers.ids().any(|id| input_ids.contains(id))
             }
@@ -1047,6 +1056,14 @@ impl CayenneTableProvider {
             );
             return Ok(MergeCommitOutcome::AlreadyCommitted);
         };
+        // Before the lock too, which would keep other merges from committing while the
+        // settle waits for writes. It does not depend on this bake: no delete up to the
+        // cutoff is still to be published, and an inline row written later is newer.
+        if let Some(prefix_cutoff) = committing.bake_prefix {
+            let cutoff = committing.cutoff.min(prefix_cutoff);
+            Box::pin(self.settle_inline_rows(cutoff)).await;
+            self.ensure_publication_outcome_known()?;
+        }
         // Shared, as a local merge holds it: a bake or full rewrite replaces the
         // protected set as a whole. A returned bake holds it alone as well, since no
         // merge may commit between its check of the live snapshots and its prune.
@@ -1220,17 +1237,21 @@ impl CayenneTableProvider {
             .chain(std::iter::once(&merged.id))
             .cloned()
             .collect();
-        let prune = self.bake_prune(&merged_away, prefix_cutoff).await;
+        let mut prune = self
+            .bake_prune(&merged_away, prefix_cutoff, merged.cutoff)
+            .await;
+        // Settled before the commit, where they could be.
+        prune.cutoff = self.cutoff_the_inline_rows_allow(prune.cutoff).await;
         let bake = BakeOutput {
             snapshot_at_capture,
             merged_snapshot_id: &merged.id,
             input_ids: &merged.input_ids,
+            cutoff: self.key_vector_spans.lock().unsplit_cutoff(prune.cutoff),
         };
         let held = self.pk_deletion_snapshot().delete_len();
         let pruned = Box::pin(self.prune_after_bake(
             &prune,
             &bake,
-            merged.cutoff,
             merged.rows_deleted,
             self.holds_position_deletes(),
         ))
@@ -1270,7 +1291,7 @@ impl CayenneTableProvider {
         };
         let cutoff = merged.cutoff;
         if self
-            .min_pending_mem_tier_delete_sequence()
+            .oldest_unpublished_delete()
             .is_some_and(|pending| pending <= newest_input.max(cutoff))
         {
             return Ok(true);

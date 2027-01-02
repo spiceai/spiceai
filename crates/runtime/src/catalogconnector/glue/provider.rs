@@ -38,7 +38,7 @@ use data_components::RefreshableCatalogProvider;
 use data_components::catalog_filter::TableSelector;
 use datafusion::{
     catalog::{CatalogProvider, SchemaProvider, TableProvider},
-    common::Result as DFResult,
+    common::{Result as DFResult, TableReference},
 };
 use parking_lot::Mutex;
 use snafu::prelude::*;
@@ -248,11 +248,14 @@ impl GlueCatalogProvider {
         );
         let from = format!("{database}.{table}");
         let runtime = Arc::clone(&self.runtime);
-        let dataset = DatasetBuilder::try_new(from, &table)
-            .boxed()
-            .context(CreatingDatasetSnafu {
-                dataset: table.clone(),
-            })?
+        let mut builder =
+            DatasetBuilder::try_new(from, &table)
+                .boxed()
+                .context(CreatingDatasetSnafu {
+                    dataset: table.clone(),
+                })?;
+        builder.name = TableReference::full(self.catalog_name.as_str(), database, table.as_str());
+        let dataset = builder
             .with_app(Arc::clone(&self.app))
             .with_runtime(runtime)
             .build()

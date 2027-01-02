@@ -38,7 +38,9 @@ spicepod:
           cayenne_compaction_trigger_files: '2'
           cayenne_compaction_trigger_protected_snapshots: '2'
           cayenne_compaction_trigger_snapshot_age_ms: '5000'
-          cayenne_bake_deletion_index_trigger: '1'
+          # Above the 200 keys the first updates delete, below the 400 of the
+          # later ones: a bake takes the files a merge would.
+          cayenne_bake_deletion_index_trigger: '300'
 
 defaults:
   run-variants: side-by-side
@@ -68,8 +70,8 @@ steps:
     only: b
 
   # A applies inserts large enough to land in data files, and updates that
-  # add to the deletion index, so its compaction ticks commit merges and
-  # bakes. B follows each commit.
+  # add to the deletion index, so its compaction ticks commit merges, and
+  # bakes once the updates reach the bake trigger. B follows each commit.
   - background:
       id: churn
       source-exec: { src: "INSERT INTO orders SELECT 1000000 * (${round} + 1) + i, 'C', i FROM generate_series(1, 50000) AS i; UPDATE orders SET o_total = o_total + 1 WHERE o_id <= 200" }
@@ -82,6 +84,15 @@ steps:
     only: b
   - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: subset, outcome: committed }, above: 4, timeout: 120s }
     only: a
+  - stop-background: { id: churn }
+    only: a
+  - background:
+      id: churn_bakes
+      source-exec: { src: "INSERT INTO orders SELECT 500000000 + 1000000 * ${round} + i, 'C', i FROM generate_series(1, 50000) AS i; UPDATE orders SET o_total = o_total + 1 WHERE o_id <= 400" }
+      every: 1s
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: bake, outcome: committed }, above: 0, timeout: 60s }
+    only: a
   # B's compactor wakes three more times while A has passes to run: each wake
   # takes a compaction slot before it asks the table for a pass, and each step
   # waits for the count to rise above where it started.
@@ -93,7 +104,7 @@ steps:
     only: b
   - stop-background: { id: reads }
     only: b
-  - stop-background: { id: churn }
+  - stop-background: { id: churn_bakes }
     only: a
   - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
     eventually: 60s
@@ -115,7 +126,7 @@ steps:
       labels: { table: orders, kind: bake, outcome: committed }
       above: 0
       timeout: 120s
-      drive: { src: "INSERT INTO orders SELECT 900000000 + 100000 * ${round} + i, 'T', i FROM generate_series(1, 50000) AS i; UPDATE orders SET o_total = o_total + 1 WHERE o_id <= 200", every: 2s, rounds: 50 }
+      drive: { src: "INSERT INTO orders SELECT 900000000 + 100000 * ${round} + i, 'T', i FROM generate_series(1, 50000) AS i; UPDATE orders SET o_total = o_total + 1 WHERE o_id <= 400", every: 2s, rounds: 50 }
     only: b
   - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
     eventually: 60s

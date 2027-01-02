@@ -1137,6 +1137,9 @@ pub async fn run(
     // parent cancels it) or the server task ending, whichever comes first.
     let serving_ended = rt.status().shutdown_token();
 
+    // The servers answer before `load_components` has given every component a status.
+    rt.status().hold_ready_for_components();
+
     let server_thread = tokio::spawn({
         let serving_ended = serving_ended.clone();
         async move {

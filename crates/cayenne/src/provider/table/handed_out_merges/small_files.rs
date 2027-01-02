@@ -284,8 +284,9 @@ impl CayenneTableProvider {
             paths,
             total_bytes,
         };
+        // Only the full rewrite can merge these, which the writer runs alone.
         if !self.can_subset_rewrite_current_small_files(&candidate, &chosen.files) {
-            return Ok(Err(CompactionOutcome::DeclinedNoCandidates));
+            return Ok(Err(CompactionOutcome::DeclinedNotConfigured));
         }
         let Some(held) = self.hold_current_files(&candidate.paths) else {
             return Ok(Err(CompactionOutcome::DeclinedLockBusy));
@@ -436,16 +437,20 @@ impl CayenneTableProvider {
                 .compaction_backoff
                 .record::<()>(&Ok(*outcome == CompactionOutcome::Committed), started),
         }
-        track(*ended.as_ref().unwrap_or(&CompactionOutcome::Failed));
         drop(own);
-        let outcome = ended?;
-        if self.small_file_pass_follows.swap(false, Ordering::AcqRel) {
-            self.schedule_post_write_compaction();
+        if matches!(ended, Ok(CompactionOutcome::DeclinedNotConfigured)) {
+            // The pass that runs instead records how it ends.
+            return Ok(None);
         }
-        Ok(match outcome {
-            CompactionOutcome::DeclinedNotConfigured => None,
-            outcome => Some(outcome == CompactionOutcome::Committed),
-        })
+        track(*ended.as_ref().unwrap_or(&CompactionOutcome::Failed));
+        let outcome = ended?;
+        let committed = outcome == CompactionOutcome::Committed;
+        let lost = self.lost_small_file_pass.lost.swap(false, Ordering::AcqRel)
+            || outcome == CompactionOutcome::AbortedConcurrentChange;
+        if let Some(delay) = self.next_small_file_pass(committed, lost, started.elapsed()) {
+            self.schedule_lost_pass_retry(delay);
+        }
+        Ok(Some(committed))
     }
 
     async fn run_own_small_file_merge(&self) -> Result<CompactionOutcome> {
@@ -503,6 +508,7 @@ impl CayenneTableProvider {
                 picked_bytes: input.files.iter().map(|file| file.size).sum(),
                 picked_row_count: Some(rows),
                 positions_applied: rows_deleted,
+                layout: None,
                 scan_snapshot_id: &input.snapshot_id,
                 new_snapshot_id: &merge.id,
             })
@@ -699,6 +705,23 @@ impl CayenneTableProvider {
             paths: picked.names.iter().map(String::as_str).collect(),
             total_bytes: picked.bytes,
         };
+        // `FileAggregateCache::merged_states` answers for the merged file only when it is
+        // the one output and holds every row of the files it replaces.
+        let sizes: Option<Vec<(&str, u64)>> = picked
+            .names
+            .iter()
+            .zip(&shapes)
+            .map(|(name, shape)| Some((name.as_str(), u64::try_from((*shape)?.1).ok()?)))
+            .collect();
+        let merged_states = match sizes {
+            Some(sizes) if deleted == 0 && merged.outputs.len() == 1 => Some(
+                self.context
+                    .file_aggregate_cache()
+                    .merged_states(&sizes, &self.create_compaction_session_context().task_ctx())
+                    .await,
+            ),
+            _ => None,
+        };
         let committed = self
             .commit_subset_rewrite_in_place(SubsetInPlace {
                 pass_start: picked.picked_at,
@@ -712,7 +735,7 @@ impl CayenneTableProvider {
                 applied_lengths: &applied,
                 rows_deleted_by_filters: 0,
                 credits_seen: 0,
-                merged_states: None,
+                merged_states,
                 keep_outputs: ran_on == RanOn::Replica,
             })
             .await?;

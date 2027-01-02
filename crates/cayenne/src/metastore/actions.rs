@@ -75,6 +75,13 @@ pub(crate) fn add_files(
                         values: values.clone(),
                     }),
                 sketch_pending: f.sketch_pending,
+                layout: f.layout.as_ref().map(|layout| proto::FileLayout {
+                    columns: layout.columns.clone(),
+                    order: match layout.order {
+                        crate::metadata::FileOrder::Sort => proto::FileOrder::Sort,
+                        crate::metadata::FileOrder::Hilbert => proto::FileOrder::Hilbert,
+                    } as i32,
+                }),
             })
             .collect(),
         upsert,

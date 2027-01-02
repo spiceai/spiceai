@@ -71,9 +71,10 @@ limitations under the License.
 //! family, `bool_and`/`bool_or`, `approx_distinct`, `approx_median`,
 //! `approx_percentile_cont`), with no `DISTINCT`, `FILTER` or grouping sets.
 //! A plan shape — the plan and the conjuncts other than ranges — is cached
-//! only from its second run, unless its form alone says that a file's state is
-//! small (see [`ShapeKey::small`]): a run before that, and every run of a shape
-//! that stopped being cached, executes the aggregate as if it were not
+//! only from its second run, unless a write may already have prepared its
+//! counts (see [`window`]) or its state is small (see [`ShapeKey::small`]).
+//! A run before that, and every run of a shape that stopped being cached,
+//! executes the aggregate as if it were not
 //! wrapped, deciding so without reading any file, so a one-off query of any
 //! other shape costs no memory and no extra work. A small shape's first run fills its files too, but
 //! opens none to prove a range, keeps only states of at most
@@ -120,6 +121,8 @@ limitations under the License.
 //! why they are not dropped), and a table's entries are dropped with the table.
 //! A table remembers at most [`MAX_UNPROVABLE_FILES`] unprovable files over all
 //! its shapes, forgetting those of the least recently run shapes first.
+
+pub(crate) mod window;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -281,6 +284,9 @@ pub(crate) struct ShapeKey {
     /// The count of rows its states hold, if they hold one. Follows from `plan`
     /// and `residual`, so it is not compared.
     row_count: Option<RowCount>,
+    /// Execution-specific binding for the writer's counts. An otherwise
+    /// identical shape without a range has no binding.
+    pub(crate) window: Option<window::Window>,
 }
 
 /// A `count(*)` among the functions of a plan shape.
@@ -308,6 +314,7 @@ impl ShapeKey {
             hash,
             small: false,
             row_count: None,
+            window: None,
         }
     }
 
@@ -411,6 +418,9 @@ impl MergedStates {
 /// A plan shape its table tracks, as a run that consults the cache uses it.
 #[derive(Clone, Debug)]
 pub(crate) struct Tracked {
+    /// This execution's range is absent from the shape key. An unbounded
+    /// run may have installed the shape, so use this run's binding.
+    window: Option<(u64, window::Window)>,
     /// The shape the table tracks.
     pub(crate) shape: Arc<ShapeKey>,
     /// The shape's entries in the store, by an id the table gave it when it
@@ -519,6 +529,7 @@ fn file_digest(name: &str, size: u64) -> u64 {
 /// Runs per plan shape, bounded to the most recently run shapes.
 #[derive(Default)]
 struct SeenShapes {
+    windows: window::Windows,
     clock: u64,
     /// The last [`Tracked::id`] given.
     last_id: u64,
@@ -582,6 +593,10 @@ impl SeenShapes {
                 self.unprovable_files -= unprovable.len();
             }
         }
+        let window_id = key
+            .window
+            .as_ref()
+            .and_then(|window| self.windows.observe(&window.columns, &mut self.last_id));
         let entry = self.seen.entry(Arc::clone(key));
         let shape = Arc::clone(entry.key());
         let last_id = &mut self.last_id;
@@ -614,7 +629,8 @@ impl SeenShapes {
                 .or_default()
                 .push((seen.id, count.column));
         }
-        (!seen.oversized && (!first_run || shape.small)).then(|| Tracked {
+        (!seen.oversized && (!first_run || shape.small || window_id.is_some())).then(|| Tracked {
+            window: window_id.zip(key.window.clone()),
             id: seen.id,
             schema: Arc::clone(&seen.schema),
             first_run,
@@ -775,8 +791,8 @@ pub(crate) enum Lookup {
     Hit(Arc<[RecordBatch]>),
     /// The file is computed on its own; its state fills the entry.
     Fill(Arc<Fill>),
-    /// Another run is filling the entry; this run reads the file itself.
-    Busy,
+    /// The file stays in the ordinary scan, without a new fill.
+    Scan,
 }
 
 impl FileAggregateCache {
@@ -902,7 +918,7 @@ impl FileAggregateCache {
     /// The entry of the file named `name` of `size` bytes with position
     /// deletes digested to `deletions`, under `tracked`: its cached state, or
     /// for a total the sum of another shape's counts of the same rows, or a fill
-    /// the caller runs, or `Busy` when another run is filling it.
+    /// the caller runs, or `Scan` when the ordinary scan should read it.
     pub(crate) fn lookup(
         self: &Arc<Self>,
         name: &str,
@@ -922,10 +938,17 @@ impl FileAggregateCache {
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
             return Lookup::Hit(batches);
         }
+        // A new grouped query may reuse counts the writer has already
+        // produced. Keep the ordinary scan for misses until this exact
+        // query recurs, as for a grouped query without a window.
+        if tracked.first_run && !tracked.shape.small {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            return Lookup::Scan;
+        }
         let mut fills = self.fills.lock();
         if fills.contains(&key) {
             MISSES.fetch_add(1, Ordering::Relaxed);
-            return Lookup::Busy;
+            return Lookup::Scan;
         }
         // Published between the lookup above and taking the lock.
         if let Some(batches) = self.store.lock().get(&key) {
@@ -953,6 +976,16 @@ impl FileAggregateCache {
         let mut store = self.store.lock();
         if let Some(batches) = store.get(key) {
             return Some(batches);
+        }
+        if key.deletions.is_none()
+            && let Some((id, window)) = &tracked.window
+            && let Some(counts) = store.get(&EntryKey {
+                shape: *id,
+                ..key.clone()
+            })
+        {
+            drop(store);
+            return window.select(counts.first()?, &tracked.schema);
         }
         let (counts, column) = tracked.counted_by.iter().find_map(|&(shape, column)| {
             let key = EntryKey {
@@ -1381,7 +1414,7 @@ mod tests {
             .expect("a second run is tracked");
         let fill = || match cache.lookup("f.vortex", 1, None, &tracked) {
             Lookup::Fill(fill) => Some(fill),
-            Lookup::Hit(_) | Lookup::Busy => None,
+            Lookup::Hit(_) | Lookup::Scan => None,
         };
         let first = fill().expect("the file is free");
         first.record(&batch(1)[0]);

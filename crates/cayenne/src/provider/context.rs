@@ -515,9 +515,32 @@ impl CayenneContext {
         usize::try_from(self.live_actuators.target_vortex_file_size_bytes().max(0)).unwrap_or(0)
     }
 
-    /// Get the sort columns if configured.
+    /// Whether the table sorts its files by its one `cluster_by` column.
+    ///
+    /// Clustering on one column is sorting by it, ascending with NULLs last (see
+    /// `clustering::single_column_ordering`), so [`Self::sort_columns`] takes
+    /// that column as the operator's sort order: compaction writes sorted runs,
+    /// and merges them instead of sorting their rows again.
+    ///
+    /// A column name with surrounding whitespace keeps its clustering: a sort
+    /// entry drops the whitespace and so could name another column.
+    pub(crate) fn sorts_by_cluster_column(&self) -> bool {
+        matches!(self.config.cluster_by.as_slice(), [column] if column.trim() == column)
+    }
+
+    /// The columns the table's files are sorted by, if any.
     #[must_use]
     pub fn sort_columns(&self) -> &[String] {
+        if self.sorts_by_cluster_column() {
+            &self.config.cluster_by
+        } else {
+            &self.config.sort_columns
+        }
+    }
+
+    /// The configured or inferred `sort_columns`, whatever the table clusters
+    /// by: the order lookups pin the primary key's columns in.
+    pub(crate) fn key_order(&self) -> &[String] {
         &self.config.sort_columns
     }
 
@@ -530,19 +553,24 @@ impl CayenneContext {
     /// must use [`Self::sort_columns_are_authoritative`] instead.
     #[must_use]
     pub fn has_sort_columns(&self) -> bool {
-        !self.config.sort_columns.is_empty()
+        !self.sort_columns().is_empty()
     }
 
-    /// Get the explicit multi-dimensional clustering columns.
+    /// The explicit clustering columns, unless they are the table's sort order
+    /// ([`Self::sorts_by_cluster_column`]).
     #[must_use]
     pub fn cluster_by(&self) -> &[String] {
-        &self.config.cluster_by
+        if self.sorts_by_cluster_column() {
+            &[]
+        } else {
+            &self.config.cluster_by
+        }
     }
 
-    /// Whether the operator configured multi-dimensional clustering.
+    /// Whether the table clusters its files, rather than sorting them.
     #[must_use]
     pub fn has_cluster_by(&self) -> bool {
-        !self.config.cluster_by.is_empty()
+        !self.cluster_by().is_empty()
     }
 
     /// Whether [`Self::sort_columns`] is an operator statement of intent rather
@@ -554,8 +582,9 @@ impl CayenneContext {
     /// default-on adaptive layout can correct the guess.
     #[must_use]
     pub fn sort_columns_are_authoritative(&self) -> bool {
-        !self.config.sort_columns.is_empty()
-            && self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::User
+        self.sorts_by_cluster_column()
+            || (!self.config.sort_columns.is_empty()
+                && self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::User)
     }
 
     /// Whether the operator asked for a file layout: explicit `cluster_by`
@@ -571,7 +600,9 @@ impl CayenneContext {
     /// Empty when the sort order is user-configured or absent.
     #[must_use]
     pub fn inferred_sort_columns(&self) -> &[String] {
-        if self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::Inferred {
+        if !self.sorts_by_cluster_column()
+            && self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::Inferred
+        {
             &self.config.sort_columns
         } else {
             &[]

@@ -836,8 +836,8 @@ async fn a_dropped_update_waiting_for_a_change_batch_changes_nothing() {
         let waited = tokio::time::timeout(Duration::from_millis(500), &mut update).await;
         assert!(waited.is_err(), "premise: the update waits");
         assert!(
-            table.provider.write_lock_arc().try_lock_owned().is_err(),
-            "premise: it holds the write lock"
+            table.provider.write_lock_arc().try_lock_owned().is_ok(),
+            "premise: it leaves the write lock to the batch"
         );
         drop(update);
         go_on.notify_one();
@@ -893,6 +893,62 @@ async fn a_write_that_waited_for_an_abandoned_change_batch_is_refused() {
         if metastore == Metastore::Sqlite || !reopened.is_empty() {
             wrong.check(&format!("{case}, reopened"), &reopened, &keys(0..5, 1));
         }
+    }
+    wrong.none();
+}
+
+/// A bake dropped while it commits the inline entries without their deleted rows
+/// leaves the table taking writes, with each row as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bake_dropped_after_it_settled_the_inline_rows_leaves_the_table_writable() {
+    let mut wrong = Wrong::default();
+    for metastore in METASTORES {
+        let case = format!("{metastore:?}");
+        let storage = Storage::new(metastore).await;
+        let table = storage.table("t").await;
+        write(&table.provider, &keys(0..5, 1))
+            .await
+            .expect("store the rows");
+        let deleted = table
+            .provider
+            .delete_from_cdc_fast(&[datafusion_expr::col("id").in_list(vec![lit(0_i64)], false)])
+            .await
+            .expect("delete a row");
+        assert!(deleted.is_some(), "premise: a key delete");
+
+        let baking = table.provider.clone_for_write();
+        let settle = Box::pin(async move { baking.drop_hidden_inline_rows().await });
+        let resume = drop_at(&table.provider, settle, Dropped::AfterCommit).await;
+        let mut quiesced = Box::pin(table.provider.quiesce());
+        if tokio::time::timeout(Duration::from_millis(200), &mut quiesced)
+            .await
+            .is_ok()
+        {
+            wrong.0.push(format!(
+                "{case}: the close of maintenance did not wait for the bake's commit"
+            ));
+        }
+        resume.notify_one();
+        if !wrong.0.is_empty() {
+            break;
+        }
+        tokio::time::timeout(STEP_TIMEOUT, quiesced)
+            .await
+            .expect("the close ends once the commit has");
+        writes_ended(&table.provider).await;
+
+        if let Err(error) = write(&table.provider, &keys(5..10, 2)).await {
+            wrong
+                .0
+                .push(format!("{case}: the next write failed: {error}"));
+        }
+        let expected: Rows = keys(1..5, 1).into_iter().chain(keys(5..10, 2)).collect();
+        wrong.check(&case, &rows(&table.provider).await, &expected);
+        wrong.check(
+            &format!("{case}, reopened"),
+            &storage.reopened_rows(&table).await,
+            &expected,
+        );
     }
     wrong.none();
 }

@@ -3563,6 +3563,11 @@ async fn placed_grouped_fixture(name: &str, sort_columns: Vec<String>) -> (Place
     }
     delete_ids(provider, &ctx, 10, 20).await;
     delete_ids(provider, &ctx, 230, 240).await;
+    // Each write's statistics are stored in the background, as an object of their own.
+    provider
+        .drain_in_flight_maintenance()
+        .await
+        .expect("the writes' background maintenance");
     let listed = list_current(provider).await;
     assert_eq!(listed.files.len(), 8, "fixture: one file per append");
     assert_eq!(

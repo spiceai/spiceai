@@ -18,7 +18,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -235,7 +235,7 @@ async fn native_checkpoint_retains_source_ack_after_producer_cancellation() {
             Box::pin(stream::iter([Ok(envelope)]).chain(stream::pending())),
             None,
             None,
-            Arc::new(AtomicBool::new(true)),
+            Arc::new(tokio::sync::watch::Sender::new(true)),
         )
         .await
     });

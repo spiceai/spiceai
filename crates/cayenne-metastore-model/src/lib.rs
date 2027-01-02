@@ -20,7 +20,11 @@ mod definitions;
 mod explorer;
 mod floors;
 mod group_commit;
+mod held_update;
 mod index_runs;
+mod ingest_log;
+mod ingest_log_recovery;
+mod ingest_update;
 mod intent_partitioned;
 mod intent_roll_forward;
 mod mem_tier;
@@ -1655,6 +1659,30 @@ pub fn runs() -> Vec<Run> {
             failure: "I9 coverage equals serial oracle",
         },
         Run {
+            name: "delete-coverage-inline-settle",
+            family: "state-rules",
+            mode: "coverage-design-inline-settle",
+            bound: 5,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "delete-coverage-inline-settle-keeps-rows",
+            family: "state-rules",
+            mode: "coverage-design-inline-settle-keeps-rows",
+            bound: 5,
+            seed: None,
+            failure: "I9 coverage equals serial oracle",
+        },
+        Run {
+            name: "delete-coverage-inline-settle-unpublished",
+            family: "state-rules",
+            mode: "coverage-design-inline-settle-unpublished",
+            bound: 5,
+            seed: None,
+            failure: "I9 coverage equals serial oracle",
+        },
+        Run {
             name: "pk-index-checkpoint",
             family: "state-rules",
             mode: "index-design",
@@ -2399,6 +2427,302 @@ pub fn runs() -> Vec<Run> {
             failure: "only a batch staged no later than a retired slice's last batch, give or take the stamp's lag, is expired",
         },
         Run {
+            name: "ingest-log-design-2-exhaust",
+            family: "ingest-log",
+            mode: "design",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-close-pending-2-exhaust",
+            family: "ingest-log",
+            mode: "close-pending",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-update-design-1-exhaust",
+            family: "ingest-update",
+            mode: "design",
+            bound: 1,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-update-split-delete-1-exhaust",
+            family: "ingest-update",
+            mode: "split-delete",
+            bound: 1,
+            seed: None,
+            failure: "an acknowledged row survives an update and recovery",
+        },
+        Run {
+            name: "ingest-update-shared-buffer-1-exhaust",
+            family: "ingest-update",
+            mode: "shared-buffer",
+            bound: 1,
+            seed: None,
+            failure: "an acknowledged row survives an update and recovery",
+        },
+        Run {
+            name: "ingest-update-failed-abort-1-exhaust",
+            family: "ingest-update",
+            mode: "failed-abort",
+            bound: 1,
+            seed: None,
+            failure: "an acknowledged row survives an update and recovery",
+        },
+        Run {
+            name: "ingest-log-miss-live-2-exhaust",
+            family: "ingest-log",
+            mode: "miss-live",
+            bound: 2,
+            seed: None,
+            failure: "a live query covers its captured prefix exactly once",
+        },
+        Run {
+            name: "ingest-log-cursor-lock-2-exhaust",
+            family: "ingest-log",
+            mode: "cursor-lock",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-design-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-design",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-unfenced-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-unfenced",
+            bound: 2,
+            seed: None,
+            failure: "a former writer cannot commit during recovery",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-no-owner-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-no-owner",
+            bound: 2,
+            seed: None,
+            failure: "a former writer cannot commit during recovery",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-no-bound-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-no-bound",
+            bound: 2,
+            seed: None,
+            failure: "a commit cannot pass the verified log prefix",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-require-contiguous-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-require-contiguous",
+            bound: 2,
+            seed: None,
+            failure: "a verified skipped prefix can complete repair",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-omit-readable-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-omit-readable",
+            bound: 2,
+            seed: None,
+            failure: "a committed prefix keeps every verified row",
+        },
+        Run {
+            name: "ingest-log-recovery-design-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-design",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-recovery-refuse-read-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-refuse-read",
+            bound: 2,
+            seed: None,
+            failure: "an intact adopted copy can be readied",
+        },
+        Run {
+            name: "ingest-log-recovery-no-prefix-hash-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-no-prefix-hash",
+            bound: 2,
+            seed: None,
+            failure: "a changed adopted prefix cannot be readied",
+        },
+        Run {
+            name: "ingest-log-recovery-unbounded-adoption-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-unbounded-adoption",
+            bound: 2,
+            seed: None,
+            failure: "post-adoption damage cannot be discarded",
+        },
+        Run {
+            name: "ingest-log-recovery-unbound-identity-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-unbound-identity",
+            bound: 2,
+            seed: None,
+            failure: "a foreign segment cannot be readied",
+        },
+        Run {
+            name: "ingest-log-recovery-forget-release-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-forget-release",
+            bound: 2,
+            seed: None,
+            failure: "an idle roll retains released capacity",
+        },
+        Run {
+            name: "ingest-log-recovery-definite-error-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-definite-error",
+            bound: 2,
+            seed: None,
+            failure: "an ambiguous write is not reported unstored",
+        },
+        Run {
+            name: "ingest-log-recovery-no-clear-marker-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-no-clear-marker",
+            bound: 2,
+            seed: None,
+            failure: "an interrupted clear can resume",
+        },
+        Run {
+            name: "ingest-log-recovery-forget-recovered-witness-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-forget-recovered-witness",
+            bound: 2,
+            seed: None,
+            failure: "post-adoption damage after idle is reported",
+        },
+        Run {
+            name: "ingest-log-recovery-verify-released-prefix-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-verify-released-prefix",
+            bound: 2,
+            seed: None,
+            failure: "a committed copied prefix cannot block the intact suffix",
+        },
+        Run {
+            name: "ingest-log-recovery-recopy-adopted-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-recopy-adopted",
+            bound: 2,
+            seed: None,
+            failure: "an intact copied export is not discarded by a second kept copy",
+        },
+        Run {
+            name: "ingest-log-inherit-ready-2-exhaust",
+            family: "ingest-log",
+            mode: "inherit-ready",
+            bound: 2,
+            seed: None,
+            failure: "ready reads include acknowledged records",
+        },
+        Run {
+            name: "ingest-log-replay-before-claim-2-exhaust",
+            family: "ingest-log",
+            mode: "replay-before-claim",
+            bound: 2,
+            seed: None,
+            failure: "an open delivers each replay record once",
+        },
+        Run {
+            name: "ingest-log-ack-before-witness-2-exhaust",
+            family: "ingest-log",
+            mode: "ack-before-witness",
+            bound: 2,
+            seed: None,
+            failure: "acknowledgements have durable witnesses",
+        },
+        Run {
+            name: "ingest-log-ack-before-data-2-exhaust",
+            family: "ingest-log",
+            mode: "ack-before-data",
+            bound: 2,
+            seed: None,
+            failure: "acknowledgements have durable records",
+        },
+        Run {
+            name: "ingest-log-missing-tail-2-exhaust",
+            family: "ingest-log",
+            mode: "missing-tail",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-ignore-cursor-2-exhaust",
+            family: "ingest-log",
+            mode: "ignore-cursor",
+            bound: 2,
+            seed: None,
+            failure: "a missing acknowledged tail never readies",
+        },
+        Run {
+            name: "ingest-log-ack-before-cursor-2-exhaust",
+            family: "ingest-log",
+            mode: "ack-before-cursor",
+            bound: 2,
+            seed: None,
+            failure: "acknowledgements have a published cursor",
+        },
+        Run {
+            name: "ingest-log-stale-follower-2-exhaust",
+            family: "ingest-log",
+            mode: "stale-follower",
+            bound: 2,
+            seed: None,
+            failure: "ready reads include acknowledged records",
+        },
+        Run {
+            name: "ingest-log-stale-retry-2-exhaust",
+            family: "ingest-log",
+            mode: "stale-retry",
+            bound: 2,
+            seed: None,
+            failure: "checkpoint covers the exact log prefix",
+        },
+        Run {
+            name: "ingest-log-unordered-retry-2-exhaust",
+            family: "ingest-log",
+            mode: "unordered-retry",
+            bound: 2,
+            seed: None,
+            failure: "checkpoint covers the exact log prefix",
+        },
+        Run {
+            name: "ingest-log-early-ready-2-exhaust",
+            family: "ingest-log",
+            mode: "early-ready",
+            bound: 2,
+            seed: None,
+            failure: "ready reads include acknowledged records",
+        },
+        Run {
+            name: "ingest-log-early-downgrade-2-exhaust",
+            family: "ingest-log",
+            mode: "early-downgrade",
+            bound: 2,
+            seed: None,
+            failure: "downgrade requires a drained log",
+        },
+        Run {
             name: "staged-files-design-2-exhaust",
             family: "staged-files",
             mode: "design",
@@ -2589,6 +2913,63 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "unknown commit never lands after the log resumes",
+        },
+        // A keyless UPDATE's removal and addition in one record (#17673).
+        Run {
+            name: "held-update-held-exhaust",
+            family: "held-update",
+            mode: "held",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "held-update-no-publisher-admission-exhaust",
+            family: "held-update",
+            mode: "no-publisher-admission",
+            bound: 0,
+            seed: None,
+            failure: "a replacement waits for committed UPDATE publication",
+        },
+        Run {
+            name: "held-update-two-commits-exhaust",
+            family: "held-update",
+            mode: "two-commits",
+            bound: 0,
+            seed: None,
+            failure: "the head holds the rows before or after the UPDATE",
+        },
+        Run {
+            name: "held-update-no-mark-after-hand-over-exhaust",
+            family: "held-update",
+            mode: "no-mark-after-hand-over",
+            bound: 0,
+            seed: None,
+            failure: "a query served after the UPDATE answers the head",
+        },
+        Run {
+            name: "held-update-no-mark-for-holds-exhaust",
+            family: "held-update",
+            mode: "no-mark-for-holds",
+            bound: 0,
+            seed: None,
+            failure: "a query served after the UPDATE answers the head",
+        },
+        Run {
+            name: "held-update-retry-after-lost-answer-exhaust",
+            family: "held-update",
+            mode: "retry-after-lost-answer",
+            bound: 0,
+            seed: None,
+            failure: "the UPDATE applies at most once",
+        },
+        Run {
+            name: "held-update-retry-after-leaked-hold-exhaust",
+            family: "held-update",
+            mode: "retry-after-leaked-hold",
+            bound: 0,
+            seed: None,
+            failure: "an UPDATE that reports success applied once",
         },
         // A replaced snapshot kept as a delta from its successor (#17333).
         Run {
@@ -4776,6 +5157,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             | "reads"
             | "data-files"
             | "unknown-outcome"
+            | "held-update"
     ) && run.failure.is_empty()
         && *expectation == Expectation::Sometimes;
     let promotion_required = run.family == "cold-promotion"
@@ -4965,6 +5347,10 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "schema"
                 | "source-positions"
                 | "source-positions-idle"
+                | "ingest-log-design-2-exhaust"
+                | "ingest-log-close-pending-2-exhaust"
+                | "ingest-log-recovery-staged-design-2-exhaust"
+                | "ingest-log-missing-tail-2-exhaust"
                 | "retention"
                 | "replicas"
                 | "replicated-copy"
@@ -5013,8 +5399,18 @@ where
     if !complete {
         println!("INCOMPLETE checker reached time limit");
     }
+    let properties = c.model().properties();
+    if run.name == "ingest-log-recovery-staged-design-2-exhaust"
+        && !properties.iter().any(|property| {
+            property.name == "split replay commits across a skipped record"
+                && property.expectation == Expectation::Sometimes
+        })
+    {
+        good = false;
+        println!("MISSING_REQUIRED_PROPERTY split replay commits across a skipped record");
+    }
     let mut expected_found = run.failure.is_empty();
-    for p in c.model().properties() {
+    for p in properties {
         let found = discoveries.get(p.name);
         let required = required_witness(run, p.name, &p.expectation);
         if required && found.is_none() {
@@ -5211,7 +5607,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "lifecycle-composed" => v.visit(
             dataset_lifecycle::composed::Protocol::new(r.mode, r.bound),
             r,
-            None,
+            Some(dataset_lifecycle::composed::Protocol::representative),
         ),
         "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
         "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
@@ -5219,9 +5615,12 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "dataset-drop" => v.visit(dataset_drop::Protocol::new(r.mode), r, None),
         "registry-create" => v.visit(registry_create::Protocol::new(r.mode), r, None),
         "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
-        "standby" if r.mode.contains("reads") => {
-            v.visit(standby::reads::Protocol::new(r.mode), r, None)
-        }
+        "standby" if r.mode.contains("reads") => v.visit(
+            standby::reads::Protocol::new(r.mode),
+            r,
+            (r.mode == "standby-reads-boot-clock")
+                .then_some(standby::reads::Protocol::representative),
+        ),
         "schema" => v.visit(schema::Protocol::new(r.mode), r, None),
         "standby" => v.visit(standby::Protocol::new(r.mode), r, None),
         "write-units" => v.visit(write_units::Protocol::new(r.mode), r, None),
@@ -5255,12 +5654,18 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "floors" => v.visit(floors::Protocol::new(r.mode, r.bound), r, None),
         "snapshot-deltas" => v.visit(snapshot_deltas::Protocol::new(r.mode), r, None),
         "unknown-outcome" => v.visit(unknown_outcome::Protocol::new(r.mode, r.bound), r, None),
+        "held-update" => v.visit(held_update::Protocol::new(r.mode), r, None),
         "commit-joining" => v.visit(commit_joining::Protocol::new(r.mode, r.bound), r, None),
         "group-commit" => v.visit(group_commit::Protocol::new(r.mode, r.bound), r, None),
         "rewrite-statistics" => {
             v.visit(rewrite_statistics::Protocol::new(r.mode, r.bound), r, None)
         }
         "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
+        "ingest-log" if r.mode.starts_with("recovery-") => {
+            v.visit(ingest_log_recovery::Protocol::new(r.mode, r.bound), r, None)
+        }
+        "ingest-log" => v.visit(ingest_log::Protocol::new(r.mode, r.bound), r, None),
+        "ingest-update" => v.visit(ingest_update::Protocol::new(r.mode), r, None),
         "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
         "staged-stamps" => v.visit(staged_stamps::Protocol::new(r.mode, r.bound), r, None),
         "publisher-conflicts" => {
@@ -5606,7 +6011,8 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 21] = [
+    const TEXT_ONLY: [&str; 23] = [
+        "held-update",
         "action-compatibility",
         "checkpoint-packs",
         "commit-joining",
@@ -5616,6 +6022,7 @@ mod explorer_tests {
         "publisher",
         "publisher-conflicts",
         "publisher-retirement",
+        "ingest-log",
         "staged-files",
         "staged-stamps",
         "index-runs",
@@ -5726,7 +6133,10 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 48, "{:?}", render.families);
+        assert!(render.families.contains("ingest-log"));
+        assert!(render.families.contains("ingest-update"));
+        assert!(render.families.contains("held-update"));
+        assert_eq!(render.families.len(), 51, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
@@ -5836,5 +6246,159 @@ mod run_kind_tests {
             .map(|s| (*s).to_string())
             .collect();
         assert_eq!(listed, named);
+    }
+}
+
+#[cfg(test)]
+mod representative_tests {
+    use super::{Representative, dataset_lifecycle::composed, runs, standby::reads};
+    use stateright::{Expectation, Model};
+    use std::collections::hash_map::{DefaultHasher, Entry};
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::hash::{Hash, Hasher};
+
+    fn hash<T: Hash>(value: &T) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The representatives one step reaches, except `state`'s own and its own
+    /// without witness flags.
+    fn next<M>(
+        model: &M,
+        state: &M::State,
+        representative: Representative<M::State>,
+        without_witnesses: fn(&M::State) -> M::State,
+        mut reached: impl FnMut(M::State),
+    ) -> BTreeSet<u64>
+    where
+        M: Model,
+        M::State: Hash,
+    {
+        let mut actions = vec![];
+        model.actions(state, &mut actions);
+        let mut next = BTreeSet::new();
+        for action in actions {
+            if let Some(after) = model.next_state(state, action) {
+                next.insert(hash(&representative(&after)));
+                reached(after);
+            }
+        }
+        next.remove(&hash(&representative(state)));
+        next.remove(&hash(&representative(&without_witnesses(state))));
+        next
+    }
+
+    /// Visits `limit` states of the graph without the reduction, alternating
+    /// seeded picks among all pending states and among the latest, and returns
+    /// how many shared a representative with an earlier one. Asserts that:
+    /// - states with one representative have the same properties and `next`;
+    /// - dropping a state's witness flags changes neither its `next` nor an
+    ///   `always` property, and reaches no `sometimes` property.
+    fn joined<M>(
+        name: &str,
+        model: &M,
+        representative: Representative<M::State>,
+        without_witnesses: fn(&M::State) -> M::State,
+        limit: usize,
+    ) -> usize
+    where
+        M: Model,
+        M::State: Clone + std::fmt::Debug + Hash,
+    {
+        let properties = model.properties();
+        let holds = |state: &M::State| -> Vec<bool> {
+            properties
+                .iter()
+                .map(|p| (p.condition)(model, state))
+                .collect()
+        };
+        let mut pending = model.init_states();
+        let mut seen: HashSet<u64> = pending.iter().map(hash).collect();
+        let mut classes = HashMap::new();
+        let (mut visited, mut joined, mut rng) = (0, 0, 1_u64);
+        while visited < limit && !pending.is_empty() {
+            visited += 1;
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let among = if visited % 2 == 0 {
+                pending.len()
+            } else {
+                pending.len().min(1_000)
+            };
+            let back = usize::try_from(rng).unwrap_or(0) % among;
+            let state = pending.swap_remove(pending.len() - 1 - back);
+            let steps = next(model, &state, representative, without_witnesses, |after| {
+                if seen.insert(hash(&after)) {
+                    pending.push(after);
+                }
+            });
+            let held = holds(&state);
+            let cleared = without_witnesses(&state);
+            if hash(&cleared) != hash(&state) {
+                let class = hash(&representative(&state));
+                let mut cleared_steps =
+                    next(model, &cleared, representative, without_witnesses, |_| {});
+                cleared_steps.remove(&class);
+                assert_eq!(
+                    steps, cleared_steps,
+                    "{name}: a step reads a witness flag of {state:?}"
+                );
+                for ((p, held), cleared) in properties.iter().zip(&held).zip(holds(&cleared)) {
+                    assert!(
+                        *held == cleared || p.expectation == Expectation::Sometimes && *held,
+                        "{name}: '{}' needs a witness flag of {state:?}",
+                        p.name
+                    );
+                }
+            }
+            match classes.entry(hash(&representative(&state))) {
+                Entry::Vacant(entry) => {
+                    entry.insert(hash(&(held, steps)));
+                }
+                Entry::Occupied(entry) => {
+                    joined += 1;
+                    assert_eq!(
+                        *entry.get(),
+                        hash(&(held, steps)),
+                        "{name}: a state with an earlier representative behaves differently: {state:?}"
+                    );
+                }
+            }
+        }
+        joined
+    }
+
+    #[test]
+    fn standby_reads_boot_clock_representative_joins_equivalent_states() {
+        let name = "standby-reads-boot-clock";
+        let joined = joined(
+            name,
+            &reads::Protocol::new(name),
+            reads::Protocol::representative,
+            reads::State::without_witnesses,
+            500_000,
+        );
+        assert!(joined > 0, "no states joined");
+    }
+
+    #[test]
+    fn composed_representative_joins_equivalent_states() {
+        let joined: usize = runs()
+            .iter()
+            .filter(|r| r.family == "lifecycle-composed" && r.seed.is_none())
+            .map(|r| {
+                joined(
+                    r.name,
+                    &composed::Protocol::new(r.mode, r.bound),
+                    composed::Protocol::representative,
+                    composed::State::without_witnesses,
+                    5_000,
+                )
+            })
+            .sum();
+        assert!(joined > 0, "no states joined");
     }
 }

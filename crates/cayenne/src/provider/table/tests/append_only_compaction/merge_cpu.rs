@@ -27,7 +27,7 @@ use std::time::Instant;
 use telemetry::metrics_reader::MetricsReader;
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::file::OpenOptionsSessionExt;
 use vortex_session::VortexSession;
 
@@ -120,9 +120,9 @@ async fn decode(bytes: Vec<u8>) -> RecordBatch {
     let mut batches = Vec::new();
     while let Some(chunk) = stream.next().await {
         let mut ctx = session.create_execution_ctx();
-        let array = session
-            .arrow()
-            .execute_arrow(chunk.expect("log chunk"), None, &mut ctx)
+        let array = chunk
+            .expect("log chunk")
+            .execute_arrow(None, &mut ctx)
             .expect("decode logs");
         let batch = RecordBatch::from(array.as_struct().clone());
         let visible = batch
@@ -739,6 +739,7 @@ async fn merge(
             picked_bytes: bytes,
             picked_row_count: Some(group.rows),
             positions_applied: 0,
+            layout: None,
             scan_snapshot_id: source,
             new_snapshot_id: output,
         };
