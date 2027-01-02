@@ -36,7 +36,6 @@ limitations under the License.
 use super::make_refresh_task;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use arrow::array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray, StructArray};
@@ -217,7 +216,7 @@ async fn heartbeat_must_not_force_mem_tier_checkpoint_or_ack_deferred_commits() 
     .await;
 
     let commits: Arc<TokioMutex<Vec<i64>>> = Arc::new(TokioMutex::new(Vec::new()));
-    let initial_load = Arc::new(AtomicBool::new(false));
+    let initial_load = Arc::new(tokio::sync::watch::Sender::new(false));
     let refresh_completion = RefreshCompletion::new();
     // Taken before the stream runs: the waiter is level-triggered, so a ready
     // signal landing before the assertion below still resolves it.

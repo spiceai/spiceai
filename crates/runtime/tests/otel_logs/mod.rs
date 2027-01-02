@@ -1042,7 +1042,7 @@ impl UnreadableLog {
         file.sync_all().expect("sync the segment");
     }
 
-    /// What an exporter is answered with while the log's file cannot be read.
+    /// The dataset's status while the log's file cannot be read.
     fn error(&self) -> String {
         format!(
             "Failed to replay the ingest log of dataset '{TABLE}' (cayenne), so 1 acknowledged export is not readable and queries and new exports to it are refused. Cause: record 3 of '{}' failed its checksum. Restore that file from a backup. Removing it can lose acknowledged exports. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
@@ -1376,7 +1376,13 @@ async fn an_unreadable_ingest_log_file_that_is_put_right_loses_no_export()
         .await
         .expect_err("the export must be refused while the log is unreadable");
     assert_eq!(refused.code(), tonic::Code::Unavailable);
-    assert_eq!(refused.message(), log.error());
+    assert_eq!(
+        refused.message(),
+        format!(
+            "The OpenTelemetry logs export was not stored in dataset '{TABLE}'; retry the export. Cause: {}",
+            log.query_error()
+        )
+    );
     let query_error = run_query(&rt, SELECT_ALL)
         .await
         .expect_err("the log still blocks a second query");
