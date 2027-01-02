@@ -130,7 +130,7 @@ use datafusion::datasource::listing::{
 };
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::execution::context::SessionContext;
-use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -3958,6 +3958,78 @@ pub(crate) struct StagedFullTextRun {
     /// `(table-relative key, physical rows)` of each file the run covers, in
     /// the run's order.
     pub(crate) files: Vec<(String, u64)>,
+}
+
+/// Encode and upload observed full-text groups within `parallelism`, returning
+/// their results in file order. The run reservation remains held by `process`
+/// through upload.
+pub(crate) async fn admit_full_text_groups<T, F, Fut>(
+    groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>>,
+    pool: &Arc<dyn MemoryPool>,
+    parallelism: usize,
+    table: &str,
+    process: F,
+) -> Result<Vec<T>>
+where
+    F: Fn(Vec<(String, Arc<crate::full_text_index::ObservedFile>)>, MemoryReservation) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    ensure!(
+        parallelism > 0,
+        InternalSnafu {
+            table: table.to_owned(),
+            message: "Full-text run parallelism must be positive".to_owned(),
+        }
+    );
+    let total = groups.len();
+    let mut pending = groups.into_iter().enumerate().peekable();
+    let mut active = futures::stream::FuturesUnordered::new();
+    let mut completed = Vec::with_capacity(total);
+
+    while pending.peek().is_some() || !active.is_empty() {
+        while active.len() < parallelism {
+            let Some((_, group)) = pending.peek() else {
+                break;
+            };
+            let memory = match crate::full_text_index::reserve_observed(group, pool) {
+                Ok(memory) => memory,
+                Err(crate::full_text_index::FullTextError::OutOfMemory(_))
+                    if !active.is_empty() =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error.into_table_error(table)),
+            };
+            let Some((index, group)) = pending.next() else {
+                return Err(Error::Internal {
+                    table: table.to_owned(),
+                    message: "Full-text run group disappeared after admission".to_owned(),
+                });
+            };
+            let task = process(group, memory);
+            active.push(async move { (index, task.await) });
+        }
+        let Some((index, result)) = active.next().await else {
+            return Err(Error::Internal {
+                table: table.to_owned(),
+                message: "Full-text run tasks stopped before completion".to_owned(),
+            });
+        };
+        completed.push((index, result?));
+    }
+
+    ensure!(
+        completed.len() == total,
+        InternalSnafu {
+            table: table.to_owned(),
+            message: format!(
+                "Full-text run tasks completed {} of {total} groups",
+                completed.len()
+            ),
+        }
+    );
+    completed.sort_unstable_by_key(|(index, _)| *index);
+    Ok(completed.into_iter().map(|(_, result)| result).collect())
 }
 
 /// `ListingTables` (one per virtual file) and union their results for better control
@@ -15542,6 +15614,27 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
     ) -> Result<Vec<StagedFullTextRun>> {
+        let parallelism = cpu_budget::cpu_budget()
+            .cayenne_write_concurrency_ceiling()
+            .min(config.search_config().run_max_parallel.get());
+        self.stage_observed_full_text_runs_with_parallelism(
+            config,
+            write_key,
+            snapshot_id,
+            files,
+            parallelism,
+        )
+        .await
+    }
+
+    async fn stage_observed_full_text_runs_with_parallelism(
+        &self,
+        config: &Arc<crate::full_text_index::FullTextWrite>,
+        write_key: &str,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+        parallelism: usize,
+    ) -> Result<Vec<StagedFullTextRun>> {
         let table = self.table_name();
         let inputs = files
             .iter()
@@ -15612,8 +15705,8 @@ impl CayenneTableProvider {
         ))?;
         let store = self.context.runtime_env().object_store(&url)?;
         let encode_and_upload =
-            |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>| {
-                let pool = Arc::clone(&self.context.runtime_env().memory_pool);
+            |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>,
+             memory: MemoryReservation| {
                 let store = Arc::clone(&store);
                 let prefix = url.prefix().clone();
                 let table_id = self.table_id().to_owned();
@@ -15626,11 +15719,12 @@ impl CayenneTableProvider {
                     let (send, receive) = tokio::sync::oneshot::channel();
                     rayon::spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::full_text_index::encode_observed(&group, &pool)
+                            crate::full_text_index::encode_observed(&group, memory)
                         }))
                         .unwrap_or_else(|_| {
                             Err("Full-text index encoding task panicked".to_owned().into())
                         });
+                        drop(group);
                         let _ = send.send(result);
                     });
                     let (run, run_memory) = receive
@@ -15661,14 +15755,14 @@ impl CayenneTableProvider {
                     Ok::<_, Error>(StagedFullTextRun { record, files })
                 }
             };
-        let parallelism = cpu_budget::cpu_budget()
-            .cayenne_write_concurrency_ceiling()
-            .min(search_config.run_max_parallel.get());
-        let grouped: Vec<_> = futures::stream::iter(groups)
-            .map(encode_and_upload)
-            .buffered(parallelism)
-            .try_collect()
-            .await?;
+        let grouped = admit_full_text_groups(
+            groups,
+            &self.context.runtime_env().memory_pool,
+            parallelism,
+            table,
+            encode_and_upload,
+        )
+        .await?;
         records.extend(grouped);
         Ok(records)
     }
