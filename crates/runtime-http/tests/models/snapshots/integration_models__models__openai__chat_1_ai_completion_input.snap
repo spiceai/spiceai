@@ -21,7 +21,7 @@ expression: "serde_json::to_string_pretty(&task_input).expect(\"Failed to serial
       "role": "user"
     }
   ],
-  "model": "",
+  "model": "openai_model",
   "tools": [
     {
       "function": {
