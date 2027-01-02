@@ -1937,7 +1937,7 @@ fn build_workload_profile(
 /// place for a dataset that is rebuilt rather than kept. The catalog error arrives
 /// wrapped by the table-provider build, so the whole chain is searched.
 /// The error of removing a previous acceleration's files before its rows
-/// ([`CayenneAccelerator::drop_table`] for a table stored elsewhere): a failed removal
+/// (for a table stored elsewhere, or sharing its data directory): a failed removal
 /// leaves the rows in the metastore, which [`Error::PreviousAccelerationDataDirRemovalFailed`]
 /// says, where [`Error::AccelerationDataDirRemovalFailed`] says they are gone.
 fn previous_acceleration_still_recorded(
@@ -2066,6 +2066,69 @@ async fn object_store_table_prefixes(
         }
     }
     Ok(prefixes)
+}
+
+/// What tearing down a table's acceleration removes from the local filesystem.
+#[derive(Default)]
+struct Teardown {
+    dirs: Vec<String>,
+    /// Set when the data directory itself stays: `dirs` are then only the table's own, and
+    /// these are the partitioned-write journals naming its partitions, which are kept
+    /// beside the partitions of every table there. One left behind refuses the next open,
+    /// since the tables it names are gone.
+    shared: Option<Vec<PathBuf>>,
+}
+
+/// The folder a dataset named `name` keeps its files in, under its data path.
+fn data_folder_name(name: &str) -> String {
+    name.replace(['.', '/'], "_")
+}
+
+/// The paths by which a local directory can be lost: as written, since a link on the way
+/// to it can be inside what is removed, and as the filesystem resolves it. In lowercase,
+/// because a filesystem may ignore case. Empty for an object-store location.
+async fn directory_forms(path: &str) -> std::io::Result<Vec<PathBuf>> {
+    let fold = |path: PathBuf| PathBuf::from(path.to_string_lossy().to_lowercase());
+    Ok(absolute_data_dir(path)?
+        .into_iter()
+        .chain(resolved_data_dir(path).await?)
+        .map(fold)
+        .collect())
+}
+
+/// Whether removing the directory with the forms `outer` takes the one with `inner` with it.
+fn removal_reaches(outer: &[PathBuf], inner: &[PathBuf]) -> bool {
+    inner
+        .iter()
+        .any(|inner| outer.iter().any(|outer| inner.starts_with(outer)))
+}
+
+/// Whether the catalog holds a table other than `table_name` with its files in `data_dir`.
+/// Only a table whose name gives the same folder can, so only those are read: reading all
+/// of them for each recreate took most of a start with hundreds of datasets. One whose
+/// record cannot be read counts, since where its files are is not known.
+async fn holds_another_table(
+    catalog: &dyn cayenne::MetadataCatalog,
+    table_name: &str,
+    data_dir: &str,
+) -> std::result::Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let folder = data_folder_name(table_name).to_lowercase();
+    for name in catalog.list_table_names().await.boxed()? {
+        if name == table_name || data_folder_name(&name).to_lowercase() != folder {
+            continue;
+        }
+        match catalog.get_table(&name).await {
+            Ok(table) => {
+                let stored = directory_forms(&table.path).await.boxed()?;
+                if removal_reaches(&directory_forms(data_dir).await.boxed()?, &stored) {
+                    return Ok(true);
+                }
+            }
+            Err(cayenne::CatalogError::TableNotFound { .. }) => {}
+            Err(_) => return Ok(true),
+        }
+    }
+    Ok(false)
 }
 
 /// The warning an operator reads when a dataset's acceleration was recreated, and the
@@ -2692,6 +2755,139 @@ impl CayenneAccelerator {
         }
         let store = location.join("cayenne").join(OBJECT_NATIVE_STORE_DIR);
         (store.starts_with(&data_dir) && path_exists(&store).await).then_some(store)
+    }
+
+    /// What to remove when `table_name`'s acceleration is torn down: `data_dir`, or only the
+    /// table's own files in it when another table keeps files there. A data directory is
+    /// named after its dataset with `.` and `/` replaced by `_`, so `sales.orders` and
+    /// `sales_orders` share one. Read before the table is dropped, while the catalog still
+    /// names its partitions.
+    async fn teardown(
+        source: &dyn AccelerationSource,
+        catalog: &dyn cayenne::MetadataCatalog,
+        table_name: &str,
+        stored: Option<&cayenne::metadata::TableMetadata>,
+        data_dir: &str,
+    ) -> Result<Teardown, Box<dyn std::error::Error + Send + Sync>> {
+        // Decided even for a directory that is absent now: another dataset can create it
+        // before this one's removal runs.
+        if absolute_data_dir(data_dir).boxed()?.is_none() {
+            return Ok(Teardown::default());
+        }
+        if Self::configured_for_another_dataset(source, data_dir).await?
+            || holds_another_table(catalog, table_name, data_dir).await?
+        {
+            return match stored {
+                Some(stored) => Self::own_files(catalog, table_name, stored).await,
+                None => Ok(Teardown {
+                    dirs: vec![],
+                    shared: Some(vec![]),
+                }),
+            };
+        }
+        Ok(Teardown {
+            dirs: vec![data_dir.to_string()],
+            shared: None,
+        })
+    }
+
+    /// Only the table's own files: its directories, its partitions', and the journals
+    /// naming them.
+    async fn own_files(
+        catalog: &dyn cayenne::MetadataCatalog,
+        table_name: &str,
+        stored: &cayenne::metadata::TableMetadata,
+    ) -> Result<Teardown, Box<dyn std::error::Error + Send + Sync>> {
+        let dirs = object_store_table_prefixes(catalog, table_name, stored)
+            .await
+            .boxed()?;
+        let own: HashSet<&str> = dirs
+            .iter()
+            .filter_map(|dir| dir.trim_end_matches('/').rsplit('/').next())
+            .collect();
+        let journals = match absolute_data_dir(&stored.path).boxed()? {
+            Some(root) => cayenne::PartitionedWal::read_all_in(&root).await.boxed()?,
+            None => vec![],
+        };
+        let journals = journals
+            .into_iter()
+            .filter(|(journal, _)| {
+                journal
+                    .partitions
+                    .iter()
+                    .any(|partition| own.contains(partition.table_id.as_str()))
+            })
+            .map(|(_, path)| path)
+            .collect();
+        Ok(Teardown {
+            dirs,
+            shared: Some(journals),
+        })
+    }
+
+    /// Removes what [`Self::teardown`] chose. For a shared directory this goes before the
+    /// table's rows: only they say which files are its own, so a retry after a failure
+    /// here still finds them.
+    async fn remove_teardown(
+        source: &dyn AccelerationSource,
+        table_name: &str,
+        teardown: &Teardown,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Self::remove_local_data_dirs(source, table_name, &teardown.dirs).await?;
+        for journal in teardown.shared.iter().flatten() {
+            tokio::fs::remove_file(journal).await.boxed()?;
+        }
+        Ok(())
+    }
+
+    /// Whether another dataset or view of the app is configured to keep its Cayenne
+    /// files in `data_dir`, or in a directory inside it.
+    async fn configured_for_another_dataset(
+        source: &dyn AccelerationSource,
+        data_dir: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let app = source.app();
+        let accelerations = app
+            .datasets
+            .iter()
+            .map(|dataset| (&dataset.name, dataset.acceleration.as_ref()))
+            .chain(
+                app.views
+                    .iter()
+                    .map(|view| (&view.name, view.acceleration.as_ref())),
+            );
+        let own_name = source.name().to_string();
+        let data_dir = directory_forms(data_dir).await.boxed()?;
+        let default_base = spice_data_base_path();
+        let mut bases: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for (name, acceleration) in accelerations {
+            let Some(acceleration) = acceleration.filter(|acceleration| acceleration.enabled)
+            else {
+                continue;
+            };
+            if *name == own_name || TableReference::parse_str(name) == *source.name() {
+                continue;
+            }
+            let base = acceleration
+                .params
+                .as_ref()
+                .and_then(|params| params.data.get("cayenne_file_path"))
+                .map_or_else(
+                    || default_base.clone(),
+                    spicepod::param::ParamValue::as_string,
+                );
+            if !bases.contains_key(&base) {
+                let forms = directory_forms(&base).await.boxed()?;
+                bases.insert(base.clone(), forms);
+            }
+            let folder = data_folder_name(name).to_lowercase();
+            let configured: Vec<PathBuf> =
+                bases[&base].iter().map(|base| base.join(&folder)).collect();
+            if removal_reaches(&data_dir, &configured) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Removes each local directory among `dirs` that exists, through
@@ -6042,12 +6238,43 @@ impl DataAccelerator for CayenneAccelerator {
                 .await
                 .boxed()
                 .context(AccelerationInitializationFailedSnafu)?;
-            let placed = match catalog.get_table(&table_name).await {
-                Ok(stored) if data_in_state_location(catalog.as_ref(), &stored.path) => {
-                    Some(stored.path)
-                }
-                Ok(_) | Err(_) => None,
+            let (stored, unreadable) = match catalog.get_table(&table_name).await {
+                Ok(stored) => (Some(stored), None),
+                Err(cayenne::CatalogError::TableNotFound { .. }) => (None, None),
+                Err(error) => (None, Some(error)),
             };
+            let placed = stored
+                .as_ref()
+                .filter(|stored| data_in_state_location(catalog.as_ref(), &stored.path))
+                .map(|stored| stored.path.clone());
+            let mut teardown = if placed.is_none() && placement == LocationPlacement::Elsewhere {
+                let stored_here = match &stored {
+                    Some(stored) if lies_inside(&stored.path, &dir_path).await.boxed()? => {
+                        Some(stored)
+                    }
+                    _ => None,
+                };
+                Self::teardown(
+                    source,
+                    catalog.as_ref(),
+                    &table_name,
+                    stored_here,
+                    &dir_path,
+                )
+                .await?
+            } else {
+                Teardown::default()
+            };
+            if teardown.shared.is_some() {
+                // Which files are its own is not known, and dropping its rows would
+                // leave them for good.
+                if let Some(error) = unreadable {
+                    return Err(Box::new(error));
+                }
+                Self::remove_teardown(source, &table_name, &teardown)
+                    .await
+                    .map_err(previous_acceleration_still_recorded)?;
+            }
             let dropped = match catalog.drop_table(&table_name).await {
                 Err(cayenne::CatalogError::WrittenByAnotherInstance { .. }) => {
                     Err(data_accelerator_api::RecreateAwaitsWriter {
@@ -6095,11 +6322,17 @@ impl DataAccelerator for CayenneAccelerator {
                 // `snapshot_before_recreate` creates both directories, so an overlap
                 // only a symlink reveals is resolvable now even though the open-time
                 // check above had nothing to canonicalize.
-                Self::remove_acceleration_data_dir(source, &dir_path).await?;
-                tracing::warn!(
-                    "Deleted the acceleration data directory '{dir_path}' of dataset '{dataset}' (cayenne), so everything it had accelerated is gone and the dataset reloads empty. `mode: file_create` recreates the acceleration from the source on every load; set `mode: file_update` to keep the existing data across loads. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
-                    dataset = source.name(),
-                );
+                if teardown.shared.is_none() {
+                    Self::remove_acceleration_data_dir(source, &dir_path).await?;
+                    teardown.dirs = vec![dir_path.clone()];
+                }
+                if !teardown.dirs.is_empty() {
+                    tracing::warn!(
+                        "Deleted the acceleration data directory '{removed}' of dataset '{dataset}' (cayenne), so everything it had accelerated is gone and the dataset reloads empty. `mode: file_create` recreates the acceleration from the source on every load; set `mode: file_update` to keep the existing data across loads. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                        removed = teardown.dirs.join("', '"),
+                        dataset = source.name(),
+                    );
+                }
             } else if cayenne::is_object_store_path(&dir_path) {
                 let deleted = Self::remove_object_store_data(source, &dir_path).await?;
                 if deleted > 0 {
@@ -6787,7 +7020,10 @@ impl DataAccelerator for CayenneAccelerator {
         // the log names the prefixes they are under. When the configured directory
         // lies inside the stored one, removing the stored directory would remove the
         // configured one with it, so only the stored table's own directories go.
-        let mut removed_dirs = vec![dir_path.clone()];
+        let mut teardown = Teardown {
+            dirs: vec![dir_path.clone()],
+            shared: None,
+        };
         let mut left_in_place = None;
         let mut stored_elsewhere = false;
         let mut placed_folder = None;
@@ -6800,11 +7036,11 @@ impl DataAccelerator for CayenneAccelerator {
                 // In the state location: the catalog deletes the dataset's folder
                 // once no query reads it.
                 Ok(stored) if data_in_state_location(catalog.as_ref(), &stored.path) => {
-                    removed_dirs.clear();
+                    teardown = Teardown::default();
                     placed_folder = Some(placed_dataset_folder(&stored.path).to_string());
                 }
                 Ok(stored) if stored.path.starts_with("s3://") => {
-                    removed_dirs.clear();
+                    teardown = Teardown::default();
                     left_in_place = Some(
                         object_store_table_prefixes(catalog.as_ref(), table_name, &stored)
                             .await
@@ -6816,16 +7052,35 @@ impl DataAccelerator for CayenneAccelerator {
                 {
                     Self::ensure_metastore_outside_data_dir(source, &stored.path).await?;
                     Self::ensure_no_catalog_under_data_dir(source, &stored.path).await?;
-                    removed_dirs = if lies_inside(&dir_path, &stored.path).await.boxed()? {
-                        object_store_table_prefixes(catalog.as_ref(), table_name, &stored)
-                            .await
-                            .boxed()?
+                    teardown = if lies_inside(&dir_path, &stored.path).await.boxed()? {
+                        Self::own_files(catalog.as_ref(), table_name, &stored).await?
                     } else {
-                        vec![stored.path]
+                        Self::teardown(
+                            source,
+                            catalog.as_ref(),
+                            table_name,
+                            Some(&stored),
+                            &stored.path,
+                        )
+                        .await?
                     };
                     stored_elsewhere = true;
                 }
-                Ok(_) | Err(cayenne::CatalogError::TableNotFound { .. }) => {}
+                Ok(stored) => {
+                    teardown = Self::teardown(
+                        source,
+                        catalog.as_ref(),
+                        table_name,
+                        Some(&stored),
+                        &dir_path,
+                    )
+                    .await?;
+                }
+                Err(cayenne::CatalogError::TableNotFound { .. }) => {
+                    teardown =
+                        Self::teardown(source, catalog.as_ref(), table_name, None, &dir_path)
+                            .await?;
+                }
                 Err(error) => return Err(Box::new(error)),
             }
             // A table stored somewhere other than the configured location loses its files
@@ -6833,17 +7088,18 @@ impl DataAccelerator for CayenneAccelerator {
             // is stored from its rows; with the rows already dropped, it would find no
             // stored table and clear the configured location instead, which may already
             // hold data. Rows a failed drop leaves behind are dropped by that retry, which
-            // finds their files already gone.
-            if stored_elsewhere {
-                Self::remove_local_data_dirs(source, table_name, &removed_dirs)
+            // finds their files already gone. A table that shares its directory goes the same
+            // way: with its rows gone, a retry could not tell its files from the others'.
+            if stored_elsewhere || teardown.shared.is_some() {
+                Self::remove_teardown(source, table_name, &teardown)
                     .await
                     .map_err(previous_acceleration_still_recorded)?;
-                removed_dirs.clear();
+                teardown = Teardown::default();
             }
             catalog.drop_table(table_name).await.boxed()?;
         }
 
-        Self::remove_local_data_dirs(source, table_name, &removed_dirs).await?;
+        Self::remove_teardown(source, table_name, &teardown).await?;
         if let Some(prefixes) = left_in_place {
             tracing::warn!(
                 "{}",
@@ -10533,6 +10789,318 @@ mod tests {
             catalog_file.exists(),
             "the metastore must survive the refused rebuild"
         );
+    }
+
+    /// `sales.orders` and `sales_orders` keep their files in one data directory. Recreating
+    /// either one's acceleration must leave the other's files, and remove its own.
+    #[tokio::test]
+    async fn a_teardown_keeps_the_files_of_a_dataset_sharing_the_data_directory() {
+        use cayenne::{CayenneCatalog, MetadataCatalog, metadata::CreateTableOptions};
+
+        let base = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = base.path().join("metadata");
+        let data_dir = base.path().join("sales_orders");
+        std::fs::create_dir_all(&metadata_dir).expect("metastore dir");
+        let catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            metadata_dir.join("cayenne.db").display()
+        ))
+        .expect("catalog");
+        catalog.init().await.expect("init catalog");
+
+        for (mode, name, neighbor) in [
+            (Mode::FileUpdate, "sales_orders", "sales.orders"),
+            (Mode::FileUpdate, "sales.orders", "sales_orders"),
+            (Mode::FileCreate, "sales_orders", "sales.orders"),
+        ] {
+            let mut files = vec![];
+            for table_name in [name, neighbor] {
+                catalog.drop_table(table_name).await.expect("clear");
+                let table_id = catalog
+                    .create_table(CreateTableOptions {
+                        table_name: table_name.to_string(),
+                        schema: Arc::new(Schema::new(vec![Field::new(
+                            "id",
+                            DataType::Int64,
+                            false,
+                        )])),
+                        primary_key: vec![],
+                        on_conflict: None,
+                        base_path: data_dir.to_string_lossy().into_owned(),
+                        partition_column: None,
+                        vortex_config: cayenne::metadata::VortexConfig::default(),
+                    })
+                    .await
+                    .expect("create the table");
+                let file = data_dir.join(&table_id).join("data.vortex");
+                std::fs::create_dir_all(file.parent().expect("parent")).expect("table dir");
+                std::fs::write(&file, b"rows").expect("data file");
+                // As an append to its partitions that was interrupted leaves it.
+                let journal = cayenne::PartitionedWal::new(
+                    table_id.clone(),
+                    data_dir.to_string_lossy(),
+                    vec![cayenne::PartitionedWalEntry {
+                        table_id,
+                        target_snapshot_id: None,
+                        overlay: false,
+                        staging_wal_path: None,
+                    }],
+                )
+                .write_to(&data_dir)
+                .await
+                .expect("journal");
+                files.push([file, journal]);
+            }
+
+            let mut dataset = TestAccelerationSource::new(name)
+                .with_app(Arc::new(AppBuilder::new("test").build()));
+            dataset.set_acceleration(Acceleration {
+                engine: Engine::Cayenne,
+                mode,
+                params: [
+                    (
+                        "cayenne_file_path".to_string(),
+                        base.path().to_string_lossy().into_owned(),
+                    ),
+                    (
+                        "cayenne_metadata_dir".to_string(),
+                        metadata_dir.to_string_lossy().into_owned(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            });
+
+            let accelerator = CayenneAccelerator::new();
+            if mode == Mode::FileCreate {
+                accelerator.init(&dataset).await.expect("recreate");
+            } else {
+                accelerator
+                    .drop_table(name, &dataset)
+                    .await
+                    .expect("drop the table");
+            }
+
+            for file in &files[0] {
+                assert!(
+                    !file.exists(),
+                    "{mode:?}: '{name}' must lose {}",
+                    file.display()
+                );
+            }
+            for file in &files[1] {
+                assert!(
+                    file.exists(),
+                    "{mode:?}: '{neighbor}' must keep {}",
+                    file.display()
+                );
+            }
+            assert!(
+                catalog.get_table(neighbor).await.is_ok(),
+                "{mode:?}: '{neighbor}' must stay in the catalog"
+            );
+        }
+    }
+
+    /// With its record unreadable, which files in the shared directory belong to a table is
+    /// not known, so recreating it fails and drops nothing.
+    #[tokio::test]
+    async fn a_recreate_of_an_unreadable_table_sharing_its_directory_is_refused() {
+        use cayenne::{CayenneCatalog, MetadataCatalog, metadata::CreateTableOptions};
+
+        let base = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = base.path().join("metadata");
+        let catalog_file = metadata_dir.join("cayenne.db");
+        let data_dir = base.path().join("sales_orders");
+        std::fs::create_dir_all(&metadata_dir).expect("metastore dir");
+        let catalog =
+            CayenneCatalog::new(format!("sqlite://{}", catalog_file.display())).expect("catalog");
+        catalog.init().await.expect("init catalog");
+        let mut files = vec![];
+        for table_name in ["sales_orders", "sales.orders"] {
+            let table_id = catalog
+                .create_table(CreateTableOptions {
+                    table_name: table_name.to_string(),
+                    schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: data_dir.to_string_lossy().into_owned(),
+                    partition_column: None,
+                    vortex_config: cayenne::metadata::VortexConfig::default(),
+                })
+                .await
+                .expect("create the table");
+            let file = data_dir.join(&table_id).join("data.vortex");
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("table dir");
+            std::fs::write(&file, b"rows").expect("data file");
+            files.push(file);
+        }
+        drop(catalog);
+        let metastore = rusqlite::Connection::open(&catalog_file).expect("open the metastore");
+        let garbled = metastore
+            .execute(
+                "UPDATE cayenne_table SET schema_json = '!' WHERE table_name = 'sales_orders'",
+                [],
+            )
+            .expect("garble the stored schema");
+        assert_eq!(garbled, 1, "the stored table's row must be garbled");
+
+        let mut dataset = TestAccelerationSource::new("sales_orders");
+        dataset.set_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::FileCreate,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    base.path().to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    metadata_dir.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        CayenneAccelerator::new()
+            .init(&dataset)
+            .await
+            .map(|_| ())
+            .expect_err("the recreate must fail");
+
+        for file in &files {
+            assert!(file.exists(), "{} must be kept", file.display());
+        }
+        let rows: i64 = metastore
+            .query_row("SELECT count(*) FROM cayenne_table", [], |row| row.get(0))
+            .expect("count the tables");
+        assert_eq!(rows, 2, "both tables must stay in the metastore");
+    }
+
+    /// A second accelerator in the process keeps its files in a directory with a suffix
+    /// ([`CayenneAccelerator::isolate_local_dir`]), which its tables share all the same.
+    #[tokio::test]
+    async fn a_table_sharing_an_isolated_directory_is_found() {
+        use cayenne::{CayenneCatalog, MetadataCatalog, metadata::CreateTableOptions};
+
+        let base = tempfile::tempdir().expect("temp dir");
+        let catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            base.path().join("cayenne.db").display()
+        ))
+        .expect("catalog");
+        catalog.init().await.expect("init catalog");
+        let dir = |name: &str| format!("{}/{name}/", base.path().display());
+        for (table_name, folder) in [
+            ("sales.orders", "sales_orders-instance-7"),
+            ("sales.items", "sales_items"),
+        ] {
+            catalog
+                .create_table(CreateTableOptions {
+                    table_name: table_name.to_string(),
+                    schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: dir(folder),
+                    partition_column: None,
+                    vortex_config: cayenne::metadata::VortexConfig::default(),
+                })
+                .await
+                .expect("create the table");
+        }
+        for (table_name, folder, found) in [
+            ("sales_orders", "sales_orders-instance-7", true),
+            ("sales_orders", "sales_orders", false),
+            ("sales.orders", "sales_orders-instance-7", false),
+            ("sales/items", "sales_items", true),
+        ] {
+            assert_eq!(
+                holds_another_table(&catalog, table_name, &dir(folder))
+                    .await
+                    .expect("read the catalog"),
+                found,
+                "'{table_name}' in {folder}"
+            );
+        }
+    }
+
+    /// A directory is lost with the one removed when it is inside it, or when the path that
+    /// names it leads through a link inside it; a longer name beside it is not inside.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removal_reaches_what_is_inside_or_linked_from_the_directory() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let path = |relative: &str| base.path().join(relative).to_string_lossy().into_owned();
+        for dir in ["a/inner", "ab", "elsewhere"] {
+            std::fs::create_dir_all(path(dir)).expect("dir");
+        }
+        std::os::unix::fs::symlink(path("elsewhere"), path("a/link")).expect("link");
+        std::os::unix::fs::symlink(path("a"), path("alias")).expect("alias");
+        let removed = directory_forms(&path("a/")).await.expect("forms");
+        for (inner, reached) in [
+            ("a", true),
+            ("A", true),
+            ("a/inner/", true),
+            ("a/absent", true),
+            ("a/link/orders", true),
+            ("alias/inner", true),
+            ("ab", false),
+            ("elsewhere", false),
+        ] {
+            let inner_forms = directory_forms(&path(inner)).await.expect("forms");
+            assert_eq!(removal_reaches(&removed, &inner_forms), reached, "{inner}");
+        }
+        let object_store = directory_forms("s3://bucket/a").await.expect("forms");
+        assert!(!removal_reaches(&removed, &object_store));
+    }
+
+    /// A dataset configured to use the data directory keeps its files there even when the
+    /// catalog being torn down does not hold it, as when its rows are in the other
+    /// metastore. The same dataset with its acceleration off reserves nothing.
+    #[tokio::test]
+    async fn a_teardown_keeps_a_data_directory_configured_for_another_dataset() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let params: HashMap<String, String> = [
+            (
+                "cayenne_file_path".to_string(),
+                base.path().to_string_lossy().into_owned(),
+            ),
+            (
+                "cayenne_metadata_dir".to_string(),
+                base.path().join("metadata").to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        for enabled in [true, false] {
+            let mut other =
+                spicepod::component::dataset::Dataset::new("file:b.csv", "sales.orders");
+            other.acceleration = Some(spicepod::acceleration::Acceleration {
+                enabled,
+                params: Some(spicepod::param::Params::from_string_map(params.clone())),
+                ..Default::default()
+            });
+            let mut dataset = TestAccelerationSource::new("sales_orders").with_app(Arc::new(
+                AppBuilder::new("test").with_dataset(other).build(),
+            ));
+            dataset.set_acceleration(Acceleration {
+                engine: Engine::Cayenne,
+                mode: Mode::FileUpdate,
+                params: params.clone().into_iter().collect(),
+                ..Default::default()
+            });
+            let file = base.path().join("sales_orders/t/data.vortex");
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("table dir");
+            std::fs::write(&file, b"rows").expect("data file");
+
+            CayenneAccelerator::new()
+                .drop_table("sales_orders", &dataset)
+                .await
+                .expect("drop the table");
+            assert_eq!(file.exists(), enabled, "acceleration enabled: {enabled}");
+        }
     }
 
     /// A rebuild for a changed data location removes the directory the stored table
