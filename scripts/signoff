@@ -1107,9 +1107,10 @@ readonly DEFAULT_MIN_FREE_GIB=25
 readonly DISK_CRITICAL_GIB=2
 # run_checks returns this when the preflight refuses to start.
 readonly EXIT_DISK_EXHAUSTED=70
-# run_checks returns this when the branch's Makefile has no rule for a target
-# the gate invokes, so the checks could not be run at all — see
-# preflight_make_targets.
+# run_checks returns this when the branch's Makefile has no rule for any
+# target the gate invokes, so the checks could not be run at all — see
+# preflight_make_targets. A Makefile that defines some of those targets and
+# not others skips the missing ones instead of returning this.
 readonly EXIT_MAKE_TARGET_MISSING=71
 # run_checks returns this when Cargo.lock no longer describes the workspace
 # manifests, so cargo would have to rewrite it before anything could be built —
@@ -1900,8 +1901,8 @@ describe_check_failure() {
 
 # The make targets run_checks invokes on every run that gets past the
 # Rust-changes skip. Kept beside the preflight that reads it: a target added to
-# run_checks and not to this list reopens exactly the failure the preflight
-# exists to catch.
+# run_checks and not to this list would be invoked without being probed, and a
+# branch whose Makefile lacks it would then die on `No rule to make target`.
 #
 # `nextest-packages` is deliberately absent — it is the one target run_checks
 # invokes conditionally, so it lives in signoff_make_targets below.
@@ -1909,8 +1910,8 @@ readonly SIGNOFF_MAKE_TARGETS=(lint-rust nextest verify-cli)
 
 # The targets *this* invocation will actually reach.
 #
-# Requiring a target the run will not invoke refuses a branch that could have
-# completed every step selected for it. `nextest-packages` runs only inside
+# Probing a target the run will not invoke would skip-and-warn about a step
+# that was never going to run. `nextest-packages` runs only inside
 # run_targeted_tests, which this invocation reaches only when targeted work is
 # enabled — and remote sign-off disables it by default
 # (SIGNOFF_SKIP_TARGETED_{LINT,TESTS} in .github/workflows/signoff.yml), so on
@@ -1965,24 +1966,56 @@ make_target_exists() {
   return 0
 }
 
-# Stop before the Rust checks when this branch's Makefile has no rule for a
-# target *this invocation* will invoke — see signoff_make_targets for why the
-# set is not fixed.
+# The branch (or, on a detached checkout, the commit) this run is evaluating.
+# Skip messages name it so an operator can tell which tree lacked the target.
+signoff_checkout_branch() {
+  local branch
+  branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  if [[ -n "$branch" && "$branch" != "HEAD" ]]; then
+    printf '%s\n' "$branch"
+    return 0
+  fi
+  branch=$(git rev-parse --short=12 HEAD 2>/dev/null || true)
+  if [[ -n "$branch" ]]; then
+    printf '%s\n' "$branch"
+    return 0
+  fi
+  printf 'this checkout\n'
+}
+
+# Announce that TARGET is not defined in this checkout's Makefile. Never silent:
+# the log, the Actions annotation, and the job summary all name the target and
+# the branch. Remaining targets still run.
+announce_skipped_make_target() {
+  local target="$1"
+  local branch
+  branch=$(signoff_checkout_branch)
+  info "Skipping make target '${target}' on branch '${branch}': this checkout's Makefile has no rule for it. Remaining gate targets still run."
+  if is_remote_run || in_actions; then
+    echo "::warning title=Sign-off skipped a missing Makefile target::Skipping make target '${target}' on branch '${branch}': this checkout's Makefile has no rule for it. Remaining gate targets still run."
+  fi
+  append_step_summary "### Sign-off skipped a Makefile target"$'\n'"Branch \`${branch}\`: skipped \`make ${target}\` because this checkout's \`Makefile\` has no rule for it. Remaining gate targets still run."$'\n'
+}
+
+# Probe the targets *this invocation* will invoke — see signoff_make_targets
+# for why the set is not fixed.
 #
-# `make lint-rust`/`nextest`/`verify-cli` run out of the *branch's* Makefile, so
-# a branch based before a target was added builds the entire workspace and then
-# dies on the last line — every test green, then `No rule to make target
-# 'verify-cli'` and a `signoff=failure` that reddens Attestation (#12813). That
-# cost a full pool slot, ~2.6h, to learn something a probe answers in
-# milliseconds before anything is compiled.
+# `make lint-rust`/`nextest`/`verify-cli` run out of the *branch's* Makefile.
+# Trunk's sign-off script is what remote sign-off runs, so an older release
+# branch can lack a target trunk added later (`verify-cli` on `release/1.11`).
+# Invoking that missing rule after a full build is the #12813 failure; refusing
+# the whole run is what blocked sign-off of those release PRs. Skip each
+# missing target with a visible warning, and still run every target the
+# Makefile does define. A defined target that fails still fails the gate.
 #
-# Fatal on local runs too, unlike the disk floor: a missing target is not a
-# threshold someone may reasonably run under, it is a step that is certain to
-# fail. Saying so now, naming the remedy, is strictly better than saying it
-# after the build.
+# Fatal only when the Makefile defines none of lint-rust, nextest, or
+# verify-cli: those are the gate. `nextest-packages` is a fail-fast precheck
+# and does not evaluate the branch on its own — a Makefile that defines only
+# that target would otherwise skip every gate step and attest success.
 preflight_make_targets() {
   local target targets
   local -a missing=()
+  local gate_present=0
 
   # A here-string, not process substitution: `<(…)` needs /dev/fd, which some
   # sandboxes (Amber boxes) do not have. Like the process substitution before
@@ -1990,11 +2023,24 @@ preflight_make_targets() {
   targets=$(signoff_make_targets || true)
   while IFS= read -r target; do
     [[ -n "$target" ]] || continue
-    make_target_exists "$target" || missing+=("$target")
+    if make_target_exists "$target"; then
+      case "$target" in
+        lint-rust|nextest|verify-cli) gate_present=1 ;;
+      esac
+    else
+      missing+=("$target")
+    fi
   done <<<"$targets"
 
   if (( ${#missing[@]} == 0 )); then
     debug "every sign-off make target resolves in this branch's Makefile"
+    return 0
+  fi
+
+  if (( gate_present )); then
+    for target in "${missing[@]}"; do
+      announce_skipped_make_target "$target"
+    done
     return 0
   fi
 
@@ -2276,6 +2322,11 @@ run_targeted_tests() {
   # (runtime + testoperator) would fail the run outright.
   features=$(features_for_packages "$features" "$test_packages")
 
+  if ! make_target_exists nextest-packages; then
+    info "Skipping targeted unit tests: this checkout's Makefile has no rule for nextest-packages."
+    return 0
+  fi
+
   info "Targeted unit tests for changed packages: ${test_packages}"
   info "  (make nextest-packages PACKAGES=\"${test_packages}\")"
   append_step_summary "### Targeted unit tests"$'\n'"Packages: \`${test_packages}\`"$'\n'
@@ -2291,7 +2342,8 @@ run_targeted_tests() {
 #
 # Fail-fast order:
 #   0. Skip all Rust work when the branch has no Rust-affecting files vs the base branch
-#   0b. Refuse a branch whose Makefile has no rule for a target the gate invokes
+#   0b. Skip a gate target this branch's Makefile does not define, and refuse
+#      only when it defines none of them
 #   1. Targeted lint on packages touched by the branch (fast feedback)
 #   2. Targeted unit tests for those packages (fast feedback)
 #   3. Full workspace lint (the real gate)
@@ -2377,8 +2429,10 @@ run_checks() {
     # FEATURES is set explicitly so a user-exported value cannot reintroduce a
     # workspace-only set. Explicit `|| return` so failures short-circuit even
     # when the caller has temporarily disabled `set -e` (see cmd_signoff).
-    run_make_step lint-rust PACKAGES="$packages" FEATURES="$features" || return $?
-    info "Targeted pre-lint passed."
+    if make_target_exists lint-rust; then
+      run_make_step lint-rust PACKAGES="$packages" FEATURES="$features" || return $?
+      info "Targeted pre-lint passed."
+    fi
     run_targeted_tests "$packages" "$features" || return $?
     info "Running full workspace lint…"
   else
@@ -2386,10 +2440,12 @@ run_checks() {
     append_step_summary "### Targeted pre-lint"$'\n'"Skipped (no changed workspace packages, or unavailable base/diff)."$'\n'
   fi
 
-  info "Running Rust lint (make lint-rust)…"
-  # Clear PACKAGES/FEATURES so a user-exported env cannot scope or re-feature
-  # the full gate; empty values leave the Makefile on its workspace defaults.
-  run_make_step lint-rust PACKAGES= FEATURES= || return $?
+  if make_target_exists lint-rust; then
+    info "Running Rust lint (make lint-rust)…"
+    # Clear PACKAGES/FEATURES so a user-exported env cannot scope or re-feature
+    # the full gate; empty values leave the Makefile on its workspace defaults.
+    run_make_step lint-rust PACKAGES= FEATURES= || return $?
+  fi
 
   # No separate CLI build: `nextest`'s build already emits the `spice`
   # binary, because cargo builds a package's bins alongside that package's
@@ -2401,12 +2457,21 @@ run_checks() {
   # release profile for real (`build_linux` and `build_macos`), so release-only
   # breakage — and the `-p spice` resolution this no longer exercises — is still
   # caught before trunk.
-  info "Running unit tests and verifying the CLI (make nextest verify-cli)…"
-  # Lighter Cayenne fuzz/race depth for the PR gate (see
-  # crates/cayenne/tests/mutation_property_test.rs and common::env_scale); both
-  # knobs default to 1.0 (full depth) when unset, so this only affects this gate.
-  CAYENNE_PROPTEST_SCALE=0.25 CAYENNE_PROPTEST_OPS_SCALE=0.25 \
-    run_make_step nextest verify-cli || return $?
+  local -a unit_targets=()
+  if make_target_exists nextest; then
+    unit_targets+=(nextest)
+  fi
+  if make_target_exists verify-cli; then
+    unit_targets+=(verify-cli)
+  fi
+  if (( ${#unit_targets[@]} > 0 )); then
+    info "Running unit tests and verifying the CLI (make ${unit_targets[*]})…"
+    # Lighter Cayenne fuzz/race depth for the PR gate (see
+    # crates/cayenne/tests/mutation_property_test.rs and common::env_scale); both
+    # knobs default to 1.0 (full depth) when unset, so this only affects this gate.
+    CAYENNE_PROPTEST_SCALE=0.25 CAYENNE_PROPTEST_OPS_SCALE=0.25 \
+      run_make_step "${unit_targets[@]}" || return $?
+  fi
 
   # The other half of the preflight: it fails open on a cargo error it cannot
   # read, and the make steps above run cargo unlocked, so this is what stops a
@@ -3575,9 +3640,8 @@ Checks (when verify is on):
      rust-toolchain*, .cargo/*, clippy/rustfmt/nextest/layers config, the lint
      guards, the root Makefile) → skip Rust lint/build/tests (still posts
      status)
-  0b. Refuse the run when this branch's Makefile has no rule for a target the
-     gate invokes — a branch based before the target was added would otherwise
-     build for hours and then die on it
+  0b. Skip a gate target this branch's Makefile does not define, naming the
+     target and the branch; refuse only when the Makefile defines none of them
   1. Targeted lint of crates touched by this branch vs its base
      (make lint-rust PACKAGES="…") — fail-fast feedback
   2. Targeted unit tests for those crates (make nextest-packages PACKAGES="…")

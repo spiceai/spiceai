@@ -404,13 +404,16 @@ inherits = "dev"
                          r"^Signed off by audit — lint\+test passed in \d+s$")
         self.assertTrue((self.root / "target/probe").exists(), result.stdout)
 
-    def test_missing_target_on_a_release_base_names_the_backport(self):
-        # The gate's targets come from trunk's sign-off script: merging a release
-        # branch that lacks one does not bring it in.
-        self.pull_request_into("release/1.0")
+    def drop_verify_cli(self):
         self.write("Makefile", (self.root / "Makefile").read_text()
                    .replace(".PHONY: lint-rust nextest verify-cli\n", ".PHONY: lint-rust nextest\n")
                    .replace("verify-cli:\n\t@echo fixture verification completed\n", ""))
+
+    def test_missing_target_on_a_release_base_is_skipped(self):
+        # The gate's targets come from trunk's sign-off script. A release branch
+        # that lacks one still has to run the targets its Makefile defines.
+        self.pull_request_into("release/1.0")
+        self.drop_verify_cli()
         self.write("crates/probe/src/lib.rs", "#[test] fn right_rows() { assert_eq!(1, 1); }\n")
         self.commit()
         head = self.run_ok("git", "rev-parse", "HEAD")
@@ -419,17 +422,22 @@ inherits = "dev"
             "base": {"ref": "release/1.0", "repo": {"full_name": "audit/fixture"}},
         }]))
         result = self.signoff()
-        self.assert_rejected(result)
-        self.assertIn("This branch's Makefile has no rule for: verify-cli", result.stdout)
-        self.assertIn("Merge release/1.0 into the branch to pick the target up, or, if release/1.0 lacks it "
-                      "too, backport it there from trunk first, then sign off again.", result.stdout)
-        self.assertIn("merge release/1.0 in, or backport the target to it from trunk and sign off again",
-                      result.stdout)
-        # The status names the merge alone; the backport clause does not fit its
-        # 140 characters with the longest login.
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Skipping make target 'verify-cli'", result.stdout)
+        self.assertIn("on branch 'change'", result.stdout)
+        self.assertTrue((self.root / "target/probe").exists(), result.stdout)
+        self.assertEqual((self.root / "status").read_text().strip(), "success", result.stdout)
         self.assertRegex((self.root / "description").read_text().strip(),
-                         r"^Gate make target missing after \d+s — checks did not run, merge release/1\.0 in "
-                         r"\(triggered by audit\)$")
+                         r"^Signed off by audit — lint\+test passed in \d+s$")
+
+    def test_missing_target_does_not_hide_a_failing_defined_target(self):
+        self.drop_verify_cli()
+        self.write("crates/probe/src/lib.rs", "#[test] fn wrong_rows() { assert_eq!(2, 1); }\n")
+        self.commit()
+        result = self.signoff()
+        self.assert_rejected(result)
+        self.assertIn("Skipping make target 'verify-cli'", result.stdout)
+        self.assertIn("wrong_rows ... FAILED", result.stdout)
 
     def test_verify_reports_failure_without_a_status(self):
         self.write("crates/probe/src/lib.rs", "#[test] fn wrong_rows() { assert_eq!(2, 1); }\n")

@@ -82,6 +82,7 @@ runs:
       uses: $/.github/actions/build-tool
       with:
         package: testoperator
+        minio_endpoint: ${{ inputs.minio-endpoint }}
 
     # Sources run in containers; log in so image pulls are not rate limited. Scripts pull
     # images as they start, so the login has to last the whole job. Docker Hub logins use

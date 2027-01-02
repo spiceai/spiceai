@@ -1,0 +1,82 @@
+name: iceberg-catalog-unanswered
+duration: 31s
+description: >
+  An Iceberg catalog service that accepts one request and never answers it does
+  not keep the catalog from loading: Spice gives up on that request and asks
+  again, and the tables appear without a restart. A second catalog, whose
+  service answers every request, loads meanwhile. A mock server stands in for
+  both services.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: iceberg-catalog-unanswered
+  catalogs:
+    - { from: 'iceberg:${sources.api.url}/stalls/v1/namespaces', name: stalls, params: { iceberg_token: test } }
+    - { from: 'iceberg:${sources.api.url}/answers/v1/namespaces', name: answers, params: { iceberg_token: test } }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /answers/v1/config
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"defaults":{},"overrides":{}}'
+        - |
+          path: /answers/v1/namespaces
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"namespaces":[["sales"]]}'
+        - |
+          path: /answers/v1/namespaces/sales/tables
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"identifiers":[{"namespace":["sales"],"name":"orders"}]}'
+        - |
+          path: /answers/v1/namespaces/sales/tables/orders
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"metadata-location":"s3://warehouse/sales/orders/metadata/v1.metadata.json","metadata":{"format-version":2,"table-uuid":"11111111-2222-4333-8444-555555555551","location":"s3://warehouse/sales/orders","last-sequence-number":0,"last-updated-ms":1750000000000,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1,"snapshots":[],"refs":{},"snapshot-log":[],"metadata-log":[]},"config":{}}'
+        - |
+          path: /stalls/v1/config
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"defaults":{},"overrides":{}}'
+        - |
+          path: /stalls/v1/namespaces
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"namespaces":[["sales"]]}'
+        - |
+          path: /stalls/v1/namespaces/sales/tables
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"identifiers":[{"namespace":["sales"],"name":"late_orders"}]}'
+        - |
+          path: /stalls/v1/namespaces/sales/tables/late_orders
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"metadata-location":"s3://warehouse/sales/late_orders/metadata/v1.metadata.json","metadata":{"format-version":2,"table-uuid":"11111111-2222-4333-8444-555555555552","location":"s3://warehouse/sales/late_orders","last-sequence-number":0,"last-updated-ms":1750000000000,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1,"snapshots":[],"refs":{},"snapshot-log":[],"metadata-log":[]},"config":{}}'
+        # The first request that lists the namespaces gets no answer; the ones after it do.
+        - |
+          path: /stalls/v1/namespaces
+          times: 1
+          delay-ms: 3600000
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"namespaces":[["sales"]]}'
+  - start: { ready: false }
+  # Spice sent the request that gets no answer.
+  - source-query: { api: count /stalls/v1/namespaces }
+    expect: { rows: [['1']] }
+    eventually: 10s
+  - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'answers' AND table_schema = 'sales'
+    expect: { rows: [[orders]] }
+    eventually: 30s
+  - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'stalls' AND table_schema = 'sales'
+    expect: { rows: [[late_orders]] }
+    eventually: 150s

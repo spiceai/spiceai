@@ -3816,8 +3816,8 @@ impl DataFusion {
             );
         }
 
-        let sink_connector =
-            Arc::new(SinkConnector::new(schema).storing(stores)) as Arc<dyn DataConnector>;
+        let sink_connector = Arc::new(SinkConnector::from_first_write(schema).storing(stores))
+            as Arc<dyn DataConnector>;
         let context = RuntimeConnectorContext::for_dataset(&dataset);
         let read_provider = sink_connector
             .read_provider(&context, &dataset)
@@ -6045,6 +6045,13 @@ impl DataFusion {
         {
             accelerated_table_builder.disable_federation();
         }
+
+        accelerated_table_builder.schema_from_write(
+            source
+                .as_any()
+                .downcast_ref::<SinkConnector>()
+                .is_some_and(SinkConnector::is_from_first_write),
+        );
 
         if let Some(semaphore) = &self.acceleration_refresh_semaphore {
             accelerated_table_builder.refresh_semaphore(Arc::clone(semaphore));

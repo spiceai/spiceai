@@ -17,82 +17,51 @@ limitations under the License.
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
-use snafu::OptionExt;
-use tantivy::collector::TopNComputer;
-use tantivy::collector::sort_key::NaturalComparator;
-
-use super::{Hit, OverflowSnafu, Result};
+use super::Hit;
 
 type Address<'a> = (&'a str, u64);
 
-pub(super) enum TopHits<'a> {
-    Exhaustive(TopNComputer<f32, Address<'a>, NaturalComparator>),
-    Competitive {
-        limit: usize,
-        hits: BinaryHeap<Reverse<RankedHit<'a>>>,
-    },
+/// The best `limit` hits, whatever order they arrive in: equal scores rank by address.
+pub(super) struct TopHits<'a> {
+    limit: usize,
+    /// Whether [`Self::threshold`] may rule out hits.
+    prune: bool,
+    hits: BinaryHeap<Reverse<RankedHit<'a>>>,
 }
 
 impl<'a> TopHits<'a> {
-    pub(super) fn new(limit: usize, prune: bool) -> Result<Self> {
-        if prune {
-            Ok(Self::Competitive {
-                limit,
-                hits: BinaryHeap::new(),
-            })
-        } else {
-            limit.checked_mul(2).context(OverflowSnafu)?;
-            Ok(Self::Exhaustive(TopNComputer::new_with_comparator(
-                limit,
-                NaturalComparator,
-            )))
+    pub(super) fn new(limit: usize, prune: bool) -> Self {
+        Self {
+            limit,
+            prune,
+            hits: BinaryHeap::new(),
         }
     }
 
+    /// A hit that scores below this cannot be among the best.
     pub(super) fn threshold(&self) -> Option<f32> {
-        match self {
-            Self::Competitive { limit, hits } if hits.len() == *limit => {
-                hits.peek().map(|hit| hit.0.score)
-            }
-            _ => None,
-        }
+        (self.prune && self.hits.len() == self.limit)
+            .then(|| self.hits.peek().map(|hit| hit.0.score))
+            .flatten()
     }
 
     pub(super) fn push(&mut self, score: f32, address: Address<'a>) {
-        match self {
-            Self::Exhaustive(top) => top.push(score, address),
-            Self::Competitive { limit, hits } => {
-                let hit = RankedHit { address, score };
-                if hits.len() < *limit {
-                    hits.push(Reverse(hit));
-                } else if let Some(mut worst) = hits.peek_mut()
-                    && hit > worst.0
-                {
-                    *worst = Reverse(hit);
-                }
-            }
+        let hit = RankedHit { address, score };
+        if self.hits.len() < self.limit {
+            self.hits.push(Reverse(hit));
+        } else if let Some(mut worst) = self.hits.peek_mut()
+            && hit > worst.0
+        {
+            *worst = Reverse(hit);
         }
     }
 
     pub(super) fn into_hits(self) -> Vec<Hit> {
-        match self {
-            Self::Exhaustive(hits) => hits
-                .into_sorted_vec()
-                .into_iter()
-                .map(|hit| {
-                    RankedHit {
-                        address: hit.doc,
-                        score: hit.sort_key,
-                    }
-                    .into_hit()
-                })
-                .collect(),
-            Self::Competitive { hits, .. } => hits
-                .into_sorted_vec()
-                .into_iter()
-                .map(|Reverse(hit)| hit.into_hit())
-                .collect(),
-        }
+        self.hits
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(hit)| hit.into_hit())
+            .collect()
     }
 }
 
@@ -132,3 +101,39 @@ impl PartialEq for RankedHit<'_> {
 }
 
 impl Eq for RankedHit<'_> {}
+
+#[cfg(test)]
+mod tests {
+    use super::TopHits;
+
+    #[test]
+    fn hits_rank_the_same_in_any_arrival_order() {
+        // Scores 0, 1 and 2, each shared by rows of two files.
+        let hits = (0..24_u64)
+            .map(|row| (f32::from(u8::try_from(row % 3).expect("score")), row))
+            .collect::<Vec<_>>();
+        let ranked = |order: &mut dyn Iterator<Item = usize>| {
+            let mut top = TopHits::new(10, true);
+            for index in order {
+                let (score, row) = hits[index];
+                let file = if row % 2 == 0 { "a" } else { "b" };
+                if top.threshold().is_none_or(|threshold| score >= threshold) {
+                    top.push(score, (file, row));
+                }
+            }
+            top.into_hits()
+                .into_iter()
+                .map(|hit| (hit.file, hit.row))
+                .collect::<Vec<_>>()
+        };
+        let expected = [2, 8, 14, 20]
+            .map(|row| ("a".to_owned(), row))
+            .into_iter()
+            .chain([5, 11, 17, 23].map(|row| ("b".to_owned(), row)))
+            .chain([4, 10].map(|row| ("a".to_owned(), row)))
+            .collect::<Vec<_>>();
+        assert_eq!(ranked(&mut (0..24)), expected);
+        assert_eq!(ranked(&mut (0..24).rev()), expected);
+        assert_eq!(ranked(&mut (0..24).map(|index| index * 7 % 24)), expected);
+    }
+}

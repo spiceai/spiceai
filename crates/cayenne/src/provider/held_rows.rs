@@ -44,6 +44,7 @@ use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
 use arrow::array::RecordBatch;
+use arrow_tools::batch_bytes::RetainedBatches;
 use datafusion::execution::memory_pool::MemoryReservation;
 
 use crate::json_shred::KeptJsonKeys;
@@ -169,9 +170,21 @@ impl HeldRows {
     /// Holds the rows of the write at `position`, acknowledged and not committed. A write at
     /// or below a released position is in the table already and is not held.
     pub fn hold(&self, position: u64, batches: Vec<RecordBatch>) {
+        let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+        self.hold_counted(position, batches, bytes);
+    }
+
+    /// Keep each allocation charged once per decoded IPC write until the last
+    /// held snapshot releases it. The decoder already measured the batches.
+    pub fn hold_replayed(&self, position: u64, replayed: RetainedBatches) {
+        let (batches, bytes) = replayed.into_parts();
+        self.hold_counted(position, batches, bytes);
+    }
+
+    fn hold_counted(&self, position: u64, batches: Vec<RecordBatch>, bytes: usize) {
         let rows = batches.iter().map(RecordBatch::num_rows).sum();
         let counted = self.memory.new_empty();
-        counted.grow(batches.iter().map(RecordBatch::get_array_memory_size).sum());
+        counted.grow(bytes);
         let mut write = HeldWrite {
             json_keys: batches
                 .iter()
@@ -601,6 +614,91 @@ mod tests {
             .iter()
             .map(|(position, write)| (*position, write.rows))
             .collect()
+    }
+
+    #[test]
+    fn replay_counts_each_ipc_body_once_per_held_write_and_retained_snapshot() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Int64Type;
+        use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
+
+        fn values(batch: &RecordBatch, index: usize) -> &arrow::buffer::Buffer {
+            batch
+                .column(index)
+                .as_primitive::<Int64Type>()
+                .values()
+                .inner()
+        }
+
+        let original = RecordBatch::try_from_iter([
+            ("a", Arc::new(Int64Array::from(vec![1; 4096])) as ArrayRef),
+            ("b", Arc::new(Int64Array::from(vec![2; 4096])) as ArrayRef),
+        ])
+        .expect("two columns");
+        let mut writer = StreamWriter::try_new(Vec::new(), &original.schema()).expect("IPC writer");
+        writer.write(&original).expect("export");
+        let payload = writer.into_inner().expect("complete export");
+        let replay = || {
+            let batch = StreamReader::try_new(payload.as_slice(), None)
+                .expect("IPC reader")
+                .next()
+                .expect("one batch")
+                .expect("decoded export");
+            assert_eq!(batch, original);
+            batch
+        };
+        let first = replay();
+        let other = replay();
+        let second = replay();
+        let a = values(&first, 0);
+        let b = values(&first, 1);
+        assert_eq!(a.data_ptr(), b.data_ptr());
+        assert_ne!(a.as_ptr(), b.as_ptr());
+        assert_ne!(a.data_ptr(), values(&second, 0).data_ptr());
+        assert_ne!(a.data_ptr(), values(&other, 0).data_ptr());
+        // Two columns of one IPC body, and another independently decoded body.
+        let first_bytes = a.capacity() + values(&other, 0).capacity() + 4 * size_of::<Int64Array>();
+        let last = replay();
+        let second_bytes = values(&second, 0).capacity()
+            + values(&last, 0).capacity()
+            + 4 * size_of::<Int64Array>();
+        let pool = pool();
+        let held = held_in(&pool);
+        held.hold_replayed(
+            1,
+            RetainedBatches::from_ipc_decoded(vec![first.clone(), other]),
+        );
+        drop(first);
+        assert_eq!(pool.reserved(), first_bytes);
+        // A replica replays the same position while a query holds the earlier copy.
+        let view = held.held();
+        held.hold_replayed(1, RetainedBatches::from_ipc_decoded(vec![second, last]));
+        assert_eq!(positions(&held), [(1, 8192)]);
+        assert_eq!(pool.reserved(), first_bytes + second_bytes);
+        held.release_through(1);
+        assert_eq!(pool.reserved(), first_bytes);
+        drop(view);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn a_live_export_keeps_its_validity_allocation_even_if_the_slice_has_no_nulls() {
+        use arrow::array::Array;
+
+        let parent = Int64Array::from(vec![Some(1), None]);
+        let first = parent.slice(0, 1);
+        assert_eq!(first.null_count(), 0);
+        let validity = first.nulls().expect("parent bitmap").buffer().capacity();
+        assert!(validity > 0);
+        let expected = first.values().inner().capacity() + validity + size_of::<Int64Array>();
+        let batch =
+            RecordBatch::try_from_iter([("id", Arc::new(first) as ArrayRef)]).expect("one value");
+        let pool = pool();
+        let held = held_in(&pool);
+        held.hold(1, vec![batch]);
+        assert_eq!(pool.reserved(), expected);
+        held.release_through(1);
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[test]
