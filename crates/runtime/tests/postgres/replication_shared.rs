@@ -518,6 +518,13 @@ async fn slot_count(client: &tokio_postgres::Client) -> Result<i64, anyhow::Erro
         .get(0))
 }
 
+async fn server_version_num(client: &tokio_postgres::Client) -> Result<i32, anyhow::Error> {
+    Ok(client
+        .query_one("SELECT current_setting('server_version_num')::int4", &[])
+        .await?
+        .get(0))
+}
+
 async fn publication_tables(
     client: &tokio_postgres::Client,
 ) -> Result<HashSet<String>, anyhow::Error> {
@@ -796,9 +803,11 @@ async fn shared_slot_multiplexes_multiple_datasets() -> Result<(), anyhow::Error
     );
     assert_eq!(score_of(&live_c, 0), 9999, "WAL-path numeric column");
     {
-        // pgoutput omits GENERATED columns; the change applies them as NULL
-        // (instead of fatally detaching the member, which is the bug this
-        // covers).
+        // From PostgreSQL 18 the publication sends stored GENERATED columns,
+        // so the change keeps their value. Before 18, pgoutput omits them and
+        // the change applies them as NULL (instead of fatally detaching the
+        // member).
+        let publishes_generated = server_version_num(&source).await? >= 180_000;
         let data = live_c
             .change_batch()
             .expect("built change batch")
@@ -810,10 +819,22 @@ async fn shared_slot_multiplexes_multiple_datasets() -> Result<(), anyhow::Error
             .column_by_name("name_upper")
             .expect("name_upper column")
             .as_string::<i32>();
-        assert!(
-            name_upper.is_null(0),
-            "GENERATED column must be NULL on replicated changes"
-        );
+        if publishes_generated {
+            assert!(
+                name_upper.is_valid(0),
+                "GENERATED column must be sent on replicated changes (PostgreSQL 18+)"
+            );
+            assert_eq!(
+                name_upper.value(0),
+                "C101",
+                "WAL-path GENERATED column value"
+            );
+        } else {
+            assert!(
+                name_upper.is_null(0),
+                "GENERATED column must be NULL on replicated changes before PostgreSQL 18"
+            );
+        }
     }
     live_c.commit().await?;
 

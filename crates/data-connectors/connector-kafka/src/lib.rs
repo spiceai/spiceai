@@ -16,7 +16,7 @@ limitations under the License.
 
 //! Apache Kafka data connector for Spice.ai runtime.
 #![allow(clippy::missing_errors_doc)]
-use std::{any::Any, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{any::Any, collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use arrow_schema::SchemaRef;
 use async_stream::stream;
@@ -521,7 +521,146 @@ async fn init_kafka_consumer(
         );
     }
 
+    let metadata = if let Some(kafka_sys) = kafka_sys {
+        discard_stale_offsets(dataset, topic, kafka_config, kafka_sys, metadata).await?
+    } else {
+        metadata
+    };
+
     consumer_for_metadata(dataset, topic, kafka_config, metadata)
+}
+
+/// How a stored checkpoint relates to the topic now on the broker.
+#[derive(Debug, PartialEq, Eq)]
+enum RestoreDecision {
+    /// Every stored offset is within its partition: read on from them.
+    Resume,
+    /// Some stored offsets are beyond the end of their partition, so the topic is not
+    /// the one they were read from.
+    Reset { stale: Vec<StaleOffset> },
+}
+
+/// A stored offset that its partition cannot hold.
+#[derive(Debug, PartialEq, Eq)]
+struct StaleOffset {
+    partition: i32,
+    stored_offset: i64,
+    /// `None` when the partition no longer exists.
+    high_watermark: Option<i64>,
+}
+
+/// Decides whether `stored` can be resumed against the topic's `high_watermarks`.
+///
+/// A stored offset is the last message read, so reading on from it needs the
+/// partition's high watermark (the offset of the next message to be written) to be at
+/// least one past it. An offset beyond that means the topic was deleted and created
+/// again: offsets restart at zero. A partition missing from `high_watermarks` is also
+/// stale, as a partition cannot be removed from a topic that lives on.
+///
+/// A recreated topic that has already grown past its old offsets cannot be told apart
+/// from the old topic.
+fn restore_decision(
+    topic: &str,
+    stored: &[KafkaOffset],
+    high_watermarks: &HashMap<i32, i64>,
+) -> RestoreDecision {
+    let stale: Vec<StaleOffset> = stored
+        .iter()
+        .filter(|offset| offset.topic == topic)
+        .filter_map(|offset| {
+            let high_watermark = high_watermarks.get(&offset.partition).copied();
+            let within_partition =
+                high_watermark.is_some_and(|high| offset.next_read_offset() <= high);
+            (!within_partition).then_some(StaleOffset {
+                partition: offset.partition,
+                stored_offset: offset.offset,
+                high_watermark,
+            })
+        })
+        .collect();
+    if stale.is_empty() {
+        RestoreDecision::Resume
+    } else {
+        RestoreDecision::Reset { stale }
+    }
+}
+
+/// Resets the stored offsets of `metadata` when the topic on the broker is not the one
+/// they were read from, so the dataset reads the topic from the beginning instead of
+/// from offsets that do not exist in it.
+///
+/// When the broker cannot be asked, the offsets are kept: they are valid unless the
+/// topic was recreated, and a reset by mistake would read the topic a second time.
+async fn discard_stale_offsets(
+    dataset: &DatasetSpec,
+    topic: &str,
+    kafka_config: &KafkaConfig,
+    kafka_sys: &dyn KafkaCheckpointStore,
+    mut metadata: KafkaMetadata,
+) -> DataConnectorResult<KafkaMetadata> {
+    if metadata.offsets.is_empty() {
+        return Ok(metadata);
+    }
+    let dataset_name = dataset.name.to_string();
+    let high_watermarks = match fetch_topic_high_watermarks(&dataset_name, topic, kafka_config)
+        .await
+    {
+        Ok(high_watermarks) => high_watermarks,
+        Err(e) => {
+            tracing::warn!(
+                "Dataset '{dataset_name}' could not check its stored Kafka offsets against topic '{topic}', so it resumes from them. Cause: {e}"
+            );
+            return Ok(metadata);
+        }
+    };
+    let RestoreDecision::Reset { stale } =
+        restore_decision(topic, &metadata.offsets, &high_watermarks)
+    else {
+        return Ok(metadata);
+    };
+
+    let details = stale
+        .iter()
+        .map(|s| match s.high_watermark {
+            Some(high) => format!(
+                "partition {} stored offset {} is beyond the end offset {high}",
+                s.partition, s.stored_offset
+            ),
+            None => format!(
+                "partition {} (stored offset {}) no longer exists",
+                s.partition, s.stored_offset
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::warn!(
+        "Kafka topic '{topic}' was probably deleted and created again, because the offsets stored for dataset '{dataset_name}' do not fit it ({details}). Resetting the stored offsets: the dataset reads the topic from the beginning, and rows already in its acceleration stay."
+    );
+
+    kafka_sys
+        .reset_offsets()
+        .await
+        .boxed()
+        .context(UnableToGetReadProviderSnafu {
+            dataconnector: "kafka",
+            connector_component: ConnectorComponent::from(dataset),
+        })?;
+    metadata.offsets.clear();
+    Ok(metadata)
+}
+
+/// The high watermark of each partition of `topic`, read by a consumer that joins no
+/// consumer group.
+async fn fetch_topic_high_watermarks(
+    dataset_name: &str,
+    topic: &str,
+    kafka_config: &KafkaConfig,
+) -> Result<HashMap<i32, i64>, data_components::kafka::Error> {
+    let consumer = Arc::new(KafkaConsumer::create_for_sampling(
+        dataset_name,
+        kafka_config,
+    )?);
+    KafkaConsumer::fetch_high_watermarks(&consumer, topic, SAMPLE_ASSIGN_TIMEOUT).await
 }
 
 /// The consumer that reads `topic` for `dataset` as `metadata`, the dataset's
@@ -881,3 +1020,105 @@ data_connector_api::register_data_connector!(
     CONNECTOR_NAME,
     KafkaFactory
 );
+
+#[cfg(test)]
+mod restore_decision_tests {
+    use super::*;
+
+    fn offset(partition: i32, offset: i64) -> KafkaOffset {
+        KafkaOffset {
+            topic: "t".to_string(),
+            partition,
+            offset,
+        }
+    }
+
+    fn watermarks(entries: &[(i32, i64)]) -> HashMap<i32, i64> {
+        entries.iter().copied().collect()
+    }
+
+    #[test]
+    fn resumes_when_every_offset_is_within_its_partition() {
+        let stored = [offset(0, 99), offset(1, 4)];
+        // 99 is the last message of a partition ending at 100; 4 is inside one ending at 50.
+        let high = watermarks(&[(0, 100), (1, 50)]);
+        assert_eq!(
+            restore_decision("t", &stored, &high),
+            RestoreDecision::Resume
+        );
+    }
+
+    #[test]
+    fn resets_when_an_offset_is_beyond_the_partition_end() {
+        let stored = [offset(0, 99), offset(1, 4)];
+        let high = watermarks(&[(0, 10), (1, 50)]);
+        assert_eq!(
+            restore_decision("t", &stored, &high),
+            RestoreDecision::Reset {
+                stale: vec![StaleOffset {
+                    partition: 0,
+                    stored_offset: 99,
+                    high_watermark: Some(10),
+                }]
+            }
+        );
+    }
+
+    #[test]
+    fn an_offset_at_the_last_message_is_not_stale_but_one_past_it_is() {
+        let high = watermarks(&[(0, 10)]);
+        assert_eq!(
+            restore_decision("t", &[offset(0, 9)], &high),
+            RestoreDecision::Resume
+        );
+        assert!(matches!(
+            restore_decision("t", &[offset(0, 10)], &high),
+            RestoreDecision::Reset { .. }
+        ));
+    }
+
+    #[test]
+    fn an_empty_recreated_partition_is_stale() {
+        let high = watermarks(&[(0, 0)]);
+        assert!(matches!(
+            restore_decision("t", &[offset(0, 0)], &high),
+            RestoreDecision::Reset { .. }
+        ));
+    }
+
+    #[test]
+    fn a_missing_partition_is_stale() {
+        let high = watermarks(&[(0, 100)]);
+        assert_eq!(
+            restore_decision("t", &[offset(1, 5)], &high),
+            RestoreDecision::Reset {
+                stale: vec![StaleOffset {
+                    partition: 1,
+                    stored_offset: 5,
+                    high_watermark: None,
+                }]
+            }
+        );
+    }
+
+    #[test]
+    fn no_stored_offsets_resume() {
+        assert_eq!(
+            restore_decision("t", &[], &HashMap::new()),
+            RestoreDecision::Resume
+        );
+    }
+
+    #[test]
+    fn offsets_of_another_topic_are_ignored() {
+        let other = KafkaOffset {
+            topic: "other".to_string(),
+            partition: 0,
+            offset: 999,
+        };
+        assert_eq!(
+            restore_decision("t", &[other], &watermarks(&[(0, 1)])),
+            RestoreDecision::Resume
+        );
+    }
+}
