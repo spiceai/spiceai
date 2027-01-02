@@ -36,8 +36,9 @@ use std::time::Duration;
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use arrow::error::ArrowError;
+use arrow_ipc::CompressionType;
 use arrow_ipc::reader::StreamReader;
-use arrow_ipc::writer::StreamWriter;
+use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_tools::batch_bytes::RetainedBatches;
 use data_accelerator_api::{HeldRows, StagedBatchForm, StagedCheckpoint, StagedRowsBound};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -261,6 +262,99 @@ fn encode(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<u8>, ArrowE
         writer.write(batch)?;
     }
     writer.into_inner()
+}
+
+/// Count an IPC stream without retaining the encoded output while the exporter
+/// waits for space. Arrow can still allocate temporary buffers for an individual batch.
+#[derive(Default)]
+struct IpcSize(usize);
+
+impl std::io::Write for IpcSize {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(data.len())
+            .ok_or_else(|| std::io::Error::other("IPC size exceeds address space"))?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn raw_size(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<usize, ArrowError> {
+    let mut writer = StreamWriter::try_new(IpcSize::default(), schema)?;
+    for batch in batches {
+        writer.write(batch)?;
+    }
+    Ok(writer.into_inner()?.0)
+}
+
+/// Admission and the direct-commit fallback use the uncompressed stream size.
+/// A record that needs direct commit must not have to wait for a free WAL slot.
+fn log_record_bytes(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    limit: usize,
+) -> Result<Option<usize>, ArrowError> {
+    let len = raw_size(schema, batches)?;
+    Ok((len <= limit).then_some(len))
+}
+
+fn encode_record(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    bytes: usize,
+) -> Result<Vec<u8>, ArrowError> {
+    let options =
+        IpcWriteOptions::default().try_with_compression(Some(CompressionType::LZ4_FRAME))?;
+    let mut writer = StreamWriter::try_new_with_options(Vec::new(), schema, options)?;
+    for batch in batches {
+        writer.write(batch)?;
+    }
+    let compressed = writer.into_inner()?;
+    if compressed.len() < bytes {
+        return Ok(compressed);
+    }
+    drop(compressed);
+    let raw = encode(schema, batches)?;
+    if raw.len() != bytes {
+        return Err(ArrowError::InvalidArgumentError(
+            "inconsistent uncompressed IPC length".to_owned(),
+        ));
+    }
+    Ok(raw)
+}
+
+/// Only the waiting exporter can submit the result to the log. Closing the log
+/// or dropping the request releases the input even if the worker is still queued.
+async fn ipc_work<T: Send + 'static>(
+    closed: &CancellationToken,
+    work: impl FnOnce() -> Result<T, ArrowError> + Send + 'static,
+) -> Result<T, StoreError> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    // A cancelled request releases its admission permit. Keep only a weak reference
+    // in the worker queue so further requests cannot strand batches behind it.
+    let input = Arc::new(parking_lot::Mutex::new(Some(work)));
+    let pending = Arc::downgrade(&input);
+    rayon::spawn(move || {
+        let Some(work) = pending.upgrade().and_then(|input| input.lock().take()) else {
+            return;
+        };
+        if sender.is_closed() {
+            return;
+        }
+        if let Ok(answer) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            let _ = sender.send(answer);
+        }
+    });
+    tokio::select! {
+        biased;
+        () = closed.cancelled() => Err(StoreError::NotStored(RELEASED.to_string())),
+        answer = receiver => answer.map_err(|error| StoreError::NotStored(error.to_string()))?
+            .map_err(|error| StoreError::NotStored(error.to_string())),
+    }
 }
 
 fn decode(payload: &[u8]) -> Result<(SchemaRef, Vec<RecordBatch>), ArrowError> {
@@ -664,7 +758,11 @@ fn open_with_requirement(
 ) -> Result<(ingest_wal::Log, Replayed, Option<FileState>), String> {
     let mut replayed = Replayed::new();
     let mut undecoded: Option<String> = None;
-    let options = ingest_wal::Options::new(SEGMENT_BYTES, max_segments(dir));
+    let options =
+        ingest_wal::Options::new(SEGMENT_BYTES, max_segments(dir)).with_recovered_size(|payload| {
+            let (schema, batches) = decode(payload).ok()?;
+            raw_size(&schema, &batches).ok()
+        });
     let mut before = file_states(dir);
     let mut read = |record: u64, payload: &[u8]| match decode(payload) {
         // Measure on this blocking thread. Installation waits for the
@@ -740,11 +838,25 @@ impl IngestLog {
         let Some(schema) = batches.first().map(RecordBatch::schema) else {
             return Ok(Append::Empty);
         };
-        let payload =
-            encode(&schema, &batches).map_err(|error| StoreError::NotStored(error.to_string()))?;
-        if payload.len() > self.log.max_record_bytes() {
+        let limit = self.log.max_record_bytes();
+        let (schema, batches, record) = ipc_work(&self.closed, move || {
+            let record = log_record_bytes(&schema, &batches, limit)?
+                .map(|bytes| {
+                    encode_record(&schema, &batches, bytes).map(|payload| (payload, bytes))
+                })
+                .transpose()?;
+            Ok((schema, batches, record))
+        })
+        .await?;
+        let Some((payload, bytes)) = record else {
+            if self.closing.load(Ordering::Acquire) {
+                return Err(StoreError::NotStored(RELEASED.to_owned()));
+            }
+            if let Some(cause) = self.refusing.lock().clone() {
+                return Err(StoreError::NotStored(cause));
+            }
             return Ok(Append::Commit(batches));
-        }
+        };
         // Wait in the request's future: if the exporter gives up while an
         // UPDATE holds admission, no detached task may write that export
         // later. A closing log wakes the wait so it can release its directory.
@@ -781,7 +893,7 @@ impl IngestLog {
                     .ensure_writes_allowed()
                     .map_err(StoreError::NotStored)?;
                 appends.open += 1;
-                log.log.append(payload)
+                log.log.append_encoded(payload, bytes)
             };
             let stored = match ack.wait().await {
                 Ok(record) => {
@@ -2013,6 +2125,112 @@ mod tests {
     fn export(record: u64, schema: &SchemaRef, rows: usize) -> Acknowledged {
         let rows = i64::try_from(rows).expect("rows");
         acknowledged(record, Arc::clone(schema), vec![batch(schema, 0..rows)])
+    }
+
+    #[test]
+    fn cancelling_queued_ipc_work_drops_its_batches_before_the_worker_runs() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("one worker");
+        pool.install(|| {
+            // Keep the only worker occupied through cancellation.
+            for close in [false, true] {
+                let token = CancellationToken::new();
+                let batches = Arc::new(vec![batch(&schema(), 0..64)]);
+                let input = Arc::downgrade(&batches);
+                let mut request = Box::pin(ipc_work(&token, move || Ok(batches)));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(request.as_mut().poll(&mut context).is_pending());
+                assert_eq!(input.strong_count(), 1);
+                if close {
+                    token.cancel();
+                    assert_eq!(
+                        request.as_mut().poll(&mut context),
+                        std::task::Poll::Ready(Err(StoreError::NotStored(RELEASED.to_owned())))
+                    );
+                }
+                drop(request);
+                assert_eq!(input.strong_count(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn an_ipc_stream_that_does_not_shrink_keeps_its_original_bytes() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![42]))],
+        )
+        .expect("one number");
+        let mut raw = StreamWriter::try_new(Vec::new(), &schema).expect("raw writer");
+        raw.write(&batch).expect("raw batch");
+        let raw = raw.into_inner().expect("reference bytes");
+        let options = IpcWriteOptions::default()
+            .try_with_compression(Some(CompressionType::LZ4_FRAME))
+            .expect("compression enabled");
+        let mut compressed = StreamWriter::try_new_with_options(Vec::new(), &schema, options)
+            .expect("compressed writer");
+        compressed.write(&batch).expect("compressed batch");
+        let compressed = compressed.into_inner().expect("reference compressed bytes");
+        assert_ne!(compressed, raw);
+        assert!(compressed.len() >= raw.len());
+        let inputs = std::slice::from_ref(&batch);
+        let bytes = log_record_bytes(&schema, inputs, raw.len())
+            .expect("exact fit")
+            .expect("record");
+        assert_eq!(bytes, raw.len());
+        assert_eq!(encode_record(&schema, inputs, bytes).expect("encode"), raw);
+    }
+
+    #[tokio::test]
+    async fn the_log_replays_mixed_raw_and_compressed_exports_in_order() {
+        let schema = schema();
+        let first = vec![batch(&schema, 0..5)];
+        let second = vec![batch(&schema, 5..2048), batch(&schema, 2048..4096)];
+        let mut reference = StreamWriter::try_new(Vec::new(), &schema).expect("reference writer");
+        for batch in &second {
+            reference.write(batch).expect("reference batch");
+        }
+        let raw = reference.into_inner().expect("uncompressed IPC");
+        assert_eq!(
+            log_record_bytes(&schema, &second, raw.len() - 1).expect("size"),
+            None
+        );
+        let dir = tempfile::tempdir().expect("log directory");
+        let (wal, _, _) = open(dir.path(), 0).expect("open");
+        let old = encode(&schema, &first).expect("raw stream");
+        assert_eq!(wal.append(old.clone()).wait().await.expect("raw export"), 1);
+        drop(wal);
+        let (wal, previous, _) = open(dir.path(), 0).expect("reopen raw log");
+        let exports = |rows: Replayed| {
+            rows.into_iter()
+                .map(|(record, schema, batches)| (record, schema, batches.into_parts().0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(exports(previous), [(1, Arc::clone(&schema), first.clone())]);
+        let (log, held) = ingest_log(wal);
+        let log = Arc::new(log);
+        assert_eq!(
+            log.append(&tokio::runtime::Handle::current(), second.clone())
+                .await,
+            Ok(Append::Synced)
+        );
+        assert_eq!(*held.0.lock(), vec![(2, (5..4096).collect())]);
+        drop(log);
+        let bytes =
+            ingest_wal::Log::snapshot_required(dir.path(), ingest_wal::Options::default(), 1)
+                .expect("replica");
+        assert_eq!(bytes.len(), 2);
+        assert_eq!(bytes[0], (1, old));
+        assert_eq!(bytes[1].0, 2);
+        assert!(bytes[1].1.len() < raw.len());
+        let (_wal, replay, _) = open(dir.path(), 0).expect("writer replay");
+        assert_eq!(
+            exports(replay),
+            vec![(1, Arc::clone(&schema), first), (2, schema, second)]
+        );
     }
 
     #[test]

@@ -64,6 +64,9 @@ pub(crate) struct Engine<S: Storage> {
     last_no: u64,
     file: Option<S::File>,
     offset: usize,
+    /// Decoded bytes remaining in this segment, including any space that
+    /// can only be used by a record that does not expand on replay.
+    decoded_left: Option<usize>,
     next_seq: u64,
     durable: u64,
     released_through: u64,
@@ -417,6 +420,47 @@ fn kept_copy(header: &SegmentHeader, image: &[u8], read: &[(usize, usize)], next
     copy
 }
 
+/// Reconstruct the remaining decoded capacity in the last segment only.
+/// A writer may have admitted up to one segment's usable payload in
+/// expanding records. Without a decoder, reserve that much and count
+/// all stored bytes as a possible raw suffix, including earlier reopens.
+fn recovered_space(
+    options: Options,
+    image: &[u8],
+    log_id: &LogId,
+    read: &[(usize, usize)],
+    adopted: bool,
+) -> Option<usize> {
+    let mut left = options.segment_bytes;
+    let mut stored = 0usize;
+    let mut unknown = false;
+    for &(offset, end) in read {
+        let Some(frame) = decode_frame(image, offset, log_id) else {
+            // Only a skipped record in an adopted copy lacks a payload.
+            if adopted && end == offset + FRAME_HEADER {
+                continue;
+            }
+            return None;
+        };
+        if frame.witness {
+            continue;
+        }
+        let bytes = frame.payload.len();
+        stored = stored.checked_add(bytes)?;
+        let decoded = options
+            .recovered_size
+            .and_then(|measure| measure(frame.payload));
+        unknown |= decoded.is_none();
+        // A known overrun seals the tail even if another record is unmeasurable.
+        left = left.checked_sub(bytes.max(decoded.unwrap_or_default()))?;
+    }
+    if unknown {
+        let reserve = options.segment_bytes - options.max_record_bytes();
+        left = left.min(reserve.checked_sub(stored)?);
+    }
+    Some(left)
+}
+
 impl<S: Storage> Engine<S> {
     /// Opens the log and passes every record numbered `from_seq` or later that can be read to
     /// `on_record`, in order.
@@ -648,6 +692,8 @@ impl<S: Storage> Engine<S> {
         let mut skipped = 0u64;
         let mut skipped_ranges = Vec::new();
         let mut tail_witnessed = false;
+        let mut tail_space = None;
+        let mut tail_has_unmeasured_gap = false;
         if let Some(start) = start
             && let Some(&found) = valid.get(&start)
         {
@@ -757,6 +803,12 @@ impl<S: Storage> Engine<S> {
                                 None => acknowledged + 1,
                             },
                         };
+                        // A released record can still be visible to an earlier reader.
+                        // If its frame cannot be measured, this tail has no safe
+                        // decoded capacity to hand to the writer.
+                        if !segment.adopted && found_next > expected {
+                            tail_has_unmeasured_gap = true;
+                        }
                         let missing_from = expected.max(from_seq);
                         let adopted_end = if segment.adopted {
                             found_next.min(segment.adopted_through.saturating_add(1))
@@ -828,6 +880,17 @@ impl<S: Storage> Engine<S> {
                     }
                 }
                 let Some(next) = next else {
+                    // The writer can keep using a partial segment. Include records before
+                    // the checkpoint, since a reader may still have an earlier view. An
+                    // adopted tail may have skipped the contents of a sealed prefix.
+                    if !S::READ_ONLY
+                        && (!segment.adopted || from_seq <= segment.adopted_through)
+                        && unreadable.is_none()
+                        && !tail_has_unmeasured_gap
+                    {
+                        tail_space =
+                            recovered_space(options, &image, &log_id, &read, segment.adopted);
+                    }
                     break;
                 };
                 read_found(&storage, next, &log_id, from_seq, &mut image)?;
@@ -840,6 +903,7 @@ impl<S: Storage> Engine<S> {
                 });
                 current = (no + 1, next);
                 read.clear();
+                tail_has_unmeasured_gap = false;
                 if next.adopted && from_seq > next.adopted_through {
                     expected = next.adopted_through + 1;
                     pos = usize::try_from(next.sealed_until).unwrap_or(size);
@@ -894,6 +958,7 @@ impl<S: Storage> Engine<S> {
                 last_no: 0,
                 file: None,
                 offset: 0,
+                decoded_left: None,
                 next_seq: expected,
                 durable: expected.saturating_sub(1),
                 released_through: from_seq.saturating_sub(1),
@@ -962,6 +1027,7 @@ impl<S: Storage> Engine<S> {
             last_no: tail.map_or(0, |(_, no)| no),
             file: None,
             offset: 0,
+            decoded_left: None,
             next_seq: from_seq,
             durable: from_seq - 1,
             released_through: from_seq - 1,
@@ -990,6 +1056,9 @@ impl<S: Storage> Engine<S> {
             let (file, _) = at(&engine.storage, "open", slot, engine.storage.open(slot))?;
             engine.file = Some(file);
             engine.offset = tail_pos;
+            engine.decoded_left = (tail_pos == BLOCK)
+                .then_some(options.segment_bytes)
+                .or(tail_space);
             engine.active = chain.into();
             engine.next_seq = expected;
             engine.durable = expected - 1;
@@ -1058,9 +1127,17 @@ impl<S: Storage> Engine<S> {
         &self.log_id
     }
 
+    #[cfg(test)]
+    pub(crate) fn append(&mut self, payloads: &[&[u8]]) -> Result<usize> {
+        self.append_records(payloads.iter().map(|&payload| (payload, None)))
+    }
+
     /// Writes a prefix of `payloads` as one group and returns how many it took, once they are on
     /// the device. `Ok(0)` means that every segment holds records that are not released.
-    pub(crate) fn append(&mut self, payloads: &[&[u8]]) -> Result<usize> {
+    pub(crate) fn append_records<'a>(
+        &mut self,
+        payloads: impl Iterator<Item = (&'a [u8], Option<usize>)>,
+    ) -> Result<usize> {
         self.attempted = 0;
         if let Some(unreadable) = &self.unreadable {
             return UnreadableSnafu {
@@ -1070,7 +1147,8 @@ impl<S: Storage> Engine<S> {
             .fail();
         }
         ensure!(!self.failed, ClosedSnafu);
-        let Some(first) = payloads.first() else {
+        let mut payloads = payloads.peekable();
+        let Some(&(first, decoded)) = payloads.peek() else {
             return Ok(0);
         };
         let max = self.options.max_record_bytes();
@@ -1081,7 +1159,7 @@ impl<S: Storage> Engine<S> {
                 max
             }
         );
-        let result = self.write_group(first.len(), payloads);
+        let result = self.write_group(first.len(), decoded, payloads);
         self.failed = result.is_err();
         result
     }
@@ -1146,13 +1224,32 @@ impl<S: Storage> Engine<S> {
         }
     }
 
-    fn write_group(&mut self, first: usize, payloads: &[&[u8]]) -> Result<usize> {
+    fn fits_decoded(&self, physical: usize, decoded: Option<usize>) -> bool {
+        let Some(left) = self.decoded_left else {
+            return false;
+        };
+        let charge = decoded.unwrap_or_default().max(physical);
+        // After the last expanding record, decoded bytes must fit in a
+        // segment's usable payload. Raw suffixes also have their physical
+        // length, so a writer without a decoder can still bound the total.
+        charge <= left
+            && (charge == physical
+                || self.options.segment_bytes - left + charge <= self.options.max_record_bytes())
+    }
+
+    fn write_group<'a>(
+        &mut self,
+        first: usize,
+        decoded: Option<usize>,
+        payloads: impl Iterator<Item = (&'a [u8], Option<usize>)>,
+    ) -> Result<usize> {
         let size = self.options.segment_bytes;
         if (self.file.is_none()
             || self
                 .active
                 .back()
                 .is_some_and(|segment| segment.adopted && self.offset < segment.sealed_until)
+            || !self.fits_decoded(first, decoded)
             || self.offset + frame_len(first) + FRAME_HEADER > size)
             && !self.roll()?
         {
@@ -1161,12 +1258,13 @@ impl<S: Storage> Engine<S> {
         self.buf.clear();
         let mut taken = 0usize;
         let mut seq = self.next_seq;
-        for payload in payloads {
+        for (payload, decoded_len) in payloads {
             let len = frame_len(payload.len());
             let Ok(payload_len) = u32::try_from(payload.len()) else {
                 break;
             };
-            if self.offset + self.buf.len() + len + FRAME_HEADER > size
+            if !self.fits_decoded(payload.len(), decoded_len)
+                || self.offset + self.buf.len() + len + FRAME_HEADER > size
                 || (taken > 0 && self.buf.len() + len > self.options.max_group_bytes)
             {
                 break;
@@ -1180,6 +1278,9 @@ impl<S: Storage> Engine<S> {
                 payload_len,
                 payload,
             );
+            if let Some(left) = &mut self.decoded_left {
+                *left -= payload.len().max(decoded_len.unwrap_or_default());
+            }
             taken += 1;
             seq += 1;
         }
@@ -1282,6 +1383,7 @@ impl<S: Storage> Engine<S> {
         self.release_through(self.released_through);
         self.file = Some(file);
         self.offset = BLOCK;
+        self.decoded_left = Some(self.options.segment_bytes);
         Ok(true)
     }
 }

@@ -106,11 +106,14 @@ pub struct Unreadable {
     pub records: u64,
 }
 
+type RecoveredSize = fn(&[u8]) -> Option<usize>;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     segment_bytes: usize,
     max_segments: usize,
     max_group_bytes: usize,
+    recovered_size: Option<RecoveredSize>,
 }
 
 impl Default for Options {
@@ -133,7 +136,16 @@ impl Options {
             segment_bytes,
             max_segments,
             max_group_bytes: 8 << 20,
+            recovered_size: None,
         }
+    }
+
+    /// Reconstruct decoded lengths in the tail when reopening an encoded log.
+    /// An unmeasured tail reserves the entire payload capacity for expansion.
+    #[must_use]
+    pub fn with_recovered_size(mut self, recovered_size: fn(&[u8]) -> Option<usize>) -> Self {
+        self.recovered_size = Some(recovered_size);
+        self
     }
 
     #[must_use]
@@ -163,8 +175,22 @@ impl Options {
 /// How long the log is idle before it writes a witness after its last group.
 const WITNESS_AFTER: Duration = Duration::from_millis(100);
 
+struct Record {
+    payload: Vec<u8>,
+    decoded_bytes: Option<usize>,
+}
+
+impl From<Vec<u8>> for Record {
+    fn from(payload: Vec<u8>) -> Self {
+        Self {
+            payload,
+            decoded_bytes: None,
+        }
+    }
+}
+
 enum Command {
-    Append(Vec<u8>, oneshot::Sender<Result<u64>>),
+    Append(Record, oneshot::Sender<Result<u64>>),
     Release(u64),
     Stop(oneshot::Sender<Result<()>>),
 }
@@ -874,9 +900,22 @@ impl Log {
     /// queue has no bound of its own: the caller bounds how many appends wait at once.
     #[must_use]
     pub fn append(&self, payload: Vec<u8>) -> Ack {
-        if payload.len() > self.max_record {
+        self.enqueue(payload, None)
+    }
+
+    /// Queues a record whose stored representation may be smaller than its decoded size.
+    /// Charge every such record against the segment until the file is recycled. A reader
+    /// can still pin an older checkpoint after the writer has released the record.
+    #[must_use]
+    pub fn append_encoded(&self, payload: Vec<u8>, decoded_bytes: usize) -> Ack {
+        self.enqueue(payload, Some(decoded_bytes))
+    }
+
+    fn enqueue(&self, payload: Vec<u8>, decoded_bytes: Option<usize>) -> Ack {
+        let bytes = payload.len().max(decoded_bytes.unwrap_or_default());
+        if bytes > self.max_record {
             return Ack(RecordTooLargeSnafu {
-                bytes: payload.len(),
+                bytes,
                 max: self.max_record,
             }
             .fail());
@@ -891,10 +930,17 @@ impl Log {
         let (reply, ack) = oneshot::channel();
         let commands = self.commands.lock();
         let sent = !commands.stopping
-            && commands
-                .sender
-                .as_ref()
-                .is_some_and(|sender| sender.send(Command::Append(payload, reply)).is_ok());
+            && commands.sender.as_ref().is_some_and(|sender| {
+                sender
+                    .send(Command::Append(
+                        Record {
+                            payload,
+                            decoded_bytes,
+                        },
+                        reply,
+                    ))
+                    .is_ok()
+            });
         Ack(if sent { Ok(ack) } else { Err(Error::Closed) })
     }
 
@@ -944,7 +990,7 @@ impl Drop for Log {
 
 fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, cursor: Cursor) {
     let mut publisher = Some(cursor);
-    let mut waiting: VecDeque<(Vec<u8>, oneshot::Sender<Result<u64>>)> = VecDeque::new();
+    let mut waiting: VecDeque<(Record, oneshot::Sender<Result<u64>>)> = VecDeque::new();
     let mut failed: Option<Error> = None;
     let mut full = false;
     let mut gather = Duration::ZERO;
@@ -998,9 +1044,10 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                         cause: Arc::new(error.clone()),
                     }));
                 }
-                (Command::Append(payload, reply), None) => {
-                    waiting_bytes = waiting_bytes.saturating_add(format::frame_len(payload.len()));
-                    waiting.push_back((payload, reply));
+                (Command::Append(record, reply), None) => {
+                    waiting_bytes =
+                        waiting_bytes.saturating_add(format::frame_len(record.payload.len()));
+                    waiting.push_back((record, reply));
                     // Bound collection from a busy producer. A full log
                     // still has to receive the release that makes space.
                     if !full && waiting_bytes >= engine.max_group_bytes() {
@@ -1064,13 +1111,12 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
         if waiting.is_empty() || full {
             continue;
         }
-        let payloads: Vec<&[u8]> = waiting
+        let payloads = waiting
             .iter()
-            .map(|(payload, _)| payload.as_slice())
-            .collect();
+            .map(|(record, _)| (record.payload.as_slice(), record.decoded_bytes));
         let first = engine.next_seq();
         let started = Instant::now();
-        match engine.append(&payloads) {
+        match engine.append_records(payloads) {
             Ok(0) => full = true,
             Ok(taken) => {
                 // Do not acknowledge a group whose high-water mark cannot
@@ -1097,14 +1143,14 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                 } else {
                     Duration::ZERO
                 };
-                for (seq, (payload, reply)) in (first..).zip(waiting.drain(..taken)) {
-                    waiting_bytes -= format::frame_len(payload.len());
+                for (seq, (record, reply)) in (first..).zip(waiting.drain(..taken)) {
+                    waiting_bytes -= format::frame_len(record.payload.len());
                     let _ = reply.send(Ok(seq));
                 }
             }
             Err(error @ Error::RecordTooLarge { .. }) => {
-                if let Some((payload, reply)) = waiting.pop_front() {
-                    waiting_bytes -= format::frame_len(payload.len());
+                if let Some((record, reply)) = waiting.pop_front() {
+                    waiting_bytes -= format::frame_len(record.payload.len());
                     let _ = reply.send(Err(error));
                 }
             }

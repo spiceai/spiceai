@@ -21,7 +21,7 @@ app = { path = "../app" }
 arrow.workspace = true
 arrow-csv.workspace = true
 arrow-flight = { workspace = true, features = ["flight-sql"] }
-arrow-ipc.workspace = true
+arrow-ipc = { workspace = true, features = ["lz4"] }
 arrow-json.workspace = true
 arrow-row.workspace = true
 arrow-schema = { workspace = true, features = ["serde"] }
