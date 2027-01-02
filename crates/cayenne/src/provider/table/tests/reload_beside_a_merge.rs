@@ -278,7 +278,15 @@ async fn a_reload_puts_no_snapshot_back_that_a_bake_replaced() {
     }));
     let baking = tokio::spawn({
         let table = Arc::clone(&table);
-        async move { table.bake_seq_prefix_protected_snapshots().await }
+        async move {
+            loop {
+                if table.bake_seq_prefix_protected_snapshots().await? {
+                    return Ok::<_, Error>(());
+                }
+                // An append's own upkeep can hold the compaction lock.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     });
     within("the bake chose its inputs", plan_ends)
         .await
@@ -291,9 +299,10 @@ async fn a_reload_puts_no_snapshot_back_that_a_bake_replaced() {
         .await
         .expect("the reload read the snapshots");
     bake.send(()).expect("the bake waits");
-    let baked = within("the bake ends", baking).await;
-    let baked = baked.expect("join").expect("bake");
-    assert!(baked, "premise: the bake merged");
+    within("the bake ends", baking)
+        .await
+        .expect("join")
+        .expect("bake");
     assert!(table.deletion_index_len() < deletes, "premise: it pruned");
     let left = table.protected_snapshot_ids();
     publish.send(()).expect("the reload waits");

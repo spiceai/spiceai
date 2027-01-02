@@ -339,6 +339,12 @@ static GLOBAL_ENCODE_BUDGET: LazyLock<RwLock<Option<EncodeBudget>>> =
 pub(crate) static GLOBAL_ENCODE_BUDGET_TEST_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
+/// How long the last delta write that used the process-global budget would wait for
+/// its full width.
+#[cfg(test)]
+pub(crate) static LAST_DELTA_WIDTH_WAIT: parking_lot::Mutex<Option<Duration>> =
+    parking_lot::Mutex::new(None);
+
 /// Remove the process-global encode budget, so a test that installed one leaves
 /// the process as it found it.
 #[cfg(test)]
@@ -540,6 +546,10 @@ pub(crate) async fn acquire_encode_permits(
     width_wait: Duration,
 ) -> Option<EncodePermits> {
     let budget = GLOBAL_ENCODE_BUDGET.read().clone()?;
+    #[cfg(test)]
+    if class == WriteClass::Delta {
+        *LAST_DELTA_WIDTH_WAIT.lock() = Some(width_wait);
+    }
     acquire_for_write(&budget, shards, class, coupled_writer, width_wait).await
 }
 

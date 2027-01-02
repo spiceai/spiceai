@@ -4252,9 +4252,20 @@ async fn the_writer_runs_one_merge_beside_others() {
             })
         }
     }));
+    recorded_compactions::take(trio.name);
     let first = table.merge_small_files_beside_others().await;
     assert_eq!(first.expect("a pass"), Some(true));
     assert_eq!(*second.lock(), Some(Some(false)), "one runs");
-    assert_eq!(trio.outcomes(), [CompactionOutcome::Committed]);
+    assert_eq!(
+        recorded_compactions::take(trio.name),
+        [
+            (
+                CompactionKind::SubsetCurrent,
+                CompactionOutcome::DeclinedLockBusy
+            ),
+            (CompactionKind::SubsetCurrent, CompactionOutcome::Committed)
+        ],
+        "the second finds the first running, not a lack of files"
+    );
     trio.assert_rows().await;
 }
