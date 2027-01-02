@@ -71090,11 +71090,14 @@ impl CayenneTableProvider {
                         None,
                     )?;
                     let batches = stream.collect::<std::result::Result<Vec<_>, _>>()?;
-                    Ok((id, batches))
+                    Ok((
+                        id,
+                        arrow_tools::batch_bytes::RetainedBatches::from_ipc_decoded(batches),
+                    ))
                 })
                 .collect::<datafusion_common::Result<Vec<_>>>()?;
             for (id, batches) in exports {
-                rows.hold(id, batches);
+                rows.hold_replayed(id, batches);
             }
             Ok(())
         })
