@@ -18,6 +18,7 @@ limitations under the License.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use crate::catalog_filter::TableSelector;
 use async_trait::async_trait;
@@ -26,7 +27,7 @@ use datafusion::error::Result as DFResult;
 use futures::future::join_all;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use iceberg_datafusion::IcebergTableProvider;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use util::single_line;
 
 use crate::RefreshableCatalogProvider;
@@ -55,6 +56,8 @@ pub struct IcebergCatalogProvider {
     catalog: Arc<dyn Catalog>,
     /// Optional root namespace to scope namespace discovery.
     root_namespace: Option<NamespaceIdent>,
+    /// How long each listing and table load of a load or refresh may take.
+    request_limit: Option<Duration>,
     /// Which discovered tables the catalog registers.
     selector: TableSelector,
     /// Optional hook to wrap each loaded table provider (see
@@ -94,9 +97,27 @@ impl IcebergCatalogProvider {
         selector: &TableSelector,
         table_wrapper: Option<CatalogTableWrapper>,
     ) -> Result<Self> {
+        Self::try_new_with_request_limit(client, root_namespace, selector, table_wrapper, None)
+            .await
+    }
+
+    /// Like [`Self::try_new`], giving up on a listing or a table load, here or in a later
+    /// refresh, that takes longer than `request_limit`, all its pages and any token request
+    /// included. A request that never ends would otherwise stop both.
+    ///
+    /// Queries and writes keep the limits of `client`: a write that is given up may still be
+    /// applied.
+    pub async fn try_new_with_request_limit(
+        client: Arc<dyn Catalog>,
+        root_namespace: Option<NamespaceIdent>,
+        selector: &TableSelector,
+        table_wrapper: Option<CatalogTableWrapper>,
+        request_limit: Option<Duration>,
+    ) -> Result<Self> {
         let schemas = Self::load_schemas(
             Arc::clone(&client),
             root_namespace.as_ref(),
+            request_limit,
             selector,
             table_wrapper.as_ref(),
             &HashMap::new(),
@@ -106,10 +127,45 @@ impl IcebergCatalogProvider {
         Ok(IcebergCatalogProvider {
             catalog: client,
             root_namespace,
+            request_limit,
             selector: selector.clone(),
             table_wrapper,
             schemas: RwLock::new(schemas),
         })
+    }
+
+    /// Refreshes the catalog without the request limit, for a statement that has already changed
+    /// the catalog: giving up would report it as failed.
+    pub async fn refresh_without_limit(&self) -> Result<()> {
+        self.refresh_schemas(None).await
+    }
+
+    async fn refresh_schemas(&self, request_limit: Option<Duration>) -> Result<()> {
+        let previous = self
+            .schemas
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let new_schemas = Self::load_schemas(
+            Arc::clone(&self.catalog),
+            self.root_namespace.as_ref(),
+            request_limit,
+            &self.selector,
+            self.table_wrapper.as_ref(),
+            &previous,
+        )
+        .await?;
+
+        match self.schemas.write() {
+            Ok(mut schemas) => {
+                *schemas = new_schemas;
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = new_schemas;
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns a reference to the underlying Iceberg catalog client.
@@ -133,47 +189,54 @@ impl IcebergCatalogProvider {
     async fn load_schemas(
         client: Arc<dyn Catalog>,
         root_namespace: Option<&NamespaceIdent>,
+        request_limit: Option<Duration>,
         selector: &TableSelector,
         table_wrapper: Option<&CatalogTableWrapper>,
         previous: &HashMap<String, Arc<dyn SchemaProvider>>,
     ) -> Result<HashMap<String, Arc<dyn SchemaProvider>>> {
-        // Create the semaphore first, so we can use it in the closures below
-        let load_semaphore = Arc::new(Semaphore::new(10));
+        let requests = Arc::new(LoadRequests {
+            permits: Semaphore::new(10),
+            limit: request_limit,
+        });
 
         // Keep each child namespace as a full `NamespaceIdent`. A REST catalog
         // returns children of `root_namespace` as multi-level identifiers (e.g.
         // `["spice", "public"]`); splitting them into single-level identifiers
         // would list tables under `/v1/namespaces/public` instead of
         // `/v1/namespaces/spice%1Fpublic`.
-        let child_namespaces: Vec<NamespaceIdent> =
-            match client.list_namespaces(root_namespace).await {
-                Ok(namespaces) => namespaces,
-                Err(e) => match e.kind() {
-                    iceberg::ErrorKind::DataInvalid => {
-                        // Unfortunately, there isn't a better way to handle this
-                        let err_msg = e.to_string();
+        let child_namespaces: Vec<NamespaceIdent> = match requests
+            .within_limit(
+                || "list the namespaces".to_string(),
+                client.list_namespaces(root_namespace),
+            )
+            .await?
+        {
+            Ok(namespaces) => namespaces,
+            Err(e) => match e.kind() {
+                iceberg::ErrorKind::DataInvalid => {
+                    // Unfortunately, there isn't a better way to handle this
+                    let err_msg = e.to_string();
 
-                        if let Some(namespace) = root_namespace
-                            && (err_msg.contains("NoSuchNamespaceException")
-                                || err_msg.contains("Namespace does not exist"))
-                        {
-                            return Err(Error::NamespaceDoesNotExist {
-                                namespace: namespace.join("."),
-                            });
-                        }
-
-                        return Err(handle_iceberg_error(e));
+                    if let Some(namespace) = root_namespace
+                        && (err_msg.contains("NoSuchNamespaceException")
+                            || err_msg.contains("Namespace does not exist"))
+                    {
+                        return Err(Error::NamespaceDoesNotExist {
+                            namespace: namespace.join("."),
+                        });
                     }
-                    _ => return Err(handle_iceberg_error(e)),
-                },
-            };
+
+                    return Err(handle_iceberg_error(e));
+                }
+                _ => return Err(handle_iceberg_error(e)),
+            },
+        };
 
         let loads = join_all(child_namespaces.iter().map(|namespace| {
-            let semaphore_clone = Arc::clone(&load_semaphore);
             IcebergSchemaProvider::try_new(
                 Arc::clone(&client),
                 namespace.clone(),
-                semaphore_clone,
+                Arc::clone(&requests),
                 selector,
                 table_wrapper.cloned(),
                 previous.get(&schema_name_for_namespace(namespace)).cloned(),
@@ -217,6 +280,38 @@ impl IcebergCatalogProvider {
         }
 
         Ok(schemas)
+    }
+}
+
+/// Bounds the requests of one load of a catalog.
+pub(crate) struct LoadRequests {
+    permits: Semaphore,
+    limit: Option<Duration>,
+}
+
+impl LoadRequests {
+    async fn permit(&self) -> Result<SemaphorePermit<'_>> {
+        self.permits
+            .acquire()
+            .await
+            .map_err(|e| Error::SemaphoreError { source: e })
+    }
+
+    /// Waits for `request`, for no longer than the limit. `describe` names it in the error.
+    async fn within_limit<T>(
+        &self,
+        describe: impl FnOnce() -> String,
+        request: impl Future<Output = T>,
+    ) -> Result<T> {
+        let Some(limit) = self.limit else {
+            return Ok(request.await);
+        };
+        tokio::time::timeout(limit, request)
+            .await
+            .map_err(|_| Error::NoAnswer {
+                request: describe(),
+                limit,
+            })
     }
 }
 
@@ -272,30 +367,7 @@ impl CatalogProvider for IcebergCatalogProvider {
 #[async_trait]
 impl RefreshableCatalogProvider for IcebergCatalogProvider {
     async fn refresh(&self) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let previous = self
-            .schemas
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let new_schemas = Self::load_schemas(
-            Arc::clone(&self.catalog),
-            self.root_namespace.as_ref(),
-            &self.selector,
-            self.table_wrapper.as_ref(),
-            &previous,
-        )
-        .await?;
-
-        match self.schemas.write() {
-            Ok(mut schemas) => {
-                *schemas = new_schemas;
-            }
-            Err(poisoned) => {
-                *poisoned.into_inner() = new_schemas;
-            }
-        }
-
-        Ok(())
+        Ok(self.refresh_schemas(self.request_limit).await?)
     }
 }
 
@@ -325,13 +397,13 @@ impl IcebergSchemaProvider {
     /// # Arguments
     /// * `client` - The Iceberg catalog client
     /// * `namespace` - The namespace containing the tables
-    /// * `load_semaphore` - Semaphore to limit concurrent table loads
+    /// * `requests` - Bounds the requests of the load
     /// * `selector` - Which discovered tables the catalog registers
     /// * `previous` - This namespace's schema from the previous load, if any
     pub(crate) async fn try_new(
         client: Arc<dyn Catalog>,
         namespace: NamespaceIdent,
-        load_semaphore: Arc<Semaphore>,
+        requests: Arc<LoadRequests>,
         selector: &TableSelector,
         table_wrapper: Option<CatalogTableWrapper>,
         previous: Option<Arc<dyn SchemaProvider>>,
@@ -339,7 +411,7 @@ impl IcebergSchemaProvider {
         let (tables, loads) = Self::load_tables(
             Arc::clone(&client),
             &namespace,
-            load_semaphore,
+            requests,
             selector,
             table_wrapper.as_ref(),
             previous.as_deref(),
@@ -394,15 +466,27 @@ impl IcebergSchemaProvider {
     async fn load_tables(
         client: Arc<dyn Catalog>,
         namespace: &NamespaceIdent,
-        load_semaphore: Arc<Semaphore>,
+        requests: Arc<LoadRequests>,
         selector: &TableSelector,
         table_wrapper: Option<&CatalogTableWrapper>,
         previous: Option<&dyn SchemaProvider>,
     ) -> Result<(HashMap<String, Arc<dyn TableProvider>>, Loads)> {
-        let table_names: Vec<_> = client
-            .list_tables(namespace)
-            .await
-            .map_err(handle_iceberg_error)?
+        let listing = {
+            // With a limit, a listing takes a permit, so that it does not spend its time waiting
+            // for the service to answer the listings of the other namespaces.
+            let _permit = match requests.limit {
+                Some(_) => Some(requests.permit().await?),
+                None => None,
+            };
+            requests
+                .within_limit(
+                    || format!("list the tables of namespace '{}'", namespace.join(".")),
+                    client.list_tables(namespace),
+                )
+                .await?
+                .map_err(handle_iceberg_error)?
+        };
+        let table_names: Vec<_> = listing
             .into_iter()
             // Iceberg matches against the fully qualified `TableIdent`, not
             // `"{schema}.{table}"` -- both halves of the selector see that name.
@@ -413,7 +497,7 @@ impl IcebergSchemaProvider {
             Self::load_table(
                 Arc::clone(&client),
                 Arc::new(name.clone()),
-                Arc::clone(&load_semaphore),
+                Arc::clone(&requests),
                 table_wrapper.cloned(),
             )
         }))
@@ -453,22 +537,27 @@ impl IcebergSchemaProvider {
     async fn load_table(
         catalog: Arc<dyn Catalog>,
         table_name: Arc<TableIdent>,
-        semaphore: Arc<Semaphore>,
+        requests: Arc<LoadRequests>,
         table_wrapper: Option<CatalogTableWrapper>,
     ) -> Result<Option<Arc<dyn TableProvider>>> {
-        // Acquire a permit from the semaphore to limit concurrent table loads
-        let _permit = semaphore
-            .acquire()
-            .await
-            .map_err(|e| Error::SemaphoreError { source: e })?;
+        // Limit concurrent table loads
+        let _permit = requests.permit().await?;
+        let describe = || format!("load table '{table_name}'");
 
-        match catalog.load_table(&table_name).await {
-            Ok(_) => match IcebergTableProvider::try_new(
-                Arc::clone(&catalog),
-                table_name.namespace().clone(),
-                table_name.name().to_string(),
-            )
-            .await
+        match requests
+            .within_limit(describe, catalog.load_table(&table_name))
+            .await?
+        {
+            Ok(_) => match requests
+                .within_limit(
+                    describe,
+                    IcebergTableProvider::try_new(
+                        Arc::clone(&catalog),
+                        table_name.namespace().clone(),
+                        table_name.name().to_string(),
+                    ),
+                )
+                .await?
             {
                 Ok(provider) => {
                     // Wrap in IcebergDeletionProvider so that
@@ -695,6 +784,7 @@ mod tests {
         let schemas = IcebergCatalogProvider::load_schemas(
             catalog,
             Some(&root),
+            None,
             &TableSelector::new(None, None),
             None,
             &HashMap::new(),
@@ -929,6 +1019,88 @@ mod tests {
             Arc::ptr_eq(&catalog.schema("hr").expect("hr is kept"), &hr),
             "a namespace whose tables cannot be listed keeps its schema"
         );
+    }
+
+    /// Makes the next `times` requests for `route` wait far longer than any limit here.
+    async fn leave_unanswered(server: &wiremock::MockServer, route: &str, times: u64) {
+        use wiremock::matchers::{method, path};
+
+        wiremock::Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_delay(Duration::from_hours(1)))
+            .up_to_n_times(times)
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    /// A request that gets no answer fails the load, or the part of a refresh that needs it, at
+    /// the limit. Without one it is waited for.
+    #[tokio::test]
+    async fn a_request_without_an_answer_is_given_up_at_the_limit() {
+        const LIMIT: Duration = Duration::from_secs(2);
+        let everything = TableSelector::new(None, None);
+        let server = wiremock::MockServer::start().await;
+        mount_rest_catalog(&server, &[("sales", Some(&["orders", "returns"]))], &[]).await;
+        let client = rest_catalog(&server).await;
+
+        leave_unanswered(&server, "/v1/namespaces", 2).await;
+        let load = |limit| {
+            IcebergCatalogProvider::try_new_with_request_limit(
+                Arc::clone(&client),
+                None,
+                &everything,
+                None,
+                limit,
+            )
+        };
+        tokio::time::timeout(LIMIT * 2, load(None))
+            .await
+            .expect_err("without a limit the load still waits");
+        let error = load(Some(LIMIT))
+            .await
+            .expect_err("the load fails at the limit");
+        assert_eq!(
+            error.to_string(),
+            "Could not list the namespaces within 2s, because the Iceberg catalog service, or the service that issues its tokens, did not finish answering. Verify that both, and any proxy in front of them, are healthy. For details, visit: https://spiceai.org/docs/components/catalogs/iceberg/deployment"
+        );
+
+        let catalog = load(Some(LIMIT)).await.expect("the next load is answered");
+        assert_eq!(
+            sorted_table_names(&catalog, "sales"),
+            vec!["orders", "returns"]
+        );
+        let orders = table_of(&catalog, "sales", "orders").await;
+        let returns = table_of(&catalog, "sales", "returns").await;
+
+        leave_unanswered(&server, "/v1/namespaces/sales/tables/returns", 1).await;
+        catalog
+            .refresh()
+            .await
+            .expect("the refresh ends without the table");
+        assert!(
+            Arc::ptr_eq(&table_of(&catalog, "sales", "returns").await, &returns),
+            "the table that got no answer keeps its provider"
+        );
+        assert!(
+            !Arc::ptr_eq(&table_of(&catalog, "sales", "orders").await, &orders),
+            "the table that was answered is reloaded"
+        );
+
+        leave_unanswered(&server, "/v1/namespaces/sales/tables", 1).await;
+        catalog
+            .refresh()
+            .await
+            .expect_err("a refresh that cannot list any table fails at the limit");
+        catalog
+            .refresh()
+            .await
+            .expect("the next refresh is answered");
+
+        leave_unanswered(&server, "/v1/namespaces", 1).await;
+        tokio::time::timeout(LIMIT * 2, catalog.refresh_without_limit())
+            .await
+            .expect_err("a refresh without the limit still waits");
     }
 
     const NAMESPACE: &str = "guard_ns";

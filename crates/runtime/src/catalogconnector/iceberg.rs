@@ -136,6 +136,9 @@ impl Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// How long each listing and table load may take when the catalog loads or refreshes.
+const REST_CATALOG_REQUEST_LIMIT: std::time::Duration = std::time::Duration::from_mins(2);
+
 #[derive(Clone)]
 pub struct IcebergCatalog {
     params: Parameters,
@@ -463,11 +466,12 @@ impl CatalogConnector for IcebergCatalog {
         .await?;
         let catalog_client = RestCatalog::new(catalog_config);
 
-        let catalog_provider = IcebergCatalogProvider::try_new(
+        let catalog_provider = IcebergCatalogProvider::try_new_with_request_limit(
             Arc::new(catalog_client),
             namespace.map(|n| n.name().clone()),
             &table_selector(catalog),
             table_wrapper,
+            Some(REST_CATALOG_REQUEST_LIMIT),
         )
         .await
         .map_err(|e| super::Error::UnableToGetCatalogProvider {

@@ -56,6 +56,14 @@ pub enum Error {
         source: Box<iceberg::Error>,
     },
 
+    #[snafu(display(
+        "Could not {request} within {limit:?}, because the Iceberg catalog service, or the service that issues its tokens, did not finish answering. Verify that both, and any proxy in front of them, are healthy. For details, visit: https://spiceai.org/docs/components/catalogs/iceberg/deployment"
+    ))]
+    NoAnswer {
+        request: String,
+        limit: std::time::Duration,
+    },
+
     #[snafu(display("TLS/SSL certificate error connecting to {}: {}", url, detail))]
     CertificateError {
         url: String,

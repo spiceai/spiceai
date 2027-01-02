@@ -1,5 +1,5 @@
 name: iceberg-catalog-unanswered
-duration: 31s
+duration: 125s
 description: >
   An Iceberg catalog service that accepts one request and never answers it does
   not keep the catalog from loading: Spice gives up on that request and asks
@@ -79,4 +79,5 @@ steps:
     eventually: 30s
   - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'stalls' AND table_schema = 'sales'
     expect: { rows: [[late_orders]] }
-    eventually: 150s
+    eventually: 240s
+  - assert-log: { contains: ["Could not list the namespaces within 120s, because the Iceberg catalog service"] }
