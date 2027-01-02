@@ -217,6 +217,44 @@ impl CloudClient {
         map_cloud_error(self.org.as_deref())(error)
     }
 
+    /// Override the request timeout (default: 30 s).
+    pub fn with_timeout(self, timeout: std::time::Duration) -> Result<Self> {
+        let Self { inner, org } = self;
+        let inner = inner
+            .with_timeout(timeout)
+            .map_err(map_cloud_error(org.as_deref()))?;
+        Ok(Self { inner, org })
+    }
+
+    /// Send a Management API request as-is and return the response whatever
+    /// its status. See [`InnerCloudClient::request`]: the path stays on the
+    /// API, and the credential is redacted from the body.
+    pub async fn request(
+        &self,
+        method: reqwest::Method,
+        path_and_query: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<spice_cloud_client::RawResponse> {
+        self.inner
+            .request(method, path_and_query, body)
+            .await
+            .map_err(|error| self.err(error))
+    }
+
+    /// The CLI error for a passthrough response that did not succeed, coded
+    /// and worded as the typed commands code and word the same status.
+    pub fn status_error(&self, status: reqwest::StatusCode, request: &str) -> Error {
+        use spice_cloud_client::error::Error as CloudError;
+        let message = format!("{request} returned HTTP {status}");
+        self.err(match status.as_u16() {
+            401 => CloudError::Unauthorized { message },
+            403 => CloudError::Forbidden { message },
+            404 => CloudError::NotFound { message },
+            409 => CloudError::Conflict { message },
+            status => CloudError::Api { status, message },
+        })
+    }
+
     /// Exchange `OAuth2` client credentials for an access token.
     pub async fn exchange_client_credentials(
         &self,
@@ -729,6 +767,12 @@ pub(crate) fn get_base_url() -> String {
     CLOUD_API_BASE_URL.to_string()
 }
 
+/// [`spice_cloud_client::check_management_path`], as a CLI error, so a bad
+/// path is refused before any credential is loaded.
+pub(crate) fn check_management_path(path_and_query: &str) -> Result<()> {
+    spice_cloud_client::check_management_path(path_and_query).map_err(map_cloud_error(None))
+}
+
 fn api_base_url_from_legacy_portal(base_url: &str) -> String {
     match base_url.trim_end_matches('/') {
         "https://spice.ai" => "https://api.spice.ai".to_string(),
@@ -1045,6 +1089,11 @@ fn map_cloud_error(org: Option<&str>) -> impl Fn(spice_cloud_client::error::Erro
             CloudError::Api { status, message } => Error::cloud(
                 CloudErrorCode::ApiError,
                 format!("Spice Cloud request failed with status {status}: {message}"),
+            ),
+            CloudError::InvalidPath { message } => Error::cloud_with_hint(
+                CloudErrorCode::InvalidRequest,
+                format!("Invalid Management API path: {message}."),
+                "Pass a Management API path that starts with /v1/, such as /v1/projects.",
             ),
             CloudError::HttpRequest { source } => Error::HttpRequestFailed { source },
             CloudError::ResponseTooLarge { limit } => Error::InvalidResponse {
