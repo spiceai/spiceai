@@ -244,6 +244,7 @@ arrow-json = "60.3.0"
 arrow-odbc = "27.1.0" # 27.1 accepts arrow ">=29, <61", so it resolves to the workspace Arrow 60
 arrow-row = "60.3.0"
 arrow-schema = "60.3.0"
+arrow-select = "60.3.0"
 async-openai = { git = "https://github.com/spiceai/async-openai", rev = "652040f216286ae8dff15c128fdcc58388a83ed3", features = [
     "byot",
     "embedding",
@@ -370,6 +371,7 @@ imap-proto = "0.16.7"
 indexmap = "2"
 insta = { version = "1.46.3", features = ["filters"] }
 itertools = "0.14"
+libgit2-sys = { version = "0.18", default-features = false }
 linkme = "0.3.35"
 log = "0.4.22"
 logos = "0.16.1"

@@ -15,10 +15,28 @@ limitations under the License.
 */
 
 //! Local file system registry for Spicepods.
+//!
+//! A local Spicepod is copied into `spicepods/<name>` the same way a registry
+//! package is installed: into a new staging directory first, then moved into
+//! place, with every directory on the way opened without following a link. A
+//! link planted at `spicepods`, at `spicepods/<name>`, or inside an earlier
+//! install therefore never redirects a write outside the Spicepod directory.
+//!
+//! The Spicepod is read the same way, without following a link: it may come
+//! from someone else, and a link in it to a file outside it, or a named pipe or
+//! device in it, would copy what it stands for into the project. A local
+//! Spicepod may hold only regular files and directories, and anything else
+//! fails the install before anything is installed.
 
+use super::install_dir::{
+    ChildDirFailure, Entry, InstallDir, OpenedFile, Staging, child_dir, linked_install_path, list,
+    open_pods_dir, promote,
+};
 use super::{Error, IoSnafu, Result};
 use snafu::ResultExt;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 const GENERIC_MANIFEST: &str = "spicepod.yaml";
@@ -84,19 +102,52 @@ impl LocalFileRegistry {
             }
         })?;
 
+        let origin = format!("'{}'", source_path.display());
         let destination_dir = pods_dir.join(&pod_name);
+        let local = LocalSource {
+            pod: &pod_name,
+            origin: &origin,
+        };
+        let manifest_name = source_manifest
+            .file_name()
+            .ok_or_else(|| Error::InvalidSpicepod {
+                path: source_path.display().to_string(),
+            })?;
 
-        std::fs::create_dir_all(pods_dir).context(IoSnafu {
-            operation: "create directory",
-            path: pods_dir.display().to_string(),
-        })?;
+        // `spicepods` is reached from the project directory without following
+        // a link, as for a registry package.
+        let pods = open_pods_dir(pods_dir, &pod_name, &origin)?;
         let canonical_pods_dir = std::fs::canonicalize(pods_dir).context(IoSnafu {
             operation: "canonicalize",
             path: pods_dir.display().to_string(),
         })?;
-        let comparable_destination_dir =
-            comparable_destination_dir(&destination_dir, &canonical_pods_dir, &pod_name)?;
+        let existing = pods.entry(OsStr::new(&pod_name)).context(IoSnafu {
+            operation: "inspect",
+            path: destination_dir.display().to_string(),
+        })?;
 
+        // Re-adding a pod that is already where it would be installed (for
+        // example `spice add ./spicepods/<pod>`, or a `spicepods/<pod>` link to
+        // the source) copies nothing. A link to anywhere else is refused: it
+        // would put the copy wherever it points.
+        let installs_in_place = match &existing {
+            Entry::Directory(_) | Entry::Link => is_same_directory(&destination_dir, &source_path),
+            Entry::Missing | Entry::Other => false,
+        };
+        if matches!(existing, Entry::Link) && !installs_in_place {
+            return Err(linked_install_path(
+                &pod_name,
+                &origin,
+                &pods,
+                &destination_dir,
+            ));
+        }
+
+        let comparable_destination_dir = if installs_in_place {
+            source_path.clone()
+        } else {
+            canonical_pods_dir.join(&pod_name)
+        };
         if !local_paths_equal(&source_path, &comparable_destination_dir)
             && (local_path_starts_with(&comparable_destination_dir, &source_path)
                 || local_path_starts_with(&source_path, &canonical_pods_dir))
@@ -107,41 +158,154 @@ impl LocalFileRegistry {
             });
         }
 
-        // Create destination directory
-        std::fs::create_dir_all(&destination_dir).context(IoSnafu {
-            operation: "create directory",
-            path: destination_dir.display().to_string(),
-        })?;
-
-        // Copy all files from source to the installed dependency directory.
-        // When the source path is identical to the destination (e.g. `spice add ./spicepods/<pod>`
-        // run from the app root, or re-adding an already-installed local pod), skip the copy but
-        // still ensure the installed dependency directory has the canonical manifest name.
-        if local_paths_equal(&source_path, &comparable_destination_dir) {
-            normalize_manifest(&source_manifest, &destination_dir, &source_pod_name)?;
+        // When the source is the installed dependency directory, skip the copy
+        // but still ensure it has the canonical manifest name.
+        if installs_in_place {
+            let installed = match existing {
+                Entry::Directory(installed) => installed,
+                Entry::Link | Entry::Missing | Entry::Other => InstallDir::open(&source_path)
+                    .context(IoSnafu {
+                        operation: "open directory",
+                        path: source_path.display().to_string(),
+                    })?,
+            };
+            normalize_manifest(manifest_name, &installed, &source_pod_name, &local)?;
             return Ok(destination_dir);
         }
 
-        copy_dir_recursive(&source_path, &destination_dir)?;
-        normalize_manifest(&source_manifest, &destination_dir, &source_pod_name)?;
+        // Copy the whole Spicepod into a new directory inside `spicepods`, then
+        // move it into place. An earlier install is written over only after
+        // the copy has finished, and never through a link inside it.
+        let source_dir = InstallDir::open(&source_path).context(IoSnafu {
+            operation: "open directory",
+            path: source_path.display().to_string(),
+        })?;
+        let staged = Staging::create(&pods)?;
+        copy_dir_recursive(&source_dir, &staged.dir, Path::new(""), &local)?;
+        write_canonical_manifest(manifest_name, &staged.dir, &local)?;
+        let installed_path = promote(staged, &pods, &pod_name, &pod_name, &origin)?;
 
-        Ok(destination_dir)
+        // An earlier install can hold a manifest under another name, which
+        // would shadow the new one.
+        match pods.entry(OsStr::new(&pod_name)).context(IoSnafu {
+            operation: "inspect",
+            path: destination_dir.display().to_string(),
+        })? {
+            Entry::Directory(installed) => {
+                remove_non_canonical_manifests(&installed, &source_pod_name)?;
+            }
+            Entry::Link => {
+                return Err(linked_install_path(
+                    &pod_name,
+                    &origin,
+                    &pods,
+                    &destination_dir,
+                ));
+            }
+            Entry::Missing | Entry::Other => {
+                return Err(Error::Io {
+                    operation: "install",
+                    path: destination_dir.display().to_string(),
+                    source: std::io::Error::from(std::io::ErrorKind::NotADirectory),
+                });
+            }
+        }
+
+        Ok(installed_path)
     }
 }
 
-fn normalize_manifest(
-    source_manifest: &Path,
-    destination_dir: &Path,
-    pod_name: &str,
-) -> Result<()> {
-    let destination_manifest = destination_dir.join(GENERIC_MANIFEST);
-    if source_manifest.file_name().and_then(|name| name.to_str()) != Some(GENERIC_MANIFEST) {
-        std::fs::copy(source_manifest, &destination_manifest).context(IoSnafu {
-            operation: "copy file",
-            path: source_manifest.display().to_string(),
-        })?;
+/// Whether `left` and `right` lead to the same directory, following links.
+fn is_same_directory(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match (std::fs::metadata(left), std::fs::metadata(right)) {
+            (Ok(left), Ok(right)) => {
+                left.is_dir() && left.dev() == right.dev() && left.ino() == right.ino()
+            }
+            _ => false,
+        }
     }
-    remove_non_canonical_manifests(destination_dir, pod_name)
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+            (Ok(left), Ok(right)) => local_paths_equal(&left, &right),
+            _ => false,
+        }
+    }
+}
+
+/// The local Spicepod being installed, for errors about what it holds.
+struct LocalSource<'a> {
+    pod: &'a str,
+    /// The quoted directory it is copied from.
+    origin: &'a str,
+}
+
+impl LocalSource<'_> {
+    /// The error for `path`, relative to the Spicepod directory, being `kind`.
+    fn unsupported(&self, path: &Path, kind: &'static str) -> Error {
+        Error::UnsupportedLocalEntry {
+            pod: self.pod.to_string(),
+            origin: self.origin.to_string(),
+            path: path.display().to_string(),
+            kind,
+        }
+    }
+}
+
+const SYMBOLIC_LINK: &str = "a symbolic link";
+const NOT_REGULAR: &str = "neither a regular file nor a directory";
+
+/// Give the installed dependency directory `installed` the canonical manifest
+/// name, and remove every other manifest name, all without following a link.
+fn normalize_manifest(
+    manifest_name: &OsStr,
+    installed: &InstallDir,
+    pod_name: &str,
+    local: &LocalSource<'_>,
+) -> Result<()> {
+    write_canonical_manifest(manifest_name, installed, local)?;
+    remove_non_canonical_manifests(installed, pod_name)
+}
+
+/// Write the manifest `manifest_name` in `dir` again as `spicepod.yaml` there,
+/// unless it already has that name. The manifest is read only when it is a
+/// regular file.
+fn write_canonical_manifest(
+    manifest_name: &OsStr,
+    dir: &InstallDir,
+    local: &LocalSource<'_>,
+) -> Result<()> {
+    if manifest_name == OsStr::new(GENERIC_MANIFEST) {
+        return Ok(());
+    }
+    let manifest_path = dir.child_path(manifest_name);
+    let read_error = || IoSnafu {
+        operation: "copy file",
+        path: manifest_path.display().to_string(),
+    };
+    let mut manifest = match dir.open_regular_file(manifest_name).context(read_error())? {
+        OpenedFile::Regular(file) => file,
+        OpenedFile::Link => return Err(local.unsupported(Path::new(manifest_name), SYMBOLIC_LINK)),
+        OpenedFile::NotRegular => {
+            return Err(local.unsupported(Path::new(manifest_name), NOT_REGULAR));
+        }
+    };
+    let mut contents = Vec::new();
+    manifest.read_to_end(&mut contents).context(read_error())?;
+    let destination = dir.child_path(OsStr::new(GENERIC_MANIFEST));
+    let mut file = dir
+        .create_file(OsStr::new(GENERIC_MANIFEST))
+        .context(IoSnafu {
+            operation: "copy file",
+            path: destination.display().to_string(),
+        })?;
+    file.write_all(&contents).context(IoSnafu {
+        operation: "copy file",
+        path: destination.display().to_string(),
+    })
 }
 
 fn find_manifest(source_path: &Path, pod_name: &str) -> Option<PathBuf> {
@@ -168,21 +332,6 @@ fn push_unique_candidate(candidate_names: &mut Vec<String>, candidate_name: Stri
     if !candidate_names.contains(&candidate_name) {
         candidate_names.push(candidate_name);
     }
-}
-
-fn comparable_destination_dir(
-    destination_dir: &Path,
-    canonical_pods_dir: &Path,
-    pod_name: &str,
-) -> Result<PathBuf> {
-    if destination_dir.exists() {
-        return std::fs::canonicalize(destination_dir).context(IoSnafu {
-            operation: "canonicalize",
-            path: destination_dir.display().to_string(),
-        });
-    }
-
-    Ok(canonical_pods_dir.join(pod_name))
 }
 
 fn local_paths_equal(left: &Path, right: &Path) -> bool {
@@ -248,59 +397,98 @@ fn manifest_aliases(pod_name: &str) -> Vec<String> {
     aliases
 }
 
-fn remove_non_canonical_manifests(destination_dir: &Path, pod_name: &str) -> Result<()> {
+fn remove_non_canonical_manifests(installed: &InstallDir, pod_name: &str) -> Result<()> {
     let aliases: HashSet<String> = manifest_aliases(pod_name).into_iter().collect();
     for alias in aliases {
         if alias == GENERIC_MANIFEST {
             continue;
         }
-        let alias_path = destination_dir.join(&alias);
-        if alias_path.exists() {
-            std::fs::remove_file(&alias_path).context(IoSnafu {
-                operation: "remove file",
-                path: alias_path.display().to_string(),
-            })?;
-        }
+        installed.remove_file(OsStr::new(&alias)).context(IoSnafu {
+            operation: "remove file",
+            path: installed
+                .child_path(OsStr::new(&alias))
+                .display()
+                .to_string(),
+        })?;
     }
     Ok(())
 }
 
-/// Recursively copy a directory and its contents.
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    for entry in std::fs::read_dir(src).context(IoSnafu {
-        operation: "read directory",
-        path: src.display().to_string(),
-    })? {
-        let entry = entry.context(IoSnafu {
-            operation: "read directory entry",
-            path: src.display().to_string(),
-        })?;
-
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-
-        if entry
-            .file_type()
-            .context(IoSnafu {
-                operation: "get file type",
-                path: src_path.display().to_string(),
-            })?
-            .is_dir()
-        {
-            std::fs::create_dir_all(&dst_path).context(IoSnafu {
+/// Recursively copy the directory `src` of the local Spicepod into `dst`.
+/// `relative` is where `src` is in the Spicepod, for errors.
+///
+/// Every file and directory is opened relative to the directory above it
+/// without following a link, on both sides. A link in `src`, or anything that
+/// is neither a regular file nor a directory, fails the copy without being
+/// read, so nothing from outside the Spicepod is copied and nothing is written
+/// outside `dst`.
+fn copy_dir_recursive(
+    src: &InstallDir,
+    dst: &InstallDir,
+    relative: &Path,
+    local: &LocalSource<'_>,
+) -> Result<()> {
+    for (name, is_dir) in list(src)? {
+        let entry_relative = relative.join(&name);
+        if is_dir {
+            let src_dir = match src.entry(&name).context(IoSnafu {
+                operation: "read directory",
+                path: src.child_path(&name).display().to_string(),
+            })? {
+                Entry::Directory(dir) => dir,
+                Entry::Link => return Err(local.unsupported(&entry_relative, SYMBOLIC_LINK)),
+                Entry::Missing | Entry::Other => {
+                    return Err(Error::Io {
+                        operation: "read directory",
+                        path: src.child_path(&name).display().to_string(),
+                        source: std::io::Error::from(std::io::ErrorKind::NotADirectory),
+                    });
+                }
+            };
+            let dir = child_dir(dst, &name, false).map_err(|failure| Error::Io {
                 operation: "create directory",
-                path: dst_path.display().to_string(),
+                path: dst.child_path(&name).display().to_string(),
+                source: match failure {
+                    ChildDirFailure::Link => {
+                        std::io::Error::from(std::io::ErrorKind::NotADirectory)
+                    }
+                    ChildDirFailure::Io(source) => source,
+                },
             })?;
-            copy_dir_recursive(&src_path, &dst_path)?;
+            copy_dir_recursive(&src_dir, &dir, &entry_relative, local)?;
         } else {
-            std::fs::copy(&src_path, &dst_path).context(IoSnafu {
-                operation: "copy file",
-                path: src_path.display().to_string(),
-            })?;
+            copy_file(src, dst, &name, &entry_relative, local)?;
         }
     }
 
     Ok(())
+}
+
+/// Copy the regular file `name` in `src`, with its permissions, to `name` in
+/// `dst`. `relative` is where it is in the Spicepod, for errors.
+fn copy_file(
+    src: &InstallDir,
+    dst: &InstallDir,
+    name: &OsStr,
+    relative: &Path,
+    local: &LocalSource<'_>,
+) -> Result<()> {
+    let src_path = src.child_path(name);
+    let copy_error = || IoSnafu {
+        operation: "copy file",
+        path: src_path.display().to_string(),
+    };
+    let mut file = match src.open_regular_file(name).context(copy_error())? {
+        OpenedFile::Regular(file) => file,
+        OpenedFile::Link => return Err(local.unsupported(relative, SYMBOLIC_LINK)),
+        OpenedFile::NotRegular => return Err(local.unsupported(relative, NOT_REGULAR)),
+    };
+    let metadata = file.metadata().context(copy_error())?;
+    let mut destination = dst.create_file(name).context(copy_error())?;
+    std::io::copy(&mut file, &mut destination).context(copy_error())?;
+    destination
+        .set_permissions(metadata.permissions())
+        .context(copy_error())
 }
 
 #[cfg(test)]

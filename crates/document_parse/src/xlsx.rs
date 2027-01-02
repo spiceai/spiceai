@@ -22,8 +22,9 @@ use std::io::Cursor;
 use std::{any::Any, collections::HashMap, sync::Arc};
 
 use crate::{
-    Document, DocumentParser, DocumentParserFactory, DocumentType, InternalParsingSnafu, Result,
-    archive::{Limits, ensure_text_within_limit, rebuild_package},
+    Charge, Document, DocumentParser, DocumentParserFactory, DocumentType, InternalParsingSnafu,
+    ParseMemory, READER_BYTES_PER_INPUT_BYTE, Result,
+    archive::{Limits, ensure_text_within_limit, rebuild_package_charged},
 };
 
 pub struct XlsxParserFactory {}
@@ -63,16 +64,24 @@ impl DocumentParser for XlsxParser {
     /// references it. Each sheet is read twice: once to measure the text it
     /// renders to, which is checked against the text limit before anything is
     /// rendered, and once to render it.
-    async fn parse(&self, raw: &Bytes) -> Result<Arc<dyn Document>> {
+    async fn parse_within(
+        &self,
+        raw: &Bytes,
+        memory: Arc<dyn ParseMemory>,
+    ) -> Result<Arc<dyn Document>> {
         let raw = raw.clone();
-        let doc = crate::parse_blocking(DocumentType::Xlsx, move || render_workbook(&raw)).await?;
+        let charge = Charge::new(memory, DocumentType::Xlsx);
+        let doc = crate::parse_blocking(DocumentType::Xlsx, move || render_workbook(&raw, &charge))
+            .await?;
         Ok(Arc::new(doc))
     }
 }
 
-fn render_workbook(raw: &Bytes) -> Result<XlsxDocument> {
+fn render_workbook(raw: &Bytes, charge: &Charge) -> Result<XlsxDocument> {
     // calamine decompresses every part it reads without a size limit.
-    let package = rebuild_package(raw, DocumentType::Xlsx, Limits::DEFAULT)?;
+    let package = rebuild_package_charged(raw, DocumentType::Xlsx, Limits::DEFAULT, charge)?;
+    // calamine copies the parts it reads and holds the workbook's shared strings.
+    charge.grow((package.len() as u64).saturating_mul(READER_BYTES_PER_INPUT_BYTE))?;
     let mut wb: Xlsx<_> = open_workbook_from_rs(Cursor::new(package))
         .boxed()
         .context(InternalParsingSnafu {
@@ -89,6 +98,12 @@ fn render_workbook(raw: &Bytes) -> Result<XlsxDocument> {
                 .saturating_add(header_len as u64)
                 .saturating_add(sheet_len),
             DocumentType::Xlsx,
+        )?;
+        // The text's buffer at most doubles past the length it is grown to.
+        charge.grow(
+            (header_len as u64)
+                .saturating_add(sheet_len)
+                .saturating_mul(2),
         )?;
 
         text.push_str(separator);
@@ -252,6 +267,11 @@ struct XlsxDocument {
 impl Document for XlsxDocument {
     fn as_flat_utf8(&self) -> Result<String> {
         Ok(self.text.clone())
+    }
+
+    fn into_flat_utf8(self: Arc<Self>) -> Result<String> {
+        Ok(Arc::try_unwrap(self)
+            .map_or_else(|shared| shared.text.clone(), |document| document.text))
     }
 
     fn type_(&self) -> DocumentType {

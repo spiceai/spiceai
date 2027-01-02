@@ -150,7 +150,12 @@ pub(super) mod unused_client {
         async fn get_mapping(&self, _: &str) -> Result<MappingResponse> {
             Self::refuse("get_mapping")
         }
-        async fn search(&self, _: &str, _: &SearchRequest) -> Result<SearchResponse> {
+        async fn search(
+            &self,
+            _: &str,
+            _: &SearchRequest,
+            _: elasticsearch::BodyLimit<'_>,
+        ) -> Result<SearchResponse> {
             Self::refuse("search")
         }
         async fn search_raw(&self, _: &str, _: &serde_json::Value) -> Result<SearchResponse> {
@@ -159,7 +164,11 @@ pub(super) mod unused_client {
         async fn open_point_in_time(&self, _: &str, _: &str) -> Result<String> {
             Self::refuse("open_point_in_time")
         }
-        async fn search_point_in_time(&self, _: &serde_json::Value) -> Result<SearchResponse> {
+        async fn search_point_in_time(
+            &self,
+            _: &serde_json::Value,
+            _: elasticsearch::BodyLimit<'_>,
+        ) -> Result<SearchResponse> {
             Self::refuse("search_point_in_time")
         }
         async fn close_point_in_time(&self, _: &str) -> Result<()> {
@@ -303,7 +312,11 @@ impl ReplaceSnapshot {
                 "size": 0,
                 "track_total_hits": false,
             });
-            match client.search_point_in_time(&body).await {
+            // A renewal asks for no hits, so its answer is metadata.
+            match client
+                .search_point_in_time(&body, elasticsearch::BodyLimit::METADATA)
+                .await
+            {
                 Ok(resp) => {
                     if let Some(new_id) = resp.pit_id {
                         *pit_id.lock() = new_id;
@@ -351,8 +364,9 @@ impl ReplaceSnapshot {
             if let Some(after) = search_after.take() {
                 body["search_after"] = serde_json::Value::Array(after);
             }
+            // The page asks for no `_source`, so it holds only hit metadata.
             let page = client
-                .search_point_in_time(&body)
+                .search_point_in_time(&body, elasticsearch::BodyLimit::METADATA)
                 .await
                 .map_err(|e| format!("reading the snapshot failed: {e}"))?;
             if let Some(new_id) = page.pit_id {
@@ -1292,6 +1306,7 @@ mod write_maintenance_tests {
             &self,
             _: &str,
             _: &SearchRequest,
+            _: elasticsearch::BodyLimit<'_>,
         ) -> elasticsearch::Result<SearchResponse> {
             unimplemented!()
         }
@@ -1315,6 +1330,7 @@ mod write_maintenance_tests {
         async fn search_point_in_time(
             &self,
             _: &serde_json::Value,
+            _: elasticsearch::BodyLimit<'_>,
         ) -> elasticsearch::Result<SearchResponse> {
             let page = self
                 .snapshot_page
@@ -2100,7 +2116,12 @@ mod chunked_group_pruning_tests {
             )]))
         }
 
-        async fn search(&self, _index: &str, _body: &SearchRequest) -> EsResult<SearchResponse> {
+        async fn search(
+            &self,
+            _index: &str,
+            _body: &SearchRequest,
+            _limit: elasticsearch::BodyLimit<'_>,
+        ) -> EsResult<SearchResponse> {
             Err(unexpected("search"))
         }
         async fn search_raw(&self, _index: &str, _body: &Value) -> EsResult<SearchResponse> {
@@ -2109,7 +2130,11 @@ mod chunked_group_pruning_tests {
         async fn open_point_in_time(&self, _index: &str, _keep_alive: &str) -> EsResult<String> {
             Err(unexpected("open_point_in_time"))
         }
-        async fn search_point_in_time(&self, _body: &Value) -> EsResult<SearchResponse> {
+        async fn search_point_in_time(
+            &self,
+            _body: &Value,
+            _limit: elasticsearch::BodyLimit<'_>,
+        ) -> EsResult<SearchResponse> {
             Err(unexpected("search_point_in_time"))
         }
         async fn close_point_in_time(&self, _pit_id: &str) -> EsResult<()> {

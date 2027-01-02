@@ -15,30 +15,22 @@ limitations under the License.
 */
 
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
-use std::{
-    fmt::Debug,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{fmt::Debug, sync::Arc};
 
 use crate::{
     Runtime,
     component::{access::AccessMode, catalog::Catalog},
 };
 
-use super::CatalogConnector;
+use super::{CatalogConnector, user_scoped::UserScopedCatalogProvider};
 
 #[derive(Clone)]
 pub struct DeferredCatalogProvider {
     rt: Arc<Runtime>,
     connector: Arc<dyn CatalogConnector>,
     catalog: Catalog,
-    /// Held while the catalog loads, so one load runs at a time.
-    loading: Arc<tokio::sync::Mutex<()>>,
-    /// Loads that ended, so a request that waited through one does not repeat it.
-    ended_loads: Arc<AtomicUsize>,
+    /// The views the catalog's user tokens loaded, or `None` when no user token loads it.
+    user_views: Option<Arc<UserScopedCatalogProvider>>,
 }
 
 impl Debug for DeferredCatalogProvider {
@@ -52,19 +44,15 @@ impl Debug for DeferredCatalogProvider {
 
 impl DeferredCatalogProvider {
     pub fn new(rt: Arc<Runtime>, connector: Arc<dyn CatalogConnector>, catalog: Catalog) -> Self {
+        let user_views = connector
+            .user_token_client_id()
+            .map(|client_id| Arc::new(UserScopedCatalogProvider::new(client_id.to_string())));
         Self {
             rt,
             connector,
             catalog,
-            loading: Arc::default(),
-            ended_loads: Arc::default(),
+            user_views,
         }
-    }
-
-    /// Waits until no other load of this catalog runs, and holds off later loads until
-    /// the guard drops.
-    pub async fn lock_load(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.loading.lock().await
     }
 
     #[must_use]
@@ -77,9 +65,11 @@ impl DeferredCatalogProvider {
         self.connector.user_token_client_id()
     }
 
+    /// The catalog registered for queries once a user token loaded a view of it. Each
+    /// request sees only the view of its own token.
     #[must_use]
-    pub fn ended_loads(&self) -> usize {
-        self.ended_loads.load(Ordering::SeqCst)
+    pub fn user_views(&self) -> Option<&Arc<UserScopedCatalogProvider>> {
+        self.user_views.as_ref()
     }
 
     #[must_use]
@@ -87,18 +77,15 @@ impl DeferredCatalogProvider {
         Arc::clone(&self.connector)
     }
 
+    /// Lists the catalog with the user token of the request this runs in.
     pub async fn get_catalog_provider(&self) -> super::Result<Arc<dyn CatalogProvider>> {
         let provider = match Arc::clone(&self.connector)
             .refreshable_catalog_provider(Arc::clone(&self.rt), &self.catalog)
             .await
         {
             Ok(provider) => provider,
-            Err(err) => {
-                self.ended_loads.fetch_add(1, Ordering::SeqCst);
-                return Err(super::redact_catalog_error(self.connector.as_ref(), err));
-            }
+            Err(err) => return Err(super::redact_catalog_error(self.connector.as_ref(), err)),
         };
-        self.ended_loads.fetch_add(1, Ordering::SeqCst);
         Ok(provider)
     }
 }
@@ -116,21 +103,29 @@ impl CatalogProvider for DeferredCatalogProvider {
 #[cfg(test)]
 mod tests {
     use std::any::Any;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use async_trait::async_trait;
     use data_components::RefreshableCatalogProvider;
-    use datafusion::catalog::MemoryCatalogProvider;
+    use datafusion::catalog::{MemoryCatalogProvider, MemorySchemaProvider};
+    use runtime_request_context::{AsyncMarker, Protocol, RequestContext};
+    use secrecy::{ExposeSecret, SecretString};
     use tokio::sync::{Notify, Semaphore};
 
     use super::*;
+    use crate::catalogconnector::user_scoped::with_request_user_views;
     use crate::component::catalog::CatalogBuilder;
     use crate::dataconnector::ConnectorComponent;
     use crate::datafusion::{DataFusion, Error};
+    use crate::request::DatabricksAuthExtension;
+
+    const CLIENT_ID: &str = "client";
 
     /// A catalog source whose loads fail a set number of times first, as on an expired token.
-    #[derive(Default)]
+    /// A load lists one schema, named after the user token it loaded with, so each view
+    /// shows which token loaded it.
     struct TestCatalog {
         client_id: Option<String>,
         failures: AtomicUsize,
@@ -139,6 +134,19 @@ mod tests {
         gate: Option<Semaphore>,
         started: Notify,
         loads: AtomicUsize,
+    }
+
+    impl Default for TestCatalog {
+        fn default() -> Self {
+            Self {
+                client_id: Some(CLIENT_ID.to_string()),
+                failures: AtomicUsize::new(0),
+                misconfigured: false,
+                gate: None,
+                started: Notify::new(),
+                loads: AtomicUsize::new(0),
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -180,6 +188,13 @@ mod tests {
             _runtime: Arc<Runtime>,
             catalog: &Catalog,
         ) -> super::super::Result<Arc<dyn RefreshableCatalogProvider>> {
+            // Read as the Databricks connector reads its user token: from the request.
+            let token = RequestContext::current(AsyncMarker::new().await)
+                .extension::<DatabricksAuthExtension>()
+                .zip(self.client_id.as_deref())
+                .and_then(|(auth, client_id)| auth.get_token(client_id))
+                .map(|token| token.expose_secret().to_string())
+                .expect("a load runs with the request's user token");
             self.loads.fetch_add(1, Ordering::SeqCst);
             self.started.notify_one();
             if let Some(gate) = &self.gate {
@@ -199,7 +214,11 @@ mod tests {
             {
                 return Err(super::super::Error::FailedToGetAppFromRuntime {});
             }
-            Ok(Arc::new(LoadedCatalog(MemoryCatalogProvider::new())))
+            let listed = MemoryCatalogProvider::new();
+            listed
+                .register_schema(&token, Arc::new(MemorySchemaProvider::new()))
+                .expect("registers the token's schema");
+            Ok(Arc::new(LoadedCatalog(listed)))
         }
     }
 
@@ -227,8 +246,94 @@ mod tests {
         df
     }
 
+    /// The context of a request that carries `token` for `client_id`.
+    fn request_with(df: &Arc<DataFusion>, client_id: &str, token: &str) -> Arc<RequestContext> {
+        let context = Arc::new(RequestContext::builder(Protocol::Http).build());
+        context.insert_extension(DatabricksAuthExtension::new(
+            Some(Arc::clone(df)),
+            Arc::new(HashMap::from([(
+                client_id.to_string(),
+                SecretString::from(token.to_string()),
+            )])),
+        ));
+        context
+    }
+
+    fn request(df: &Arc<DataFusion>, token: &str) -> Arc<RequestContext> {
+        request_with(df, CLIENT_ID, token)
+    }
+
+    /// Loads the catalog in a request that carries `token`.
+    async fn load_as(df: &Arc<DataFusion>, token: &str) -> crate::datafusion::Result<()> {
+        request(df, token)
+            .scope(df.load_deferred_catalog("u2m"))
+            .await
+    }
+
+    /// The schemas a request that carries `token`, or no token, sees in the catalog.
+    async fn schemas_seen_by(df: &Arc<DataFusion>, token: Option<&str>) -> Vec<String> {
+        let catalog = df.ctx.catalog("u2m").expect("the catalog is registered");
+        let mut schemas = match token {
+            Some(token) => {
+                request(df, token)
+                    .scope(async move { catalog.schema_names() })
+                    .await
+            }
+            None => catalog.schema_names(),
+        };
+        schemas.sort_unstable();
+        schemas
+    }
+
     #[tokio::test]
-    async fn a_catalog_whose_load_failed_loads_on_a_later_request() {
+    async fn each_token_sees_only_the_view_it_loaded() {
+        let rt = Arc::new(Runtime::builder().build().await);
+        let source = Arc::new(TestCatalog::default());
+        let df = defer(&rt, &source).await;
+
+        load_as(&df, "token-a").await.expect("loads A's view");
+        assert_eq!(schemas_seen_by(&df, Some("token-a")).await, ["token-a"]);
+        assert_eq!(schemas_seen_by(&df, Some("token-b")).await, [] as [&str; 0]);
+        assert_eq!(schemas_seen_by(&df, None).await, [] as [&str; 0]);
+
+        load_as(&df, "token-b").await.expect("loads B's view");
+        assert_eq!(schemas_seen_by(&df, Some("token-b")).await, ["token-b"]);
+        assert_eq!(schemas_seen_by(&df, Some("token-a")).await, ["token-a"]);
+        assert_eq!(schemas_seen_by(&df, None).await, [] as [&str; 0]);
+
+        load_as(&df, "token-a")
+            .await
+            .expect("a loaded view is not loaded again");
+        assert_eq!(source.loads.load(Ordering::SeqCst), 2);
+    }
+
+    /// `information_schema` lists catalogs when its plan runs, which can be on a task that does
+    /// not carry the request's context: a request's session state resolves the view when it is
+    /// built.
+    #[tokio::test]
+    async fn a_request_session_state_sees_its_view_outside_the_request() {
+        let rt = Arc::new(Runtime::builder().build().await);
+        let source = Arc::new(TestCatalog::default());
+        let df = defer(&rt, &source).await;
+        load_as(&df, "token-a").await.expect("loads A's view");
+        load_as(&df, "token-b").await.expect("loads B's view");
+
+        let state_of = |token: &str| with_request_user_views(df.ctx.state(), &request(&df, token));
+        let schemas_in = |state: &datafusion::execution::SessionState| {
+            state
+                .catalog_list()
+                .catalog("u2m")
+                .expect("the catalog is listed")
+                .schema_names()
+        };
+        assert_eq!(schemas_in(&state_of("token-a")), ["token-a"]);
+        assert_eq!(schemas_in(&state_of("token-b")), ["token-b"]);
+        assert_eq!(schemas_in(&state_of("token-c")), [] as [&str; 0]);
+        assert_eq!(schemas_in(&df.ctx.state()), [] as [&str; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_token_whose_load_failed_loads_on_its_next_request() {
         let rt = Arc::new(Runtime::builder().build().await);
         let source = Arc::new(TestCatalog {
             failures: AtomicUsize::new(1),
@@ -236,8 +341,7 @@ mod tests {
         });
         let df = defer(&rt, &source).await;
 
-        let err = df
-            .load_deferred_catalog("u2m")
+        let err = load_as(&df, "token-a")
             .await
             .expect_err("the first load fails");
         assert!(
@@ -246,16 +350,34 @@ mod tests {
         );
         assert!(df.ctx.catalog("u2m").is_none());
 
-        df.load_deferred_catalog("u2m")
+        load_as(&df, "token-a")
             .await
-            .expect("a later request loads the catalog");
+            .expect("a later request loads the view");
         assert!(df.ctx.catalog("u2m").is_some());
         assert!(df.is_catalog_writable("u2m"));
+        assert_eq!(schemas_seen_by(&df, Some("token-a")).await, ["token-a"]);
+
+        load_as(&df, "token-a")
+            .await
+            .expect("a loaded view is not loaded again");
+        assert_eq!(source.loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_user_token_loads_nothing() {
+        let rt = Arc::new(Runtime::builder().build().await);
+        let source = Arc::new(TestCatalog::default());
+        let df = defer(&rt, &source).await;
 
         df.load_deferred_catalog("u2m")
             .await
-            .expect("a loaded catalog is not loaded again");
-        assert_eq!(source.loads.load(Ordering::SeqCst), 2);
+            .expect("nothing to load outside a request");
+        Arc::new(RequestContext::builder(Protocol::Http).build())
+            .scope(df.load_deferred_catalog("u2m"))
+            .await
+            .expect("nothing to load without a token");
+        assert_eq!(source.loads.load(Ordering::SeqCst), 0);
+        assert!(df.ctx.catalog("u2m").is_none());
     }
 
     #[tokio::test]
@@ -266,20 +388,18 @@ mod tests {
             ..TestCatalog::default()
         });
         let df = defer(&rt, &source).await;
-        let request = |client_id: &str| {
-            crate::request::DatabricksAuthExtension::new(
-                Some(Arc::clone(&df)),
-                Arc::new(std::collections::HashMap::from([(
-                    client_id.to_string(),
-                    secrecy::SecretString::from("token"),
-                )])),
-            )
+        let load_components = |client_id: &str| {
+            let context = request_with(&df, client_id, "token");
+            let auth = context
+                .extension::<DatabricksAuthExtension>()
+                .expect("the request carries user tokens");
+            context.scope(async move { auth.load_u2m_components().await })
         };
 
-        request("other-client").load_u2m_components().await;
+        load_components("other-client").await;
         assert!(df.ctx.catalog("u2m").is_none());
 
-        request("resolved-client").load_u2m_components().await;
+        load_components("resolved-client").await;
         assert!(df.ctx.catalog("u2m").is_some());
     }
 
@@ -296,9 +416,7 @@ mod tests {
         )
         .await
         .expect("registers the catalog");
-        df.load_deferred_catalog("u2m")
-            .await
-            .expect("nothing is deferred");
+        load_as(&df, "token-a").await.expect("nothing is deferred");
         assert_eq!(source.loads.load(Ordering::SeqCst), 0);
         assert!(df.ctx.catalog("u2m").is_some());
     }
@@ -312,12 +430,9 @@ mod tests {
         });
         let df = defer(&rt, &source).await;
 
-        let err = df
-            .load_deferred_catalog("u2m")
-            .await
-            .expect_err("the load fails");
+        let err = load_as(&df, "token-a").await.expect_err("the load fails");
         assert!(matches!(err, Error::InvalidDeferredCatalog { .. }), "{err}");
-        df.load_deferred_catalog("u2m")
+        load_as(&df, "token-b")
             .await
             .expect("no later request loads it");
         assert_eq!(source.loads.load(Ordering::SeqCst), 1);
@@ -329,7 +444,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_that_waited_through_a_failed_load_does_not_repeat_it() {
+    async fn a_request_that_waited_through_a_failed_load_of_its_token_loads_again() {
         let rt = Arc::new(Runtime::builder().build().await);
         let source = Arc::new(TestCatalog {
             failures: AtomicUsize::new(1),
@@ -340,16 +455,16 @@ mod tests {
 
         let first = tokio::spawn({
             let df = Arc::clone(&df);
-            async move { df.load_deferred_catalog("u2m").await }
+            async move { load_as(&df, "token-a").await }
         });
         let second = tokio::spawn({
             let df = Arc::clone(&df);
-            async move { df.load_deferred_catalog("u2m").await }
+            async move { load_as(&df, "token-a").await }
         });
         source.started.notified().await;
         // Lets the second request reach the catalog while the first load waits at the gate.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        source.gate.as_ref().expect("gated").add_permits(3);
+        source.gate.as_ref().expect("gated").add_permits(2);
 
         first
             .await
@@ -358,17 +473,13 @@ mod tests {
         second
             .await
             .expect("joins")
-            .expect("the second request ends without a load");
-        assert_eq!(source.loads.load(Ordering::SeqCst), 1);
-
-        df.load_deferred_catalog("u2m")
-            .await
-            .expect("a later request loads the catalog");
-        assert!(df.ctx.catalog("u2m").is_some());
+            .expect("the second request loads the view");
+        assert_eq!(source.loads.load(Ordering::SeqCst), 2);
+        assert_eq!(schemas_seen_by(&df, Some("token-a")).await, ["token-a"]);
     }
 
     #[tokio::test]
-    async fn concurrent_requests_load_a_catalog_once() {
+    async fn concurrent_requests_with_one_token_load_its_view_once() {
         let rt = Arc::new(Runtime::builder().build().await);
         let source = Arc::new(TestCatalog {
             gate: Some(Semaphore::new(0)),
@@ -378,11 +489,11 @@ mod tests {
 
         let first = tokio::spawn({
             let df = Arc::clone(&df);
-            async move { df.load_deferred_catalog("u2m").await }
+            async move { load_as(&df, "token-a").await }
         });
         let second = tokio::spawn({
             let df = Arc::clone(&df);
-            async move { df.load_deferred_catalog("u2m").await }
+            async move { load_as(&df, "token-a").await }
         });
         source.started.notified().await;
         // Lets the second request reach the catalog while the first load waits at the gate.
@@ -392,11 +503,11 @@ mod tests {
         first.await.expect("joins").expect("loads");
         second.await.expect("joins").expect("loads");
         assert_eq!(source.loads.load(Ordering::SeqCst), 1);
-        assert!(df.ctx.catalog("u2m").is_some());
+        assert_eq!(schemas_seen_by(&df, Some("token-a")).await, ["token-a"]);
     }
 
     #[tokio::test]
-    async fn a_load_whose_catalog_a_reload_replaced_registers_nothing() {
+    async fn a_load_whose_catalog_a_reload_replaced_keeps_nothing() {
         let rt = Arc::new(Runtime::builder().build().await);
         let replaced = Arc::new(TestCatalog {
             gate: Some(Semaphore::new(0)),
@@ -406,7 +517,7 @@ mod tests {
 
         let load = tokio::spawn({
             let df = Arc::clone(&df);
-            async move { df.load_deferred_catalog("u2m").await }
+            async move { load_as(&df, "token-a").await }
         });
         replaced.started.notified().await;
         let current = Arc::new(TestCatalog::default());
@@ -415,10 +526,10 @@ mod tests {
         load.await.expect("joins").expect("ends");
         assert!(df.ctx.catalog("u2m").is_none());
 
-        df.load_deferred_catalog("u2m")
+        load_as(&df, "token-a")
             .await
             .expect("a later request loads the current catalog");
-        assert!(df.ctx.catalog("u2m").is_some());
+        assert_eq!(schemas_seen_by(&df, Some("token-a")).await, ["token-a"]);
         assert_eq!(current.loads.load(Ordering::SeqCst), 1);
     }
 }

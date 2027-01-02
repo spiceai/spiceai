@@ -15,14 +15,28 @@ limitations under the License.
 */
 
 use bytes::Bytes;
-use liteparse::{LiteParse, LiteParseConfig, OutputFormat, types::PdfInput};
+use liteparse::{
+    LiteParse, LiteParseConfig, OutputFormat, conversion::resolve_pdf_input,
+    extract::extract_pages_from_input, types::PdfInput,
+};
 use snafu::ResultExt;
-use std::{any::Any, collections::HashMap, sync::Arc};
+use std::{
+    any::Any,
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::{
-    Document, DocumentParser, DocumentParserFactory, DocumentType, InternalParsingSnafu, Result,
-    archive::ensure_pdf_within_budget,
+    Charge, Document, DocumentParser, DocumentParserFactory, DocumentType, Error,
+    InternalParsingSnafu, ParseMemory, READER_BYTES_PER_INPUT_BYTE, Result,
+    archive::{MAX_TEXT_BYTES, ensure_text_within_limit, pdf_decoded_len},
 };
+
+/// What `liteparse` puts between the text of consecutive pages.
+const PAGE_SEPARATOR: &str = "\n\n";
 
 pub struct PdfParserFactory {}
 
@@ -51,16 +65,33 @@ impl PdfParser {
 
 #[async_trait::async_trait]
 impl DocumentParser for PdfParser {
-    async fn parse(&self, raw: &Bytes) -> Result<Arc<dyn Document>> {
+    async fn parse_within(
+        &self,
+        raw: &Bytes,
+        memory: Arc<dyn ParseMemory>,
+    ) -> Result<Arc<dyn Document>> {
+        let charge = Charge::new(memory, DocumentType::Pdf);
         // PDFium inflates `/FlateDecode` streams internally with no size limit,
         // so bound the decompressed size before loading it or handing it the
         // bytes: a bomb is rejected without provisioning the library at all. The
         // scan inflates up to the budget, so it runs off the async runtime.
         let scan_bytes = raw.clone();
-        crate::parse_blocking(DocumentType::Pdf, move || {
-            ensure_pdf_within_budget(&scan_bytes)
+        let scan_charge = charge.clone();
+        let decoded = crate::parse_blocking(DocumentType::Pdf, move || {
+            pdf_decoded_len(&scan_bytes, &scan_charge)
         })
         .await?;
+
+        // PDFium is handed its own copy of the file, decodes its streams, and draws the
+        // text from them.
+        let raw_len = raw.len() as u64;
+        charge.grow(
+            raw_len.saturating_add(
+                raw_len
+                    .saturating_add(decoded)
+                    .saturating_mul(READER_BYTES_PER_INPUT_BYTE),
+            ),
+        )?;
 
         // `liteparse` loads PDFium at runtime via `dlopen` and panics if it is
         // missing. Provision it first (found next to the binary in Docker, or
@@ -68,23 +99,116 @@ impl DocumentParser for PdfParser {
         // surfaces as a structured error instead of a panic.
         crate::pdfium::ensure_loaded().await?;
 
-        let config = LiteParseConfig {
-            ocr_enabled: false,
-            output_format: OutputFormat::Text,
-            quiet: true,
-            ..Default::default()
-        };
+        // The trailer scan above can miss an `/Encrypt` entry when the file is
+        // laid out so that the trailer is not where the scan looks. Open the
+        // document once with a random password: `PDFium` checks the password
+        // of an encrypted document before it reads the catalog, and a document
+        // that is not encrypted ignores the password. The check takes the
+        // `PDFium` lock and loads the document, so it runs off the async
+        // runtime.
+        let check_bytes = raw.clone();
+        crate::parse_blocking(DocumentType::Pdf, move || {
+            crate::pdfium_encryption::refuse_if_encrypted(&check_bytes)
+        })
+        .await?;
 
-        let doc = LiteParse::new(config)
-            .parse_input(PdfInput::Bytes(raw.to_vec()))
+        // Non-PDF bytes are converted the way `liteparse` converts them; the
+        // guard keeps any converted file until extraction is done.
+        let (input, input_guard) = resolve_pdf_input(PdfInput::Bytes(raw.to_vec()), None, false)
             .await
-            .map(|parsed| parsed.text)
             .boxed()
             .context(InternalParsingSnafu {
                 format: DocumentType::Pdf,
             })?;
+
+        // `PDFium` work runs on the blocking pool, a page at a time. If this
+        // parse is abandoned (a cancelled query drops it), the flag stops the
+        // extraction at the next page instead of running to the end.
+        let abandoned = AbandonOnDrop::default();
+        let stop = Arc::clone(&abandoned.0);
+        let doc = crate::parse_blocking(DocumentType::Pdf, move || {
+            let _input_guard = input_guard;
+            extract_text(&input, &charge, &stop)
+        })
+        .await?;
+        drop(abandoned);
         Ok(Arc::new(PdfDocument { doc }))
     }
+}
+
+/// Sets its flag when dropped, so work handed to the blocking pool can tell
+/// that the parse it serves was abandoned.
+#[derive(Default)]
+struct AbandonOnDrop(Arc<AtomicBool>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Extract the text of `input` a page at a time, holding the running total to
+/// the per-document text limit.
+///
+/// Extracting the whole document in one call builds every page's text items
+/// and layout before any text can be measured, and a content stream drawn on
+/// many pages, which the stream preflight counts once, multiplies that work by
+/// the number of pages. Here each page's text items are dropped once its text
+/// is taken, and the extraction stops at the first page that takes the text
+/// past the limit, so the pages after it are never extracted. The text is the
+/// same as `liteparse` builds for the whole document: each page projected on
+/// its own and the pages joined by [`PAGE_SEPARATOR`].
+fn extract_text(input: &PdfInput, charge: &Charge, stop: &AtomicBool) -> Result<String> {
+    let config = LiteParseConfig {
+        ocr_enabled: false,
+        output_format: OutputFormat::Text,
+        quiet: true,
+        ..Default::default()
+    };
+    let max_pages = u32::try_from(config.max_pages).unwrap_or(u32::MAX);
+    let lite = LiteParse::new(config);
+    let max_text = usize::try_from(MAX_TEXT_BYTES).unwrap_or(usize::MAX);
+
+    let mut text = String::new();
+    for page_number in 1..=max_pages {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::InternalParsingError {
+                format: DocumentType::Pdf,
+                source: "the parse was abandoned before it finished".into(),
+            });
+        }
+        let pages =
+            extract_pages_from_input(input, Some(std::slice::from_ref(&page_number)), 1, None)
+                .boxed()
+                .context(InternalParsingSnafu {
+                    format: DocumentType::Pdf,
+                })?;
+        // A page past the last one extracts nothing.
+        if pages.is_empty() {
+            break;
+        }
+        let page_text = lite.parse_from_pages(pages, Vec::new()).text;
+
+        let separator = if page_number > 1 { PAGE_SEPARATOR } else { "" };
+        let needed = text
+            .len()
+            .saturating_add(separator.len())
+            .saturating_add(page_text.len());
+        ensure_text_within_limit(needed as u64, DocumentType::Pdf)?;
+        if needed > text.capacity() {
+            // Grow geometrically, but never past the limit, and charge the
+            // growth before allocating it.
+            let capacity = needed
+                .max(text.capacity().saturating_mul(2))
+                .min(max_text)
+                .max(needed);
+            charge.grow((capacity - text.capacity()) as u64)?;
+            text.reserve_exact(capacity - text.len());
+        }
+        text.push_str(separator);
+        text.push_str(&page_text);
+    }
+    Ok(text)
 }
 
 struct PdfDocument {
@@ -96,6 +220,10 @@ impl Document for PdfDocument {
         Ok(self.doc.clone())
     }
 
+    fn into_flat_utf8(self: Arc<Self>) -> Result<String> {
+        Ok(Arc::try_unwrap(self).map_or_else(|shared| shared.doc.clone(), |document| document.doc))
+    }
+
     fn type_(&self) -> DocumentType {
         DocumentType::Pdf
     }
@@ -104,6 +232,7 @@ impl Document for PdfDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::ensure_pdf_within_budget;
 
     /// A minimal, well-formed single-page PDF whose content stream draws the
     /// text "Spice Hello".
@@ -121,6 +250,91 @@ mod tests {
             text.contains("Spice"),
             "expected extracted text to contain 'Spice', got: {text:?}"
         );
+    }
+
+    /// A loadable PDF (with an xref table) of one page per entry of `texts`,
+    /// each page drawing its text from a content stream of its own.
+    fn multi_page_pdf(texts: &[&str]) -> Bytes {
+        let n = texts.len();
+        let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
+        let mut objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Count {n} /Kids [{}] >>", kids.join(" ")).into_bytes(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+        for (i, text) in texts.iter().enumerate() {
+            objs.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                    5 + 2 * i
+                )
+                .into_bytes(),
+            );
+            let content = format!("BT /F1 12 Tf 10 50 Td ({text}) Tj ET");
+            objs.push(
+                format!(
+                    "<< /Length {} >>\nstream\n{content}\nendstream",
+                    content.len()
+                )
+                .into_bytes(),
+            );
+        }
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::with_capacity(objs.len());
+        for (i, body) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        Bytes::from(pdf)
+    }
+
+    /// Extracting a page at a time yields the same text as `liteparse`
+    /// extracting the whole document in one call, pages in order.
+    #[tokio::test]
+    async fn page_by_page_text_matches_whole_document_extraction() {
+        let raw = multi_page_pdf(&["Page one", "Page two", "Page three"]);
+        let text = PdfParser::default()
+            .parse(&raw)
+            .await
+            .expect("the multi-page PDF should parse")
+            .as_flat_utf8()
+            .expect("flat utf8 text");
+
+        crate::pdfium::ensure_loaded()
+            .await
+            .expect("PDFium should load");
+        let whole = LiteParse::new(LiteParseConfig {
+            ocr_enabled: false,
+            output_format: OutputFormat::Text,
+            quiet: true,
+            ..Default::default()
+        })
+        .parse_input(PdfInput::Bytes(raw.to_vec()))
+        .await
+        .expect("whole-document extraction")
+        .text;
+
+        assert_eq!(text, whole);
+        let one = text.find("Page one").expect("page one's text");
+        let two = text.find("Page two").expect("page two's text");
+        let three = text.find("Page three").expect("page three's text");
+        assert!(one < two && two < three, "pages out of order in {text:?}");
     }
 
     /// A minimal PDF carrying one `/FlateDecode` stream whose deflate data

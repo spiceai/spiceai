@@ -15,6 +15,7 @@ data-connector-api = { path = "../../data-connector-api" }
 data_components = { path = "../../data_components" }
 datafusion.workspace = true
 git2.workspace = true
+libgit2-sys.workspace = true
 globset.workspace = true
 linkme.workspace = true
 opentelemetry.workspace = true

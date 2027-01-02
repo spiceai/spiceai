@@ -230,9 +230,13 @@ runs:
       env:
         INPUT_SPICED_COMMIT: ${{ inputs.spiced_commit }}
       run: |
-        # Appended to $GITHUB_ENV as NAME=value: a newline would inject more entries.
-        if [[ "${INPUT_SPICED_COMMIT}" == *$'\n'* || "${INPUT_SPICED_COMMIT}" == *$'\r'* ]]; then
-          echo "::error::setup-spiced: spiced_commit must not contain a newline"
+        # Appended to $GITHUB_ENV as NAME=value, read back by callers and used as
+        # a MinIO key segment: accept only a commit or build name (letters, digits,
+        # '.', '_', '-'), so a newline cannot add entries, shell syntax cannot reach
+        # a caller that writes it into a script, and `/` or `..` cannot leave the
+        # artifacts prefix.
+        if [[ ! "${INPUT_SPICED_COMMIT}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "${INPUT_SPICED_COMMIT}" == *..* ]]; then
+          echo "::error::setup-spiced: spiced_commit must be a commit hash or build name of letters, digits, '.', '_' and '-'"
           exit 1
         fi
         echo "SPICED_COMMIT=${INPUT_SPICED_COMMIT}" >> $GITHUB_ENV

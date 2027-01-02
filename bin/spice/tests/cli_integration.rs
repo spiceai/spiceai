@@ -292,6 +292,231 @@ mod dataset {
             .success()
             .stdout(predicate::str::contains("Create or update a dataset"));
     }
+
+    /// A project with a Spicepod manifest, for `spice dataset configure`.
+    fn dataset_project() -> TempDir {
+        let project = TempDir::new().expect("create the project");
+        fs::write(
+            project.path().join("spicepod.yaml"),
+            "version: v2\nkind: Spicepod\nname: app\n",
+        )
+        .expect("write the app manifest");
+        project
+    }
+
+    /// Run `spice dataset configure` in `project`, answering its prompts for a
+    /// dataset named `name` read from a local file, without acceleration.
+    fn configure_dataset(project: &std::path::Path, name: &str) -> std::process::Output {
+        spice_cmd()
+            .current_dir(project)
+            .args(["dataset", "configure"])
+            .write_stdin(format!("{name}\nA test dataset\nfile:data.csv\nn\n"))
+            .timeout(std::time::Duration::from_mins(2))
+            .output()
+            .expect("run spice dataset configure")
+    }
+
+    fn printed(output: &std::process::Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    /// `spice dataset configure` never writes through a symbolic link in the
+    /// project, which may be a checkout someone else controls: not a linked
+    /// `datasets` directory, not a linked dataset directory, and not a linked
+    /// `dataset.yaml`. What the link points at keeps its contents and
+    /// permissions, and the dataset is not registered.
+    #[cfg(unix)]
+    #[test]
+    fn test_dataset_configure_refuses_to_write_through_a_symbolic_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for linked in [
+            "datasets",
+            "datasets/orders",
+            "datasets/orders/dataset.yaml",
+        ] {
+            let project = dataset_project();
+            let outside = TempDir::new().expect("create the outside directory");
+            let outside_file = outside.path().join("notes.txt");
+            fs::write(&outside_file, "keep me\n").expect("write the outside file");
+            fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o644))
+                .expect("set the outside file's permissions");
+            fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o755))
+                .expect("set the outside directory's permissions");
+
+            let link = project.path().join(linked);
+            fs::create_dir_all(link.parent().expect("the link has a parent"))
+                .expect("create the link's parent");
+            let target = if linked.ends_with("dataset.yaml") {
+                outside_file.clone()
+            } else {
+                outside.path().to_path_buf()
+            };
+            std::os::unix::fs::symlink(&target, &link).expect("plant the link");
+
+            let output = configure_dataset(project.path(), "orders");
+
+            let printed = printed(&output);
+            assert!(!output.status.success(), "{linked}: {printed}");
+            assert!(
+                printed.contains(&format!("Failed to save dataset 'orders': '{linked}' is a symbolic link, which `spice dataset configure` does not follow, so nothing was saved. Replace the link with the regular directory or file it points to, or remove it, and run `spice dataset configure` again. See: https://spiceai.org/docs/cli/reference/dataset")),
+                "{linked}: {printed}"
+            );
+            assert_eq!(
+                fs::read_dir(outside.path())
+                    .expect("list the outside directory")
+                    .map(|entry| entry.expect("read an outside entry").file_name())
+                    .collect::<Vec<_>>(),
+                vec![std::ffi::OsString::from("notes.txt")],
+                "{linked}: nothing may be created where the link points"
+            );
+            assert_eq!(
+                fs::read_to_string(&outside_file).expect("read the outside file"),
+                "keep me\n",
+                "{linked}: the file the link points at keeps its contents"
+            );
+            let mode = |path: &std::path::Path| {
+                fs::metadata(path)
+                    .expect("read the outside permissions")
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode(&outside_file), 0o644, "{linked}");
+            assert_eq!(mode(outside.path()), 0o755, "{linked}");
+            assert!(
+                fs::symlink_metadata(&link)
+                    .expect("the link is still there")
+                    .file_type()
+                    .is_symlink(),
+                "{linked}: the link is left as it was"
+            );
+            assert!(
+                !fs::read_to_string(project.path().join("spicepod.yaml"))
+                    .expect("read the app manifest")
+                    .contains("datasets/orders"),
+                "{linked}: a refused dataset is not registered"
+            );
+        }
+    }
+
+    /// `spice dataset configure` registers the dataset by rewriting the
+    /// Spicepod manifest, so a symbolic link at `spicepod.yaml` is refused
+    /// before anything is saved: the Spicepod file it points at, outside the
+    /// project, keeps its contents, and no dataset is written.
+    #[cfg(unix)]
+    #[test]
+    fn test_dataset_configure_refuses_a_linked_spicepod_manifest() {
+        const OUTSIDE_POD: &str = "# outside comment\nversion: v2\nkind: Spicepod\nname: outside\n\n# kept\nsecrets:\n  - from: env\n    name: env\n";
+
+        let project = TempDir::new().expect("create the project");
+        let outside = TempDir::new().expect("create the outside directory");
+        let outside_pod = outside.path().join("other.yaml");
+        fs::write(&outside_pod, OUTSIDE_POD).expect("write the outside Spicepod");
+        let link = project.path().join("spicepod.yaml");
+        std::os::unix::fs::symlink(&outside_pod, &link).expect("plant the link");
+
+        let output = configure_dataset(project.path(), "orders");
+
+        let printed = printed(&output);
+        assert!(!output.status.success(), "{printed}");
+        assert!(
+            printed.contains("Failed to save dataset 'orders': 'spicepod.yaml' is a symbolic link, which `spice dataset configure` does not follow, so nothing was saved. Replace the link with the regular directory or file it points to, or remove it, and run `spice dataset configure` again. See: https://spiceai.org/docs/cli/reference/dataset"),
+            "{printed}"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_pod).expect("read the outside Spicepod"),
+            OUTSIDE_POD,
+            "the Spicepod the link points at keeps its contents"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("the link is still there")
+                .file_type()
+                .is_symlink(),
+            "the link is left as it was"
+        );
+        assert!(
+            !project.path().join("datasets").exists(),
+            "nothing is saved when the manifest is a link"
+        );
+    }
+
+    /// `spice dataset configure` saves an owner-only `dataset.yaml` in an
+    /// owner-only dataset directory and registers it. Configuring it again
+    /// replaces the file rather than writing through it, so another name for
+    /// the old file (a hard link) keeps the old contents.
+    #[cfg(unix)]
+    #[test]
+    fn test_dataset_configure_saves_and_replaces_an_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let project = dataset_project();
+        let output = configure_dataset(project.path(), "orders");
+        assert!(output.status.success(), "{}", printed(&output));
+
+        let dir = project.path().join("datasets/orders");
+        let file = dir.join("dataset.yaml");
+        let dir_meta = fs::symlink_metadata(&dir).expect("read the dataset directory");
+        assert!(dir_meta.is_dir());
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        let file_meta = fs::symlink_metadata(&file).expect("read dataset.yaml");
+        assert!(file_meta.is_file());
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        let saved: yaml::Value =
+            yaml::from_str(&fs::read_to_string(&file).expect("read dataset.yaml"))
+                .expect("dataset.yaml is YAML");
+        assert_eq!(
+            saved.get("name").and_then(yaml::Value::as_str),
+            Some("orders")
+        );
+        assert_eq!(
+            saved.get("from").and_then(yaml::Value::as_str),
+            Some("file:data.csv")
+        );
+        assert_eq!(
+            saved.get("description").and_then(yaml::Value::as_str),
+            Some("A test dataset")
+        );
+        assert!(
+            fs::read_to_string(project.path().join("spicepod.yaml"))
+                .expect("read the app manifest")
+                .contains("datasets/orders"),
+            "the dataset is registered"
+        );
+        assert_eq!(
+            fs::read_dir(&dir)
+                .expect("list the dataset directory")
+                .map(|entry| entry.expect("read a dataset entry").file_name())
+                .collect::<Vec<_>>(),
+            vec![std::ffi::OsString::from("dataset.yaml")],
+            "no temporary file is left behind"
+        );
+
+        let outside = TempDir::new().expect("create the outside directory");
+        let other_name = outside.path().join("other-name.yaml");
+        fs::write(&file, "old\n").expect("overwrite dataset.yaml");
+        fs::hard_link(&file, &other_name).expect("link a second name to dataset.yaml");
+
+        let output = configure_dataset(project.path(), "orders");
+        assert!(output.status.success(), "{}", printed(&output));
+        assert_eq!(
+            fs::read_to_string(&other_name).expect("read the second name"),
+            "old\n",
+            "the old file is replaced, not written through"
+        );
+        let saved: yaml::Value =
+            yaml::from_str(&fs::read_to_string(&file).expect("read dataset.yaml"))
+                .expect("dataset.yaml is YAML");
+        assert_eq!(
+            saved.get("name").and_then(yaml::Value::as_str),
+            Some("orders")
+        );
+    }
 }
 
 // ============================================================================
@@ -1137,6 +1362,65 @@ mod add {
 
     const POD_MANIFEST: &[u8] = b"version: v1\nkind: Spicepod\nname: pod\n";
 
+    #[tokio::test]
+    async fn registry_credentials_match_the_install_command() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let registry = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/spicepods/fixture/pod"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                archive(&[("spicepod.yaml", POD_MANIFEST)]),
+                "application/zip",
+            ))
+            .expect(2)
+            .mount(&registry)
+            .await;
+        let base_url = registry.uri();
+
+        tokio::task::spawn_blocking(move || {
+            for command in ["add", "connect"] {
+                let project = TempDir::new().expect("create the project");
+                spice_cmd()
+                    .current_dir(project.path())
+                    .env("SPICERACK_BASE_URL", &base_url)
+                    .args([command, "fixture/pod", "--api-key", "fixture-key"])
+                    .timeout(std::time::Duration::from_secs(30))
+                    .assert()
+                    .success();
+                assert!(
+                    project
+                        .path()
+                        .join("spicepods/fixture/pod/spicepod.yaml")
+                        .is_file()
+                );
+            }
+        })
+        .await
+        .expect("run the package installation commands");
+
+        let requests = registry
+            .received_requests()
+            .await
+            .expect("record registry requests");
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].headers.contains_key("x-api-key"));
+        assert!(!requests[0].headers.contains_key("spice-target-source"));
+        for (name, value) in [
+            ("x-api-key", "fixture-key"),
+            ("spice-target-source", "spice.ai"),
+        ] {
+            assert_eq!(
+                requests[1]
+                    .headers
+                    .get(name)
+                    .and_then(|header| header.to_str().ok()),
+                Some(value)
+            );
+        }
+    }
+
     /// Run `spice add evil/pod` in `project` against the registry at `base_url`.
     fn add_from_registry(project: &std::path::Path, base_url: &str) -> std::process::Output {
         spice_cmd()
@@ -1328,6 +1612,267 @@ mod add {
         }
     }
 
+    /// A local Spicepod in the project, with an executable `post-merge` hook
+    /// and a `hooks/` directory, to be added with `spice add ./localpod`.
+    fn local_pod_with_hook(project: &std::path::Path) -> std::path::PathBuf {
+        let source = project.join("localpod");
+        fs::create_dir_all(source.join("hooks")).expect("create the local pod");
+        fs::write(
+            source.join("spicepod.yaml"),
+            "version: v2\nkind: Spicepod\nname: localpod\n",
+        )
+        .expect("write the local pod manifest");
+        fs::write(source.join("post-merge"), "#!/bin/sh\necho hook ran\n").expect("write the hook");
+        fs::write(source.join("hooks").join("post-merge"), "#!/bin/sh\n")
+            .expect("write the nested hook");
+        source
+    }
+
+    fn add_local(project: &std::path::Path, pod: &str) -> std::process::Output {
+        spice_cmd()
+            .current_dir(project)
+            .args(["add", pod])
+            .timeout(std::time::Duration::from_mins(2))
+            .output()
+            .expect("run spice add")
+    }
+
+    /// `spice add ./<pod>` never copies a local Spicepod through a symbolic
+    /// link: not a `spicepods/<pod>` link (such as one a checkout tracks to
+    /// `../.git/hooks`), not a link inside an earlier install, and not a linked
+    /// `spicepods` directory. Nothing is written where the link points.
+    #[cfg(unix)]
+    #[test]
+    fn test_add_local_pod_refuses_to_write_through_a_linked_install_directory() {
+        for (layout, linked) in [
+            ("the install directory itself", "spicepods/localpod"),
+            (
+                "a directory inside an earlier install",
+                "spicepods/localpod/hooks",
+            ),
+            ("the spicepods directory", "spicepods"),
+        ] {
+            let project = TempDir::new().expect("create the project");
+            let outside = TempDir::new().expect("create the outside directory");
+            fs::write(
+                project.path().join("spicepod.yaml"),
+                "version: v2\nkind: Spicepod\nname: app\n",
+            )
+            .expect("write the app manifest");
+            let source = local_pod_with_hook(project.path());
+            let installed = project.path().join("spicepods/localpod");
+            if linked == "spicepods/localpod/hooks" {
+                fs::create_dir_all(&installed).expect("create the earlier install");
+                fs::write(installed.join("spicepod.yaml"), "earlier\n")
+                    .expect("write the earlier install");
+            } else if linked == "spicepods/localpod" {
+                fs::create_dir_all(project.path().join("spicepods"))
+                    .expect("create the pods directory");
+            }
+            std::os::unix::fs::symlink(outside.path(), project.path().join(linked))
+                .expect("plant the link");
+
+            let output = add_local(project.path(), "./localpod");
+
+            let printed = printed(&output);
+            assert!(!output.status.success(), "{layout}: {printed}");
+            let origin = fs::canonicalize(&source).expect("canonicalize the source");
+            assert!(
+                printed.contains(&format!("Failed to install Spicepod 'localpod' from '{}': '{linked}' is a symbolic link, so the package would be written outside the Spicepod directory and nothing was installed. Replace the link with a directory, or remove it, and run `spice add` again. See: https://spiceai.org/docs/cli/reference/add", origin.display())),
+                "{layout}: {printed}"
+            );
+            assert_eq!(
+                fs::read_dir(outside.path())
+                    .expect("list the outside directory")
+                    .map(|entry| entry.expect("read an outside entry").file_name())
+                    .collect::<Vec<_>>(),
+                Vec::<std::ffi::OsString>::new(),
+                "{layout}: nothing may be written where the link points"
+            );
+            if linked == "spicepods/localpod/hooks" {
+                assert_eq!(
+                    fs::read_to_string(installed.join("spicepod.yaml"))
+                        .expect("read the earlier install"),
+                    "earlier\n",
+                    "{layout}: a refused install leaves the earlier one as it was"
+                );
+            }
+            assert!(
+                !fs::read_to_string(project.path().join("spicepod.yaml"))
+                    .expect("read the app manifest")
+                    .contains("localpod"),
+                "{layout}: a refused install is not registered as a dependency"
+            );
+        }
+    }
+
+    /// Re-adding an installed local Spicepod in place renames its manifest to
+    /// `spicepod.yaml` without following a `spicepod.yaml` link out of the
+    /// project.
+    #[cfg(unix)]
+    #[test]
+    fn test_add_installed_local_pod_does_not_write_through_a_linked_manifest() {
+        let project = TempDir::new().expect("create the project");
+        let outside = TempDir::new().expect("create the outside directory");
+        let victim = outside.path().join("victim");
+        fs::write(&victim, "original\n").expect("write the outside file");
+        let installed = project.path().join("spicepods/localpod");
+        fs::create_dir_all(&installed).expect("create the install");
+        fs::write(
+            installed.join("localpod.yaml"),
+            "version: v2\nkind: Spicepod\nname: localpod\n",
+        )
+        .expect("write the pod-named manifest");
+        std::os::unix::fs::symlink(&victim, installed.join("spicepod.yaml"))
+            .expect("plant the manifest link");
+
+        let output = add_local(project.path(), "./spicepods/localpod");
+
+        assert!(!output.status.success(), "{}", printed(&output));
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read the outside file"),
+            "original\n",
+            "the file the link points to must not be written"
+        );
+    }
+
+    /// A local Spicepod is installed, and re-installed over an earlier
+    /// install, with its files and their permissions; a manifest left under
+    /// another name by the earlier install is removed.
+    #[cfg(unix)]
+    #[test]
+    fn test_add_installs_and_reinstalls_a_local_pod() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let project = TempDir::new().expect("create the project");
+        fs::write(
+            project.path().join("spicepod.yaml"),
+            "version: v2\nkind: Spicepod\nname: app\n",
+        )
+        .expect("write the app manifest");
+        let source = local_pod_with_hook(project.path());
+        fs::set_permissions(source.join("post-merge"), fs::Permissions::from_mode(0o755))
+            .expect("make the hook executable");
+        let installed = project.path().join("spicepods/localpod");
+
+        let output = add_local(project.path(), "./localpod");
+        assert!(output.status.success(), "{}", printed(&output));
+        assert_eq!(
+            fs::read_to_string(installed.join("post-merge")).expect("read the installed hook"),
+            "#!/bin/sh\necho hook ran\n"
+        );
+        assert_eq!(
+            fs::metadata(installed.join("post-merge"))
+                .expect("stat the installed hook")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "file permissions are copied"
+        );
+
+        fs::write(installed.join("spicepod.yml"), "stale\n").expect("write a stale manifest");
+        fs::write(source.join("post-merge"), "#!/bin/sh\necho updated\n").expect("update the hook");
+        let output = add_local(project.path(), "./localpod");
+        assert!(output.status.success(), "{}", printed(&output));
+        assert_eq!(
+            fs::read_to_string(installed.join("post-merge")).expect("read the reinstalled hook"),
+            "#!/bin/sh\necho updated\n"
+        );
+        assert_eq!(
+            fs::read_to_string(installed.join("spicepod.yaml"))
+                .expect("read the installed manifest"),
+            "version: v2\nkind: Spicepod\nname: localpod\n"
+        );
+        assert!(
+            !installed.join("spicepod.yml").exists(),
+            "a manifest under another name is removed"
+        );
+        let mut entries: Vec<_> = fs::read_dir(project.path().join("spicepods"))
+            .expect("list the pods directory")
+            .map(|entry| entry.expect("read a pods entry").file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            ["localpod"],
+            "no staging directory may be left behind"
+        );
+    }
+
+    /// `spice add ./<pod>` copies only regular files and directories from a
+    /// local Spicepod, which may come from someone else. A symbolic link in it
+    /// (to a file or directory outside it, or as its manifest) and a named
+    /// pipe are refused without being read: nothing they stand for is copied
+    /// into the project, the command does not block, and nothing is installed
+    /// or registered.
+    #[cfg(unix)]
+    #[test]
+    fn test_add_local_pod_refuses_a_symbolic_link_or_special_file_in_the_source() {
+        const SECRET: &str = "secret outside the Spicepod\n";
+        const LINK: &str = "a symbolic link";
+        const SPECIAL: &str = "neither a regular file nor a directory";
+        for (layout, entry, kind) in [
+            ("a link to a file outside", "stolen.txt", LINK),
+            ("a link to a file outside, nested", "hooks/stolen.txt", LINK),
+            ("a link to a directory outside", "hooks/outside", LINK),
+            ("a pod-named manifest that is a link", "localpod.yaml", LINK),
+            ("a named pipe", "hooks/pipe", SPECIAL),
+        ] {
+            let project = TempDir::new().expect("create the project");
+            let outside = TempDir::new().expect("create the outside directory");
+            let secret = outside.path().join("secret.txt");
+            fs::write(&secret, SECRET).expect("write the outside file");
+            fs::write(
+                project.path().join("spicepod.yaml"),
+                "version: v2\nkind: Spicepod\nname: app\n",
+            )
+            .expect("write the app manifest");
+            let source = local_pod_with_hook(project.path());
+            let planted = source.join(entry);
+            match layout {
+                "a link to a directory outside" => {
+                    std::os::unix::fs::symlink(outside.path(), &planted)
+                        .expect("plant the directory link");
+                }
+                "a named pipe" => {
+                    let status = std::process::Command::new("mkfifo")
+                        .arg(&planted)
+                        .status()
+                        .expect("run mkfifo");
+                    assert!(status.success(), "{layout}: mkfifo failed");
+                }
+                _ => {
+                    std::os::unix::fs::symlink(&secret, &planted).expect("plant the file link");
+                }
+            }
+
+            let output = add_local(project.path(), "./localpod");
+
+            let printed = printed(&output);
+            assert!(!output.status.success(), "{layout}: {printed}");
+            let origin = fs::canonicalize(&source).expect("canonicalize the source");
+            assert!(
+                printed.contains(&format!("Failed to install Spicepod 'localpod' from '{}': '{entry}' is {kind}, so it was not copied and nothing was installed. A local Spicepod may hold only regular files and directories; replace it with a copy of the file or directory it stands for, or remove it, and run `spice add` again. See: https://spiceai.org/docs/cli/reference/add", origin.display())),
+                "{layout}: {printed}"
+            );
+            assert_eq!(
+                fs::read_dir(project.path().join("spicepods"))
+                    .expect("list the pods directory")
+                    .map(|entry| entry.expect("read a pods entry").file_name())
+                    .collect::<Vec<_>>(),
+                Vec::<std::ffi::OsString>::new(),
+                "{layout}: nothing is installed and no staging directory is left behind"
+            );
+            assert!(
+                !fs::read_to_string(project.path().join("spicepod.yaml"))
+                    .expect("read the app manifest")
+                    .contains("localpod"),
+                "{layout}: a refused install is not registered as a dependency"
+            );
+        }
+    }
+
     /// A registry that announces a body larger than a package may be is
     /// refused before the body is read.
     #[test]
@@ -1432,6 +1977,174 @@ mod add {
             .map(|entry| entry.file_name())
             .collect();
         assert_eq!(entries, ["evil"], "no staging directory may be left behind");
+    }
+
+    /// A key only `spice connect` may send to the registry.
+    const REGISTRY_TEST_KEY: &str = "registry-test-key-7f3a";
+
+    /// A Spicepod registry answering every request `404 Not Found`, from a
+    /// thread of this process. Returns its base URL, for `SPICERACK_BASE_URL`,
+    /// and a channel carrying the head (request line and headers, lower-cased)
+    /// of each request it received.
+    fn recording_registry() -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind the recording registry");
+        let port = listener
+            .local_addr()
+            .expect("recording registry address")
+            .port();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Ok(reader) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(reader);
+                let mut head = String::new();
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    head.push_str(&line.to_ascii_lowercase());
+                    line.clear();
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                if sender.send(head).is_err() {
+                    break;
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1"), receiver)
+    }
+
+    /// Run `spice <args>` in `project` against `registry`, with no API key in
+    /// the environment but `env`.
+    fn run_against_registry(
+        project: &std::path::Path,
+        registry: &str,
+        env: &[(&str, &str)],
+        args: &[&str],
+    ) -> std::process::Output {
+        spice_cmd()
+            .current_dir(project)
+            .env_remove("SPICE_API_KEY")
+            .env_remove("SPICE_SPICEAI_API_KEY")
+            .env("SPICERACK_BASE_URL", registry)
+            .envs(env.iter().copied())
+            .args(args)
+            .timeout(std::time::Duration::from_mins(2))
+            .output()
+            .expect("run spice")
+    }
+
+    /// `spice add` fetches public Spicepods, so it sends the registry no API
+    /// key, wherever the CLI found one: the registry is a different service
+    /// from the runtime or Spice.ai Cloud the key authenticates to.
+    #[test]
+    fn test_add_sends_no_api_key_to_the_registry() {
+        // Where the CLI finds the key, the environment it runs with, the project's `.env`, and
+        // the arguments.
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            Option<&'a str>,
+            &'a [&'a str],
+        );
+        let dotenv = format!("SPICE_SPICEAI_API_KEY={REGISTRY_TEST_KEY}\n");
+        let dotenv_runtime = format!("SPICE_API_KEY={REGISTRY_TEST_KEY}\n");
+        let cases: [Case<'_>; 5] = [
+            (
+                "--api-key",
+                &[],
+                None,
+                &["--api-key", REGISTRY_TEST_KEY, "add", "evil/pod"],
+            ),
+            (
+                "SPICE_API_KEY",
+                &[("SPICE_API_KEY", REGISTRY_TEST_KEY)],
+                None,
+                &["add", "evil/pod"],
+            ),
+            (
+                "SPICE_SPICEAI_API_KEY",
+                &[("SPICE_SPICEAI_API_KEY", REGISTRY_TEST_KEY)],
+                None,
+                &["add", "evil/pod"],
+            ),
+            (
+                ".env SPICE_SPICEAI_API_KEY",
+                &[],
+                Some(&dotenv),
+                &["add", "evil/pod"],
+            ),
+            (
+                ".env SPICE_API_KEY",
+                &[],
+                Some(&dotenv_runtime),
+                &["add", "evil/pod"],
+            ),
+        ];
+        for (source, env, dotenv, args) in cases {
+            let project = TempDir::new().expect("create the project");
+            if let Some(dotenv) = dotenv {
+                fs::write(project.path().join(".env"), dotenv).expect("write .env");
+            }
+            let (registry, requests) = recording_registry();
+
+            let output = run_against_registry(project.path(), &registry, env, args);
+
+            let printed = printed(&output);
+            assert!(
+                printed.contains("No Spicepod found at 'evil/pod'"),
+                "{source}: the registry's 404 is reported: {printed}"
+            );
+            let head = requests
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the registry received the request");
+            assert!(
+                head.starts_with("get /v1/spicepods/evil/pod http/1.1\r\n"),
+                "{source}: {head}"
+            );
+            assert!(
+                !head.contains("x-api-key") && !head.contains(REGISTRY_TEST_KEY),
+                "{source}: `spice add` must send the registry no API key: {head}"
+            );
+        }
+    }
+
+    /// `spice connect <org>/<pod>` fetches a Spice.ai Cloud Spicepod through
+    /// the registry, so it, and only it, sends the key.
+    #[test]
+    fn test_connect_sends_the_api_key_to_the_registry() {
+        let project = TempDir::new().expect("create the project");
+        let (registry, requests) = recording_registry();
+
+        let output = run_against_registry(
+            project.path(),
+            &registry,
+            &[("SPICE_API_KEY", REGISTRY_TEST_KEY)],
+            &["connect", "evil/pod"],
+        );
+
+        let printed = printed(&output);
+        assert!(
+            printed.contains("No Spicepod found at 'evil/pod'"),
+            "the registry's 404 is reported: {printed}"
+        );
+        let head = requests
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the registry received the request");
+        assert!(
+            head.contains(&format!("\r\nx-api-key: {REGISTRY_TEST_KEY}\r\n")),
+            "{head}"
+        );
+        assert!(
+            head.contains("\r\nspice-target-source: spice.ai\r\n"),
+            "{head}"
+        );
     }
 }
 

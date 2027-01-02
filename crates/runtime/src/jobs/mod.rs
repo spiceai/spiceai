@@ -30,13 +30,14 @@ mod store;
 
 use runtime_request_context::{AsyncMarker, Protocol, RequestContext};
 
-pub use admission::{Limits as JobLimits, MAX_JOB_RESULT_BYTES};
+pub use admission::{Limits as JobLimits, MAX_JOB_REQUEST_BYTES, MAX_JOB_RESULT_BYTES};
 pub use error::{Error, Result};
 pub use executor::JobExecutor;
+pub(crate) use executor::ensure_request_within_limit;
 pub use state::JobErrorCode;
 pub use state::{
     DEFAULT_CHUNK_SIZE, DEFAULT_RESULT_TTL, JobDriver, JobResult, JobResultManifest, JobSchema,
-    JobState, JobStatus, PUBLIC_JOB_OWNER,
+    JobState, JobStatus, PUBLIC_JOB_OWNER, sql_preview,
 };
 pub use store::JobStore;
 
@@ -81,6 +82,16 @@ impl JobCaller {
         &self.owner
     }
 
+    /// The scopes whose jobs this caller reaches: its own, and `public` for the local operator.
+    #[must_use]
+    pub(crate) fn scopes(&self) -> Vec<&str> {
+        let mut scopes = vec![self.owner.as_str()];
+        if self.reaches_public && self.owner != PUBLIC_JOB_OWNER {
+            scopes.push(PUBLIC_JOB_OWNER);
+        }
+        scopes
+    }
+
     /// Whether this caller may read and cancel `job`.
     #[must_use]
     pub fn may_access(&self, job: &JobState) -> bool {
@@ -113,6 +124,7 @@ pub fn now_ms() -> u64 {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SubmitQueryRequest {
     /// The SQL statement to execute.
+    /// Its UTF-8 bytes and the compact JSON of `parameters` may total at most 1048576 (1 MiB); a larger query is refused with `413`.
     pub sql: String,
     /// Optional query parameters (bind variables).
     #[serde(default)]

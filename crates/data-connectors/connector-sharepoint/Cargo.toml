@@ -23,6 +23,8 @@ document_parse = { path = "../../document_parse" }
 futures.workspace = true
 graph-rs-sdk.workspace = true
 http.workspace = true
+# A file's content is read under a reservation on the query memory pool.
+http-body-limit = { path = "../../http-body-limit" }
 linkme.workspace = true
 object_store = { workspace = true }
 paste.workspace = true

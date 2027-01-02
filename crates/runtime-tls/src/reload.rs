@@ -172,6 +172,9 @@ pub struct ReloadableServerCerts {
     /// Lax (`allow_unauthenticated`) verifier — used by the HTTP
     /// and metrics servers. `None` mirrors `verifier_swap`.
     verifier_swap_lax: Option<Arc<ArcSwap<Arc<dyn ClientCertVerifier>>>>,
+    /// The CA certificates both verifiers trust, swapped with them on a
+    /// CA-file reload. `None` mirrors `verifier_swap`.
+    client_trust_anchors: Option<ClientTrustAnchors>,
     scope: ReloadScope,
     cert_path: Option<PathBuf>,
     key_path: Option<PathBuf>,
@@ -219,21 +222,23 @@ impl ReloadableServerCerts {
     ) -> Result<Arc<Self>, ReloadError> {
         let certified = build_certified_key(cert_pem, key_pem)?;
         let checks_revocation = client_trust.is_some_and(|trust| trust.crl.is_some());
-        let (verifier_swap, verifier_swap_lax) = match client_trust {
+        let (verifier_swap, verifier_swap_lax, client_trust_anchors) = match client_trust {
             Some(trust) => {
                 let verifiers = ClientVerifiers::build(trust.ca, trust.crl)?;
                 verifiers.coverage.log(&CrlSource::Inline);
                 (
                     Some(Arc::new(ArcSwap::from_pointee(verifiers.strict))),
                     Some(Arc::new(ArcSwap::from_pointee(verifiers.lax))),
+                    Some(ClientTrustAnchors::new(verifiers.anchors)),
                 )
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         Ok(Arc::new(Self {
             inner: ArcSwap::from_pointee(certified),
             verifier_swap,
             verifier_swap_lax,
+            client_trust_anchors,
             scope,
             cert_path: None,
             key_path: None,
@@ -289,24 +294,27 @@ impl ReloadableServerCerts {
             },
             other => other,
         })?;
-        let (verifier_swap, verifier_swap_lax) = if let Some(trust) = &client_trust {
-            let ca_pem = read_file(&trust.ca)?;
-            let crl = trust.crl.as_deref().map(read_file).transpose()?;
-            let verifiers = ClientVerifiers::build(&ca_pem, crl.as_deref())?;
-            if let Some(crl_path) = &trust.crl {
-                verifiers.coverage.log(&CrlSource::File(crl_path));
-            }
-            (
-                Some(Arc::new(ArcSwap::from_pointee(verifiers.strict))),
-                Some(Arc::new(ArcSwap::from_pointee(verifiers.lax))),
-            )
-        } else {
-            (None, None)
-        };
+        let (verifier_swap, verifier_swap_lax, client_trust_anchors) =
+            if let Some(trust) = &client_trust {
+                let ca_pem = read_file(&trust.ca)?;
+                let crl = trust.crl.as_deref().map(read_file).transpose()?;
+                let verifiers = ClientVerifiers::build(&ca_pem, crl.as_deref())?;
+                if let Some(crl_path) = &trust.crl {
+                    verifiers.coverage.log(&CrlSource::File(crl_path));
+                }
+                (
+                    Some(Arc::new(ArcSwap::from_pointee(verifiers.strict))),
+                    Some(Arc::new(ArcSwap::from_pointee(verifiers.lax))),
+                    Some(ClientTrustAnchors::new(verifiers.anchors)),
+                )
+            } else {
+                (None, None, None)
+            };
         let this = Arc::new(Self {
             inner: ArcSwap::from_pointee(certified),
             verifier_swap,
             verifier_swap_lax,
+            client_trust_anchors,
             scope,
             cert_path: Some(cert_path.clone()),
             key_path: Some(key_path.clone()),
@@ -454,6 +462,7 @@ impl ReloadableServerCerts {
             };
             match (ClientVerifiers::build(&ca_pem, crl.as_deref()), &trust.crl) {
                 (Ok(verifiers), None) => {
+                    self.store_client_trust_anchors(verifiers.anchors);
                     strict_swap.store(Arc::new(verifiers.strict));
                     lax_swap.store(Arc::new(verifiers.lax));
                     tracing::info!(
@@ -464,6 +473,7 @@ impl ReloadableServerCerts {
                     metrics().reload(self.scope, "ok");
                 }
                 (Ok(verifiers), Some(crl_path)) => {
+                    self.store_client_trust_anchors(verifiers.anchors);
                     strict_swap.store(Arc::new(verifiers.strict));
                     lax_swap.store(Arc::new(verifiers.lax));
                     tracing::info!(
@@ -533,6 +543,19 @@ impl ReloadableServerCerts {
         Some(shim_for(self.verifier_swap_lax.as_ref()?))
     }
 
+    /// The CA certificates the client verifiers trust, following CA-file
+    /// reloads. `None` mirrors [`Self::client_verifier`].
+    #[must_use]
+    pub fn client_trust_anchors(&self) -> Option<ClientTrustAnchors> {
+        self.client_trust_anchors.clone()
+    }
+
+    fn store_client_trust_anchors(&self, anchors: Vec<CertificateDer<'static>>) {
+        if let Some(current) = &self.client_trust_anchors {
+            current.0.store(Arc::new(anchors));
+        }
+    }
+
     /// Whether the client verifiers check certificate revocation lists.
     /// When they do, the listeners must not resume TLS sessions: a resumed
     /// session restores the client certificate it was established with
@@ -540,6 +563,28 @@ impl ReloadableServerCerts {
     #[must_use]
     pub fn checks_revocation(&self) -> bool {
         self.checks_revocation
+    }
+}
+
+/// The CA certificates a listener verifies client certificates against, as
+/// currently loaded: a CA-file reload swaps them together with the
+/// verifiers. Cloning is a reference-count bump.
+///
+/// Callers use them to find which trusted CA issued a verified client
+/// certificate (the one whose key verifies its signature), since rustls
+/// reports only the certificates the client presented.
+#[derive(Debug, Clone)]
+pub struct ClientTrustAnchors(Arc<ArcSwap<Vec<CertificateDer<'static>>>>);
+
+impl ClientTrustAnchors {
+    fn new(anchors: Vec<CertificateDer<'static>>) -> Self {
+        Self(Arc::new(ArcSwap::from_pointee(anchors)))
+    }
+
+    /// Snapshot of the currently trusted CA certificates (DER).
+    #[must_use]
+    pub fn load(&self) -> Arc<Vec<CertificateDer<'static>>> {
+        self.0.load_full()
     }
 }
 
@@ -948,6 +993,8 @@ fn same_material(new: &CertifiedKey, current: &CertifiedKey) -> bool {
 struct ClientVerifiers {
     strict: Arc<dyn ClientCertVerifier>,
     lax: Arc<dyn ClientCertVerifier>,
+    /// The CA certificates both verifiers trust.
+    anchors: Vec<CertificateDer<'static>>,
     coverage: CrlCoverage,
 }
 
@@ -979,14 +1026,15 @@ impl ClientVerifiers {
             CrlCoverage::of(&ca_certs, &crls, x509_parser::time::ASN1Time::now())
         };
         let mut roots = RootCertStore::empty();
-        for ca in ca_certs {
+        for ca in &ca_certs {
             roots
-                .add(ca)
+                .add(ca.clone())
                 .map_err(|source| ReloadError::Rustls { source })?;
         }
         let roots = Arc::new(roots);
         let builder = || WebPkiClientVerifier::builder(Arc::clone(&roots)).with_crls(crls.clone());
         Ok(Self {
+            anchors: ca_certs,
             strict: builder().build().map_err(verifier_build_error)?,
             lax: builder()
                 .allow_unauthenticated()

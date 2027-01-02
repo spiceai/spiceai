@@ -111,6 +111,7 @@ aws-sdk-dynamodb = ["connector-dynamodb", "dynamodb-streams", "testoperator", "s
 
 # git2 now lives only in connector-git (the git provider moved out of data_components).
 git2 = ["connector-git"]
+libgit2-sys = ["connector-git"]
 
 # The IMAP driver stack (imap client + charset + mailparse) moved out of
 # data_components into connector-imap.

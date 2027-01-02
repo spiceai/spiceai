@@ -25,6 +25,7 @@ arrow-ipc.workspace = true
 arrow-json.workspace = true
 arrow-row.workspace = true
 arrow-schema = { workspace = true, features = ["serde"] }
+arrow-select.workspace = true
 arrow_tools = { path = "../arrow_tools" }
 async-openai.workspace = true
 async-stream.workspace = true

@@ -19,6 +19,7 @@ limitations under the License.
 //! Each `tests/<name>.rs` is a module here rather than its own test target, so
 //! the crate's dependencies are linked once instead of once per file.
 
+mod document_memory_limit;
 #[cfg(feature = "elasticsearch")]
 mod elasticsearch_test;
 mod hadoop_catalog_test;

@@ -1422,7 +1422,12 @@ mod tests {
                 None => Err(unexpected("get_mapping")),
             }
         }
-        async fn search(&self, _index: &str, _body: &SearchRequest) -> EsResult<SearchResponse> {
+        async fn search(
+            &self,
+            _index: &str,
+            _body: &SearchRequest,
+            _limit: elasticsearch::BodyLimit<'_>,
+        ) -> EsResult<SearchResponse> {
             Err(unexpected("search"))
         }
         async fn search_raw(&self, _index: &str, _body: &Value) -> EsResult<SearchResponse> {
@@ -1431,7 +1436,11 @@ mod tests {
         async fn open_point_in_time(&self, _index: &str, _keep_alive: &str) -> EsResult<String> {
             Err(unexpected("open_point_in_time"))
         }
-        async fn search_point_in_time(&self, _body: &Value) -> EsResult<SearchResponse> {
+        async fn search_point_in_time(
+            &self,
+            _body: &Value,
+            _limit: elasticsearch::BodyLimit<'_>,
+        ) -> EsResult<SearchResponse> {
             Err(unexpected("search_point_in_time"))
         }
         async fn close_point_in_time(&self, _pit_id: &str) -> EsResult<()> {

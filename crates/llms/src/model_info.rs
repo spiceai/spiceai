@@ -33,6 +33,7 @@ use chat_api::TokenLimits;
 use chat_api::model_info::{self, anthropic_token_limits_of};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
+use http_body_limit::Limit;
 use serde_json::Value;
 
 /// How long the provider has to answer. The metadata is optional, so a slow or unreachable
@@ -315,18 +316,36 @@ async fn fetch(request: Request) -> Fetched {
         }
     };
     match response {
-        Ok(response) if response.status().is_success() => match response.json::<Value>().await {
-            Ok(json) => Fetched::Limits(Arc::new((request.read)(&json))),
-            Err(error) if error.is_timeout() => unreachable(error),
-            Err(error) => {
-                tracing::debug!(
-                    "Model metadata at '{}' is not JSON: {}",
-                    redact::redact_url_credentials(&request.url),
-                    error.without_url()
-                );
-                Fetched::Answered
+        Ok(response) if response.status().is_success() => {
+            let limit = Limit::Size(http_body_limit::MAX_METADATA_BODY_BYTES);
+            match http_body_limit::read_bytes(response, limit).await {
+                Ok(body) => match serde_json::from_slice::<Value>(&body) {
+                    Ok(json) => Fetched::Limits(Arc::new((request.read)(&json))),
+                    Err(error) => {
+                        tracing::debug!(
+                            "Model metadata at '{}' is not JSON: {error}",
+                            redact::redact_url_credentials(&request.url)
+                        );
+                        Fetched::Answered
+                    }
+                },
+                Err(http_body_limit::Error::Read { source }) if source.is_timeout() => {
+                    unreachable(source)
+                }
+                Err(error) => {
+                    // A transport error names the URL, which can carry credentials.
+                    let cause = match error {
+                        http_body_limit::Error::Read { source } => source.without_url().to_string(),
+                        error => error.to_string(),
+                    };
+                    tracing::debug!(
+                        "Model metadata at '{}' could not be read: {cause}",
+                        redact::redact_url_credentials(&request.url)
+                    );
+                    Fetched::Answered
+                }
             }
-        },
+        }
         Ok(response)
             if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
                 || response.status().is_server_error() =>

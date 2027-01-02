@@ -235,6 +235,15 @@ fn parse_response(body: &str) -> Result<GenerateContentResponse> {
 /// one stream is somewhat above this figure rather than equal to it.
 const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 
+/// The most bytes the reader takes from one stream, all of its events together.
+///
+/// [`MAX_EVENT_BYTES`] bounds one event, but a server can keep sending whole events for as long
+/// as the connection stays open, and the runtime keeps a copy of the answer as it streams (the
+/// text gathered for task history, and the whole answer for a caller that asked for it). This
+/// bounds those copies. A model's longest answers are a few hundred thousand tokens, which their
+/// events carry in tens of megabytes, so this is several times what any answer needs.
+const MAX_STREAM_BYTES: usize = 256 * 1024 * 1024;
+
 /// What begins at `buf[i]`.
 enum Terminator {
     /// A `\n`, or a `\r\n` whose `\n` is present: the line ends here and the next one starts a
@@ -364,6 +373,8 @@ struct SseReader {
     skip_leading_lf: bool,
     /// The body has ended. Held so the inner stream is not polled again after it has finished.
     ended: bool,
+    /// The bytes of the body read so far, all of its events together.
+    received: usize,
 }
 
 impl SseReader {
@@ -403,9 +414,18 @@ impl SseReader {
 fn parse_sse_stream(
     stream: Pin<Box<dyn Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Send>>,
 ) -> impl Stream<Item = Result<GenerateContentResponse>> + Send {
+    parse_sse_stream_within(stream, MAX_STREAM_BYTES)
+}
+
+/// [`parse_sse_stream`] with the body held to `max_stream_bytes`: the read that passes it ends
+/// the stream with an error.
+fn parse_sse_stream_within(
+    stream: Pin<Box<dyn Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Send>>,
+    max_stream_bytes: usize,
+) -> impl Stream<Item = Result<GenerateContentResponse>> + Send {
     futures::stream::unfold(
         (stream, SseReader::default()),
-        |(mut stream, mut reader)| async move {
+        move |(mut stream, mut reader)| async move {
             loop {
                 // A boundary that set this leaves the buffer empty, so the byte in question is
                 // always the first one here - and once there is one, or there will never be one,
@@ -503,7 +523,26 @@ fn parse_sse_stream(
                 }
 
                 match stream.next().await {
-                    Some(Ok(bytes)) => reader.bytes.extend_from_slice(&bytes),
+                    Some(Ok(bytes)) => {
+                        reader.received = reader.received.saturating_add(bytes.len());
+                        // Refusing ends the stream: reading on would resume the growth this
+                        // bounds.
+                        if reader.received > max_stream_bytes {
+                            reader.discard();
+                            reader.ended = true;
+
+                            return Some((
+                                StreamSnafu {
+                                    message: format!(
+                                        "SSE stream grew past {max_stream_bytes} bytes"
+                                    ),
+                                }
+                                .fail(),
+                                (stream, reader),
+                            ));
+                        }
+                        reader.bytes.extend_from_slice(&bytes);
+                    }
                     Some(Err(e)) => {
                         return Some((
                             StreamSnafu {
@@ -871,6 +910,48 @@ mod tests {
         assert!(
             parsed_stream.next().await.is_none(),
             "the stream must end after reporting the tail, not repeat the error forever"
+        );
+    }
+
+    /// Whole events, each far under the event cap, are read until the body passes the cap on the
+    /// whole stream; the read that passes it ends the stream with an error.
+    #[tokio::test]
+    async fn a_stream_past_its_cap_ends_though_each_event_is_whole() {
+        let event = text_event("Hello");
+        let cap = 2 * event.len();
+        let reads = [event.as_bytes(), event.as_bytes(), event.as_bytes()];
+
+        let mut parsed_stream = Box::pin(parse_sse_stream_within(
+            dribble_then_pending(reads.to_vec()),
+            cap,
+        ));
+
+        for _ in 0..2 {
+            let read = parsed_stream
+                .next()
+                .await
+                .expect("stream should yield one item")
+                .expect("an event under the stream cap should parse");
+            assert_eq!(text_of(&read), "Hello");
+        }
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(30), parsed_stream.next())
+            .await
+            .expect("the cap must fire on the read that passes it")
+            .expect("stream should yield one item")
+            .expect_err("the read past the stream cap should be an error");
+        assert_eq!(
+            error.to_string(),
+            format!("Streaming error: SSE stream grew past {cap} bytes")
+        );
+
+        // The body never ends, so a reader that kept reading it would hang here.
+        let end = tokio::time::timeout(std::time::Duration::from_secs(30), parsed_stream.next())
+            .await
+            .expect("the stream must not read on after refusing");
+        assert!(
+            end.is_none(),
+            "the stream must end after refusing, not keep reading the body it refused"
         );
     }
 

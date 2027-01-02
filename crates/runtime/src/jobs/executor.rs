@@ -34,7 +34,8 @@ use crate::jobs::SubmitQueryRequest;
 use crate::jobs::state::JobErrorCode;
 
 use super::admission::{
-    Admission, Budgets, Limits as JobLimits, MAX_JOB_RESULT_BYTES, Refusal, StoredEntry,
+    Admission, Budgets, Limits as JobLimits, MAX_JOB_REQUEST_BYTES, MAX_JOB_RESULT_BYTES, Refusal,
+    StoredEntry,
 };
 use super::error::Error;
 use super::state::{JobResult, JobState, JobStatus, now_ms_or_zero, now_us_or_zero};
@@ -350,6 +351,43 @@ fn job_maximum_size(requested: Option<u64>) -> Result<u64> {
     }
 }
 
+/// Refuses a submission whose SQL and parameters take more than [`MAX_JOB_REQUEST_BYTES`]: the
+/// SQL's UTF-8 bytes plus the parameters' compact JSON. The job store keeps both with the job
+/// until it finishes, so a request is held to this limit before it is admitted or written.
+pub(crate) fn ensure_request_within_limit(request: &SubmitQueryRequest) -> Result<()> {
+    let sql_bytes = u64::try_from(request.sql.len()).unwrap_or(u64::MAX);
+    let parameter_bytes = request.parameters.as_ref().map_or(0, |parameters| {
+        let mut counter = ByteCounter(0);
+        // A JSON value always serializes and the counter never fails a write; count an
+        // error as too large rather than as nothing.
+        match serde_json::to_writer(&mut counter, parameters) {
+            Ok(()) => counter.0,
+            Err(_) => u64::MAX,
+        }
+    });
+    let bytes = sql_bytes.saturating_add(parameter_bytes);
+    if bytes > MAX_JOB_REQUEST_BYTES {
+        return Err(Error::RequestAboveLimit { bytes });
+    }
+    Ok(())
+}
+
+/// Counts the bytes written to it, to size a JSON value without allocating its encoding.
+struct ByteCounter(u64);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl std::fmt::Debug for JobExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JobExecutor")
@@ -415,6 +453,7 @@ impl JobExecutor {
         read_only: bool,
         owner: String,
     ) -> Result<JobState> {
+        ensure_request_within_limit(&request)?;
         // `runtime.query.timeout` bounds every query the runtime's query APIs run, so it bounds
         // an async query too: it is the job's timeout when the caller sets none, and a caller's
         // `timeout_seconds` longer than it is refused before the job is created.
@@ -869,15 +908,34 @@ impl JobExecutor {
         self.job_store.read_chunk(job_id, chunk_index).await
     }
 
-    /// Lists the jobs `caller` may reach, optionally filtered by status.
+    /// Lists the jobs `caller` may reach, optionally filtered by status, newest first, and at
+    /// most `limit` of them.
+    ///
+    /// Each job is listed as a summary: its SQL is cut to the preview a listing shows
+    /// ([`super::sql_preview`]) and its parameters and result are left out. Only the jobs of
+    /// the scopes `caller` reaches are read, through the job store's owner index, and reading
+    /// stops once `limit` are kept, so the listing's cost does not depend on other callers'
+    /// jobs.
     pub async fn list_jobs(
         &self,
         status_filter: Option<JobStatus>,
         caller: &JobCaller,
+        limit: Option<usize>,
     ) -> Result<Vec<JobState>> {
-        let mut jobs = self.job_store.list_jobs(status_filter).await?;
-        jobs.retain(|job| caller.may_access(job));
-        Ok(jobs)
+        let owners = caller.scopes();
+        self.job_store
+            .list_owned_jobs(&owners, status_filter, limit, |mut job| {
+                if !caller.may_access(&job) {
+                    return None;
+                }
+                if let std::borrow::Cow::Owned(preview) = super::sql_preview(&job.sql) {
+                    job.sql = preview;
+                }
+                job.parameters = None;
+                job.result = None;
+                Some(job)
+            })
+            .await
     }
 
     /// Counts `bytes` of results expiring at `expires_at_ms` against `owner`'s budget here, as a
@@ -1865,14 +1923,14 @@ mod tests {
 
         assert_eq!(
             ids(executor
-                .list_jobs(None, &operator)
+                .list_jobs(None, &operator, None)
                 .await
                 .expect("listing should succeed")),
             sorted(vec![public_job.clone(), operator_job.clone()])
         );
         assert_eq!(
             ids(executor
-                .list_jobs(None, &anonymous)
+                .list_jobs(None, &anonymous, None)
                 .await
                 .expect("listing should succeed")),
             vec![public_job.clone()]
@@ -1929,14 +1987,14 @@ mod tests {
         let theirs = seed_job(&job_store, OTHER).await;
 
         let listed = executor
-            .list_jobs(None, &JobCaller::owning(OWNER))
+            .list_jobs(None, &JobCaller::owning(OWNER), None)
             .await
             .expect("listing should succeed");
         let ids: Vec<&str> = listed.iter().map(|j| j.job_id.as_str()).collect();
         assert_eq!(ids, vec![mine.as_str()]);
 
         let unauthenticated = executor
-            .list_jobs(None, &JobCaller::owning(PUBLIC_JOB_OWNER))
+            .list_jobs(None, &JobCaller::owning(PUBLIC_JOB_OWNER), None)
             .await
             .expect("listing should succeed");
         assert!(

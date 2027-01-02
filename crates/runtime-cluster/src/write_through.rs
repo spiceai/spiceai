@@ -41,7 +41,6 @@ use datafusion_expr::{
 };
 use futures::{Stream, TryStreamExt as _, stream::BoxStream};
 use runtime_datafusion::{SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA};
-use runtime_request_context::{AsyncMarker, RequestContext};
 use snafu::{ResultExt, Snafu, ensure};
 use tokio::sync::mpsc::{self, Sender};
 use tokio_stream::{StreamExt, adapters::Peekable, wrappers::ReceiverStream};
@@ -1043,11 +1042,7 @@ async fn spawn_executor_forwarding_tasks(
     HashMap<String, Sender<RecordBatch>>,
     Vec<(ExecutorId, tokio::task::JoinHandle<Result<()>>)>,
 )> {
-    // Resolve auth header and clone clients before holding the lock across spawns.
-    let auth_header = RequestContext::current(AsyncMarker::new().await)
-        .authorization_header()
-        .map(str::to_string);
-
+    // Clone the clients before spawning, so the registry's lock is not held across spawns.
     let executor_clients: Vec<(ExecutorId, data_components::flightsql::FlightSqlClient)> = {
         let clients = executor_registry.flight_sql_clients_snapshot().await;
         executors
@@ -1076,7 +1071,6 @@ async fn spawn_executor_forwarding_tasks(
                 rx,
                 Arc::clone(schema),
                 tbl.clone(),
-                auth_header.clone(),
                 io_runtime.clone(),
                 executor_id_for_task,
                 abort.clone(),
@@ -1089,13 +1083,17 @@ async fn spawn_executor_forwarding_tasks(
 
 /// Encodes `RecordBatch`es from `rx` as `FlightData` and sends them via `DoPut`
 /// to a specific executor.
-#[expect(clippy::too_many_arguments)]
+///
+/// The request carries none of the caller's credentials. The executor accepts the
+/// write because it comes from the scheduler, identified by its cluster certificate,
+/// after the scheduler has authenticated and authorized the caller. A caller's API
+/// key or token is reusable against the scheduler's own endpoints, so it never
+/// leaves the scheduler.
 async fn forward_batches_to_executor(
     client: data_components::flightsql::FlightSqlClient,
     rx: mpsc::Receiver<RecordBatch>,
     schema: SchemaRef,
     tbl: ResolvedTableReference,
-    auth_header: Option<String>,
     io_runtime: tokio::runtime::Handle,
     executor_id: String,
     abort_tx: tokio::sync::watch::Sender<bool>,
@@ -1210,12 +1208,7 @@ async fn forward_batches_to_executor(
         }
     });
 
-    let mut request = tonic::Request::new(ReceiverStream::new(flight_rx));
-    if let Some(auth_value) = auth_header
-        && let Ok(val) = auth_value.parse()
-    {
-        request.metadata_mut().insert("authorization", val);
-    }
+    let request = tonic::Request::new(ReceiverStream::new(flight_rx));
 
     let elapsed_ms = || u64::try_from(forward_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -2459,7 +2452,6 @@ mod tests {
                 region_batch(Vec::new()).schema(),
                 TableReference::full("ice", "ns", "t")
                     .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA),
-                None,
                 tokio::runtime::Handle::current(),
                 "executor-1".to_string(),
                 abort.clone(),

@@ -101,34 +101,9 @@ pub fn check_declared_decompressed_size(
     data_header: &[u8],
     data_body: &[u8],
 ) -> Result<(), String> {
-    let Ok(message) = arrow_ipc::root_as_message(data_header) else {
+    let Some(declared) = declared_decompressed_size(data_header, data_body) else {
         return Ok(());
     };
-    let batch = match message.header_type() {
-        arrow_ipc::MessageHeader::RecordBatch => message.header_as_record_batch(),
-        arrow_ipc::MessageHeader::DictionaryBatch => message
-            .header_as_dictionary_batch()
-            .and_then(|dictionary| dictionary.data()),
-        _ => None,
-    };
-    let Some(batch) = batch else {
-        return Ok(());
-    };
-    if batch.compression().is_none() {
-        return Ok(());
-    }
-
-    let declared = batch
-        .buffers()
-        .into_iter()
-        .flatten()
-        .filter(|buffer| buffer.length() >= 8)
-        .filter_map(|buffer| {
-            let start = usize::try_from(buffer.offset()).ok()?;
-            let prefix = data_body.get(start..start.checked_add(8)?)?;
-            u64::try_from(i64::from_le_bytes(prefix.try_into().ok()?)).ok()
-        })
-        .fold(0_u64, u64::saturating_add);
 
     if exceeds_decompression_bound(declared, data_body.len()) {
         return Err(format!(
@@ -138,6 +113,126 @@ pub fn check_declared_decompressed_size(
         ));
     }
     Ok(())
+}
+
+/// Most bytes decoding an IPC message can allocate for its buffers, read before decoding it:
+/// its body, plus the decompressed length each compressed buffer's prefix declares.
+///
+/// The body bounds an uncompressed buffer, which decodes in place; a compressed buffer gets a
+/// fresh allocation of its declared length (see [`check_declared_decompressed_size`]). A
+/// receiver that must hold everything a stream decodes to under one budget — the single
+/// parameter row of a prepared statement, for one — sums this over the stream's messages.
+#[must_use]
+pub fn declared_decoded_size(data_header: &[u8], data_body: &[u8]) -> u64 {
+    let body_len = u64::try_from(data_body.len()).unwrap_or(u64::MAX);
+    declared_decompressed_size(data_header, data_body)
+        .map_or(body_len, |declared| body_len.saturating_add(declared))
+}
+
+/// The total decompressed length the buffers of a compressed record or dictionary batch declare,
+/// or `None` for any other message, or one whose header does not parse.
+fn declared_decompressed_size(data_header: &[u8], data_body: &[u8]) -> Option<u64> {
+    let message = arrow_ipc::root_as_message(data_header).ok()?;
+    let batch = compressed_batch(&message)?;
+
+    Some(
+        batch
+            .buffers()
+            .into_iter()
+            .flatten()
+            .filter(|buffer| buffer.length() >= 8)
+            .filter_map(|buffer| {
+                let start = usize::try_from(buffer.offset()).ok()?;
+                let prefix = data_body.get(start..start.checked_add(8)?)?;
+                u64::try_from(i64::from_le_bytes(prefix.try_into().ok()?)).ok()
+            })
+            .fold(0_u64, u64::saturating_add),
+    )
+}
+
+/// Refuses an `LZ4_FRAME`-compressed record or dictionary batch with a buffer that decompresses
+/// to more bytes than its length prefix declares.
+///
+/// [`declared_decoded_size`] and [`check_declared_decompressed_size`] take each prefix at its
+/// word, and for zstd the Arrow IPC reader holds the output to it. Its LZ4 frame reader does not:
+/// it reads the whole frame, however long, and compares the length with the prefix only after.
+/// A buffer whose prefix under-declares therefore inflates to whatever its frame holds — a frame
+/// of zeros grows about 250 times — while being counted at the prefix. This runs the same LZ4
+/// frame decoder over each compressed buffer into a sink, stopping one byte past the declared
+/// length, so it allocates nothing beyond the decoder's block buffers and does at most the work
+/// the declaration admits. Call it only after the declaration itself has been bounded.
+///
+/// Messages that are not LZ4-compressed batches, or whose header does not parse, are left to the
+/// decoder.
+///
+/// # Errors
+///
+/// Returns a message naming the buffer and its declared length when a buffer decompresses to more
+/// than that, or when it is not a readable LZ4 frame.
+pub fn check_lz4_declared_lengths(data_header: &[u8], data_body: &[u8]) -> Result<(), String> {
+    use std::io::Read as _;
+
+    let Ok(message) = arrow_ipc::root_as_message(data_header) else {
+        return Ok(());
+    };
+    let Some(batch) = compressed_batch(&message) else {
+        return Ok(());
+    };
+    if batch
+        .compression()
+        .is_none_or(|compression| compression.codec() != arrow_ipc::CompressionType::LZ4_FRAME)
+    {
+        return Ok(());
+    }
+
+    for (index, buffer) in batch.buffers().into_iter().flatten().enumerate() {
+        let Some((declared, frame)) = compressed_buffer(buffer, data_body) else {
+            continue;
+        };
+        let decompressed = std::io::copy(
+            &mut lz4_flex::frame::FrameDecoder::new(frame).take(declared.saturating_add(1)),
+            &mut std::io::sink(),
+        )
+        .map_err(|error| {
+            format!(
+                "compressed Arrow IPC message buffer {index} is not a readable LZ4 frame: {error}"
+            )
+        })?;
+        if decompressed > declared {
+            return Err(format!(
+                "compressed Arrow IPC message buffer {index} decompresses to more than the \
+                 {declared} bytes its length prefix declares"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The record batch a record or dictionary batch message carries, when it is compressed.
+fn compressed_batch<'a>(message: &arrow_ipc::Message<'a>) -> Option<arrow_ipc::RecordBatch<'a>> {
+    let batch = match message.header_type() {
+        arrow_ipc::MessageHeader::RecordBatch => message.header_as_record_batch(),
+        arrow_ipc::MessageHeader::DictionaryBatch => message
+            .header_as_dictionary_batch()
+            .and_then(|dictionary| dictionary.data()),
+        _ => None,
+    }?;
+    batch.compression().map(|_| batch)
+}
+
+/// A compressed buffer's declared decompressed length and the compressed bytes after its prefix,
+/// or `None` when the buffer lies outside `data_body`, is shorter than its prefix, or is stored
+/// empty or uncompressed (a prefix of zero or of -1), which the reader does not decompress.
+fn compressed_buffer<'b>(
+    buffer: &arrow_ipc::Buffer,
+    data_body: &'b [u8],
+) -> Option<(u64, &'b [u8])> {
+    let start = usize::try_from(buffer.offset()).ok()?;
+    let length = usize::try_from(buffer.length()).ok()?;
+    let data = data_body.get(start..start.checked_add(length)?)?;
+    let (prefix, frame) = data.split_first_chunk::<8>()?;
+    let declared = u64::try_from(i64::from_le_bytes(*prefix)).ok()?;
+    (declared > 0).then_some((declared, frame))
 }
 
 fn exceeds_decompression_bound(declared: u64, body_len: usize) -> bool {
@@ -497,8 +592,8 @@ mod tests {
 
     use super::{
         DECOMPRESSED_SIZE_FLOOR, MAX_DECOMPRESSION_RATIO, check_declared_decompressed_size,
-        declared_message_header, declares_ipc_data, declares_record_batch,
-        exceeds_decompression_bound,
+        check_lz4_declared_lengths, declared_decoded_size, declared_message_header,
+        declares_ipc_data, declares_record_batch, exceeds_decompression_bound,
     };
 
     /// Encodes `batch` the way an IPC writer does and returns `(schema_header, batch_header,
@@ -740,6 +835,88 @@ mod tests {
         assert!(exceeds_decompression_bound(at_ratio + 1, body_len));
         assert!(!exceeds_decompression_bound(DECOMPRESSED_SIZE_FLOOR, 0));
         assert!(exceeds_decompression_bound(DECOMPRESSED_SIZE_FLOOR + 1, 0));
+    }
+
+    /// A declaration within the ratio guard still counts in full toward what the message
+    /// decodes to: a body of a few kilobytes that declares many gigabytes is bounded by the
+    /// declaration, not the body.
+    #[test]
+    fn the_decoded_size_counts_the_body_and_every_declared_length() {
+        let (_, header, body) = encode(&int_batch());
+        let body_len = u64::try_from(body.len()).expect("len");
+        assert_eq!(declared_decoded_size(&header, &body), body_len);
+        assert_eq!(declared_decoded_size(&[], &[]), 0);
+
+        let (header, body) =
+            encode_compressed(&compressible_batch(), arrow_ipc::CompressionType::ZSTD);
+        let declared = 8 * 1024 * 1024 * 1024;
+        let body = with_declared_length(&header, &body, declared);
+        let body_len = u64::try_from(body.len()).expect("len");
+        assert_eq!(declared_decoded_size(&header, &body), body_len + declared);
+    }
+
+    /// The Arrow reader inflates an LZ4 frame in full before it compares the result with the
+    /// prefix, so a prefix one byte short of what the frame holds is refused, and one that
+    /// matches it is accepted. The values buffer of `compressible_batch` holds 4096 `i32`s.
+    #[test]
+    fn an_lz4_buffer_that_holds_more_than_its_prefix_declares_is_refused() {
+        let (header, body) =
+            encode_compressed(&compressible_batch(), arrow_ipc::CompressionType::LZ4_FRAME);
+        assert_eq!(check_lz4_declared_lengths(&header, &body), Ok(()));
+
+        let values_len = 4096 * 4;
+        let exact = with_declared_length(&header, &body, values_len);
+        assert_eq!(check_lz4_declared_lengths(&header, &exact), Ok(()));
+
+        let short = with_declared_length(&header, &body, values_len - 1);
+        assert_eq!(
+            check_lz4_declared_lengths(&header, &short),
+            Err(format!(
+                "compressed Arrow IPC message buffer 1 decompresses to more than the {} bytes \
+                 its length prefix declares",
+                values_len - 1
+            ))
+        );
+        let tiny = with_declared_length(&header, &body, 16);
+        assert!(check_lz4_declared_lengths(&header, &tiny).is_err());
+        // The ratio guard alone lets the under-declared message through: this is the gap.
+        assert_eq!(check_declared_decompressed_size(&header, &tiny), Ok(()));
+    }
+
+    /// A buffer that is not an LZ4 frame is refused rather than left for the reader.
+    #[test]
+    fn an_lz4_buffer_that_is_not_a_frame_is_refused() {
+        let (header, body) =
+            encode_compressed(&compressible_batch(), arrow_ipc::CompressionType::LZ4_FRAME);
+        let message = arrow_ipc::root_as_message(&header).expect("batch header");
+        let values = message
+            .header_as_record_batch()
+            .and_then(|batch| batch.buffers())
+            .expect("buffers")
+            .get(1);
+        let frame_start = usize::try_from(values.offset()).expect("offset") + 8;
+        let mut corrupt = body;
+        corrupt[frame_start..frame_start + 4].copy_from_slice(&[0, 0, 0, 0]);
+        let error = check_lz4_declared_lengths(&header, &corrupt)
+            .expect_err("a buffer with no LZ4 frame magic was accepted");
+        assert!(
+            error.starts_with("compressed Arrow IPC message buffer 1 is not a readable LZ4 frame"),
+            "{error}"
+        );
+    }
+
+    /// Only LZ4 frames are read: zstd is held to its prefix by the reader itself, and an
+    /// uncompressed message has no prefixes.
+    #[test]
+    fn messages_other_than_lz4_batches_are_not_read() {
+        let (header, body) =
+            encode_compressed(&compressible_batch(), arrow_ipc::CompressionType::ZSTD);
+        let short = with_declared_length(&header, &body, 16);
+        assert_eq!(check_lz4_declared_lengths(&header, &short), Ok(()));
+
+        let (_, header, body) = encode(&int_batch());
+        assert_eq!(check_lz4_declared_lengths(&header, &body), Ok(()));
+        assert_eq!(check_lz4_declared_lengths(&[], &[]), Ok(()));
     }
 }
 

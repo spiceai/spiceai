@@ -62,7 +62,7 @@ const PARAMETERS: &[ParameterSpec] = &[
         .description("The port to connect to on the IMAP server"),
     ParameterSpec::component("ssl_mode")
         .default("auto")
-        .description("The IMAP SSL mode to use"),
+        .description("The IMAP SSL mode to use: `auto` (TLS on port 993, otherwise STARTTLS, failing if the server does not offer it), `tls`, `starttls`, or `disabled` (unencrypted)"),
 ];
 
 // Regex that matches an email address in a simple way

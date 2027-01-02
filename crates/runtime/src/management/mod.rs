@@ -17,25 +17,36 @@ limitations under the License.
 const TASK_HISTORY_SINK_REMOTE_TABLE: &str = "runtime.task_history";
 const TASK_HISTORY_SINK_TABLE: &str = "scp.task_history";
 const DEFAULT_EXPORT_INTERVAL_SECS: u64 = 5;
+/// How far back an export cycle reads task history.
+const EXPORT_LOOKBACK: Duration = Duration::from_hours(72);
+/// The most span ids one export query selects.
+const MAX_EXPORT_SPANS_PER_QUERY: usize = 1024;
+/// Rows are sent to the sink once this many bytes of them are buffered.
+const MAX_EXPORT_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+const SPAN_ID_COLUMN: &str = "span_id";
+const TRACE_ID_COLUMN: &str = "trace_id";
+const END_TIME_COLUMN: &str = "end_time";
 
 use crate::dataconnector::parameters::RuntimeConnectorContext;
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use arrow::array::RecordBatch;
-use chrono::{DateTime, Utc};
+use arrow::{
+    array::{Array, ArrayRef, AsArray, RecordBatch, StringArray},
+    datatypes::{DataType, Int64Type},
+    error::ArrowError,
+};
+use chrono::Utc;
 use datafusion::{
     catalog::TableProvider,
-    common::TableReference,
+    common::{ScalarValue, TableReference},
     datasource::DefaultTableSource,
     error::DataFusionError,
     execution::SessionStateBuilder,
-    logical_expr::LogicalPlanBuilder,
-    prelude::{DataFrame, SessionContext, col, lit},
+    logical_expr::{LogicalPlanBuilder, ident},
+    prelude::{DataFrame, SessionContext, lit},
 };
+use futures::StreamExt;
 use runtime_secrets::{ParamStr, Secrets, get_params_with_secrets, iter_secret_references};
 use secrecy::{ExposeSecret, SecretString};
 use snafu::{ResultExt, Snafu, ensure};
@@ -192,6 +203,7 @@ impl Management {
                 async move {
                     let mut interval =
                         tokio::time::interval(Duration::from_secs(DEFAULT_EXPORT_INTERVAL_SECS));
+                    let mut export_state = TaskHistoryExportState::default();
 
                     loop {
                         tokio::select! {
@@ -199,15 +211,13 @@ impl Management {
                             }
                             () = cancellation_token.cancelled() => {
                                 // Runtime shutdown requested, write latest available data and stop exporting
-                                let since = Self::calculate_export_since_time();
-                                let _= Self::export_task_history_records(&df, since).await;
+                                let _ = Self::export_task_history_records(&df, &mut export_state).await;
                                 tracing::debug!("Task history data export stopped");
                                 break;
                             }
                         };
 
-                        let since = Self::calculate_export_since_time();
-                        let _ = Self::export_task_history_records(&df, since).await;
+                        let _ = Self::export_task_history_records(&df, &mut export_state).await;
                     }
 
                     Ok(())
@@ -238,17 +248,21 @@ impl Management {
             .context(UnableToCreateDataConnectorSnafu)
     }
 
-    // Calculate the timestamp for 3 days ago from now
-    fn calculate_export_since_time() -> SystemTime {
-        SystemTime::now()
-            .checked_sub(Duration::from_hours(72))
-            .unwrap_or(SystemTime::UNIX_EPOCH)
-    }
-
-    // Export task history records to Spice Cloud, returning true if any records were exported
-    async fn export_task_history_records(df: &Arc<DataFusion>, since: SystemTime) -> bool {
-        let data = match get_task_history_records(df, since).await {
-            Ok(records) => records,
+    /// Exports the task history rows Spice Cloud has not received yet, returning
+    /// true if any were exported.
+    ///
+    /// Each cycle reads the keys of all rows still eligible for export, including
+    /// late arrivals. It reads and sends full rows in bounded batches when their
+    /// span and trace have not been sent successfully.
+    async fn export_task_history_records(
+        df: &Arc<DataFusion>,
+        state: &mut TaskHistoryExportState,
+    ) -> bool {
+        let now_ns = unix_nanos_now();
+        let floor = now_ns.saturating_sub(duration_nanos(EXPORT_LOOKBACK));
+        state.forget_before(floor);
+        let candidates = match read_task_history_span_keys(df, floor).await {
+            Ok(candidates) => candidates,
             Err(e) => {
                 if is_table_not_ready_error(&e) {
                     tracing::debug!("Task history table is not ready yet, retrying later");
@@ -265,18 +279,71 @@ impl Management {
             }
         };
 
-        if data.is_empty() {
+        let pending: Vec<Arc<str>> = state
+            .unexported(&candidates)
+            .map(|key| Arc::clone(&key.span_id))
+            .collect();
+
+        if pending.is_empty() {
             tracing::trace!("No task history records to export");
             return false;
         }
 
-        if let Err(e) = write_task_history_records_to_remote(df, data).await {
-            tracing::warn!("{e}. Retrying in {DEFAULT_EXPORT_INTERVAL_SECS} seconds");
-            return false;
-        }
+        let result = send_task_history_records(df, &pending, state).await;
 
-        true
+        match result {
+            Ok(sent) => sent > 0,
+            Err(e) => {
+                tracing::warn!("{e}. Retrying in {DEFAULT_EXPORT_INTERVAL_SECS} seconds");
+                false
+            }
+        }
     }
+}
+
+/// The identity of one task history row, as far as the export needs it.
+#[derive(Debug, Clone)]
+struct SpanKey {
+    span_id: Arc<str>,
+    trace_id: Arc<str>,
+    end_time_ns: i64,
+}
+
+/// Successful exports recorded while this task history exporter is running.
+#[derive(Debug, Default)]
+struct TaskHistoryExportState {
+    /// Sent rows by span id, with the trace id and end time that were sent.
+    exported: HashMap<Arc<str>, (Arc<str>, i64)>,
+}
+
+impl TaskHistoryExportState {
+    /// The candidates not sent yet, or sent with a different trace id.
+    fn unexported<'a>(&'a self, candidates: &'a [SpanKey]) -> impl Iterator<Item = &'a SpanKey> {
+        candidates.iter().filter(|key| {
+            self.exported
+                .get(&key.span_id)
+                .is_none_or(|(trace_id, _)| trace_id != &key.trace_id)
+        })
+    }
+
+    fn mark_exported(&mut self, key: SpanKey) {
+        self.exported
+            .insert(key.span_id, (key.trace_id, key.end_time_ns));
+    }
+
+    /// Releases entries outside the same lookback used by the source query.
+    fn forget_before(&mut self, floor: i64) {
+        self.exported
+            .retain(|_, (_, end_time_ns)| *end_time_ns >= floor);
+    }
+}
+
+fn duration_nanos(duration: Duration) -> i64 {
+    i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
+}
+
+fn unix_nanos_now() -> i64 {
+    Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX)
 }
 
 async fn get_spiceai_table_provider(
@@ -362,42 +429,178 @@ async fn write_task_history_records_to_remote(
     Ok(())
 }
 
-async fn get_task_history_records(
-    df: &Arc<DataFusion>,
-    since: SystemTime,
-) -> Result<Vec<RecordBatch>, datafusion::error::DataFusionError> {
+fn export_session() -> SessionContext {
     let state = SessionStateBuilder::new()
         .with_config(get_df_default_config())
         .build();
+    SessionContext::new_with_state(state)
+}
 
-    let ctx = SessionContext::new_with_state(state);
-
+/// A scan of the local task history table, or `None` while it is not registered.
+async fn task_history_scan(
+    df: &Arc<DataFusion>,
+) -> Result<Option<LogicalPlanBuilder>, DataFusionError> {
     let Ok(table_provider) = df
         .get_accelerated_table_provider("runtime.task_history")
         .await
     else {
         // If the table provider is not available, it means task history is not registered or ready yet
         tracing::debug!("Task history table is not registered or ready yet.");
-        return Ok(vec![]);
+        return Ok(None);
     };
-
-    // Build filter expression: end_time >= since
-    let since_dt = Into::<DateTime<Utc>>::into(since).to_rfc3339();
-    let filter_expr = col("end_time").gt_eq(lit(since_dt));
 
     let table_source = Arc::new(DefaultTableSource::new(Arc::clone(&table_provider)));
 
-    let logical_plan = LogicalPlanBuilder::scan(
+    LogicalPlanBuilder::scan(
         TableReference::partial(SPICE_RUNTIME_SCHEMA, DEFAULT_TASK_HISTORY_TABLE),
         table_source,
         None,
-    )?
-    .filter(filter_expr)?
-    .build()?;
+    )
+    .map(Some)
+}
 
-    let df = DataFrame::new(ctx.state(), logical_plan);
+/// The span id, trace id and end time of every task history row that ended at
+/// or after `since_ns`.
+async fn read_task_history_span_keys(
+    df: &Arc<DataFusion>,
+    since_ns: i64,
+) -> Result<Vec<SpanKey>, DataFusionError> {
+    let Some(scan) = task_history_scan(df).await? else {
+        return Ok(vec![]);
+    };
 
-    df.collect().await
+    let since = lit(ScalarValue::TimestampNanosecond(
+        Some(since_ns),
+        Some("UTC".into()),
+    ));
+    let logical_plan = scan
+        .filter(ident(END_TIME_COLUMN).gt_eq(since))?
+        .project(vec![
+            ident(SPAN_ID_COLUMN),
+            ident(TRACE_ID_COLUMN),
+            ident(END_TIME_COLUMN),
+        ])?
+        .build()?;
+
+    let mut stream = DataFrame::new(export_session().state(), logical_plan)
+        .execute_stream()
+        .await?;
+
+    let mut keys = Vec::new();
+    while let Some(batch) = stream.next().await {
+        keys.extend(span_keys(&batch?)?);
+    }
+    Ok(keys)
+}
+
+/// Reads the full rows of `span_ids` and sends them to Spice Cloud in batches
+/// of about [`MAX_EXPORT_BATCH_BYTES`], marking each batch exported once the
+/// sink accepts it. Returns the number of rows sent.
+async fn send_task_history_records(
+    df: &Arc<DataFusion>,
+    span_ids: &[Arc<str>],
+    state: &mut TaskHistoryExportState,
+) -> Result<usize, Error> {
+    let mut sent = 0;
+
+    for chunk in span_ids.chunks(MAX_EXPORT_SPANS_PER_QUERY) {
+        let Some(scan) = task_history_scan(df)
+            .await
+            .boxed()
+            .context(UnableToExportTaskHistoryDataSnafu)?
+        else {
+            return Ok(sent);
+        };
+
+        let ids = chunk.iter().map(|id| lit(id.as_ref())).collect();
+        let logical_plan = scan
+            .filter(ident(SPAN_ID_COLUMN).in_list(ids, false))
+            .and_then(LogicalPlanBuilder::build)
+            .boxed()
+            .context(UnableToExportTaskHistoryDataSnafu)?;
+
+        let mut stream = DataFrame::new(export_session().state(), logical_plan)
+            .execute_stream()
+            .await
+            .boxed()
+            .context(UnableToExportTaskHistoryDataSnafu)?;
+
+        let mut buffered = Vec::new();
+        let mut buffered_bytes = 0;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.boxed().context(UnableToExportTaskHistoryDataSnafu)?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            buffered_bytes += batch.get_array_memory_size();
+            buffered.push(batch);
+            if buffered_bytes >= MAX_EXPORT_BATCH_BYTES {
+                sent += send_and_mark(df, std::mem::take(&mut buffered), state).await?;
+                buffered_bytes = 0;
+            }
+        }
+        sent += send_and_mark(df, buffered, state).await?;
+    }
+
+    Ok(sent)
+}
+
+async fn send_and_mark(
+    df: &Arc<DataFusion>,
+    batches: Vec<RecordBatch>,
+    state: &mut TaskHistoryExportState,
+) -> Result<usize, Error> {
+    if batches.is_empty() {
+        return Ok(0);
+    }
+
+    let mut keys = Vec::new();
+    for batch in &batches {
+        keys.extend(
+            span_keys(batch)
+                .boxed()
+                .context(UnableToExportTaskHistoryDataSnafu)?,
+        );
+    }
+
+    let rows = batches.iter().map(RecordBatch::num_rows).sum();
+    write_task_history_records_to_remote(df, batches).await?;
+
+    for key in keys {
+        state.mark_exported(key);
+    }
+    Ok(rows)
+}
+
+fn span_keys(batch: &RecordBatch) -> Result<Vec<SpanKey>, ArrowError> {
+    let span_ids = string_column(batch, SPAN_ID_COLUMN)?;
+    let trace_ids = string_column(batch, TRACE_ID_COLUMN)?;
+    let end_times = arrow::compute::cast(batch_column(batch, END_TIME_COLUMN)?, &DataType::Int64)?;
+    let end_times = end_times.as_primitive::<Int64Type>();
+
+    let mut keys = Vec::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        if span_ids.is_null(row) || trace_ids.is_null(row) || end_times.is_null(row) {
+            continue;
+        }
+        keys.push(SpanKey {
+            span_id: span_ids.value(row).into(),
+            trace_id: trace_ids.value(row).into(),
+            end_time_ns: end_times.value(row),
+        });
+    }
+    Ok(keys)
+}
+
+fn batch_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a ArrayRef, ArrowError> {
+    batch
+        .column_by_name(name)
+        .ok_or_else(|| ArrowError::SchemaError(format!("task history has no `{name}` column")))
+}
+
+fn string_column(batch: &RecordBatch, name: &str) -> Result<StringArray, ArrowError> {
+    let array = arrow::compute::cast(batch_column(batch, name)?, &DataType::Utf8)?;
+    Ok(array.as_string::<i32>().clone())
 }
 
 fn is_table_not_ready_error(e: &DataFusionError) -> bool {
@@ -578,6 +781,52 @@ mod tests {
             params.get("spiceai_region").map(String::as_str),
             Some(SPICE_CLOUD_DEFAULT_REGION)
         );
+    }
+
+    fn key(span_id: &str, trace_id: &str, end_time_ns: i64) -> SpanKey {
+        SpanKey {
+            span_id: span_id.into(),
+            trace_id: trace_id.into(),
+            end_time_ns,
+        }
+    }
+
+    fn unexported_ids(state: &TaskHistoryExportState, candidates: &[SpanKey]) -> Vec<String> {
+        state
+            .unexported(candidates)
+            .map(|key| key.span_id.to_string())
+            .collect()
+    }
+
+    const NOW_NS: i64 = 1_000_000 * 1_000_000_000;
+
+    #[test]
+    fn export_selects_each_row_once_and_again_after_a_trace_id_change() {
+        let mut state = TaskHistoryExportState::default();
+        let first = vec![key("a", "t1", NOW_NS - 3), key("b", "t1", NOW_NS - 2)];
+        assert_eq!(unexported_ids(&state, &first), ["a", "b"]);
+
+        state.mark_exported(key("a", "t1", NOW_NS - 3));
+        state.mark_exported(key("b", "t1", NOW_NS - 2));
+        assert_eq!(unexported_ids(&state, &first), [] as [&str; 0]);
+
+        // A trace id override rewrites the row: it is sent again.
+        let second = vec![key("a", "t2", NOW_NS - 3), key("b", "t1", NOW_NS - 2)];
+        assert_eq!(unexported_ids(&state, &second), ["a"]);
+    }
+
+    #[test]
+    fn export_keeps_late_rows_eligible_and_forgets_rows_outside_the_lookback() {
+        let mut state = TaskHistoryExportState::default();
+        let floor = NOW_NS - duration_nanos(EXPORT_LOOKBACK);
+        state.mark_exported(key("old", "t", floor - 1));
+        state.mark_exported(key("sent", "t", NOW_NS));
+
+        state.forget_before(floor);
+        assert!(!state.exported.contains_key("old"));
+
+        let candidates = [key("sent", "t", NOW_NS), key("late", "t", floor)];
+        assert_eq!(unexported_ids(&state, &candidates), ["late"]);
     }
 
     #[tokio::test]

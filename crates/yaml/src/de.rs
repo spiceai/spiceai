@@ -20,10 +20,11 @@ use serde::de::{
 };
 use serde::forward_to_deserialize_any;
 use std::collections::HashMap;
-use yaml_rust2::parser::{EventReceiver, Parser};
+use yaml_rust2::parser::{MarkedEventReceiver, Parser};
+use yaml_rust2::scanner::Marker;
 use yaml_rust2::{Event, Yaml, YamlLoader};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Location, Result};
 use crate::value::{Mapping, Number, Value};
 
 /// The YAML merge key indicator (YAML 1.1 feature, widely supported).
@@ -124,49 +125,123 @@ fn collect_merge_values(yaml: Yaml, merge_values: &mut Vec<Mapping>) {
 /// length of its text for a scalar.
 const MAX_ALIAS_COPIES: u64 = 1_000_000;
 
+/// The deepest that mappings and sequences may nest in a loaded YAML stream,
+/// counting the collections that aliases expand to. Converting, deserializing
+/// and dropping the loaded tree recurse once per level, so without a limit a
+/// small file of nested collections overflows the stack of the thread that
+/// loads it and aborts the process. The limit matches the default recursion
+/// limit of `serde_json`.
+const MAX_NESTING: usize = 128;
+
 /// Load the documents in `s`, refusing a stream that would copy more than
-/// [`MAX_ALIAS_COPIES`] for its anchors and aliases.
+/// [`MAX_ALIAS_COPIES`] for its anchors and aliases, or that nests mappings and
+/// sequences more than [`MAX_NESTING`] deep.
 fn load_documents(s: &str) -> Result<Vec<Yaml>> {
-    if alias_copies(s)? > MAX_ALIAS_COPIES {
+    let cost = load_cost(s)?;
+    if cost.copies > MAX_ALIAS_COPIES {
         return Err(Error::deserialize(format!(
             "loading the YAML would copy more than {MAX_ALIAS_COPIES} nodes and characters for its anchors and aliases: anchor smaller nodes or use fewer aliases"
         )));
     }
+    if let Some(mark) = cost.too_deep {
+        return Err(too_deep_error(mark));
+    }
     Ok(YamlLoader::load_from_str(s)?)
 }
 
-/// How much loading `s` copies for its anchors and aliases, counted from the
-/// parser's events without making the copies.
-fn alias_copies(s: &str) -> Result<u64> {
-    let mut copies = AliasCopies::default();
-    Parser::new_from_str(s).load(&mut copies, true)?;
-    Ok(copies.total)
+fn too_deep_error(mark: Marker) -> Error {
+    Error::parse_with_location(
+        format!(
+            "mappings and sequences nest more than {MAX_NESTING} levels deep here, counting what aliases expand to: nest them less deeply"
+        ),
+        Location::new(mark.line(), mark.col()),
+    )
 }
 
-/// Counts what `YamlLoader` copies: each anchored node once, and the node an
-/// alias names once per alias.
+/// What loading `s` copies for its anchors and aliases, and where its
+/// collections first nest past [`MAX_NESTING`], counted from the parser's
+/// events without building the documents.
+///
+/// The events are pulled one at a time rather than through `Parser::load`,
+/// which recurses once per nesting level and would itself overflow the stack on
+/// the input this check exists to refuse. The scan stops at the first place the
+/// nesting goes past the limit.
+fn load_cost(s: &str) -> Result<LoadCost> {
+    let mut cost = LoadCost::default();
+    let mut parser = Parser::new_from_str(s);
+    loop {
+        let (event, mark) = parser.next_token()?;
+        let end = event == Event::StreamEnd;
+        cost.on_event(event, mark);
+        if end || cost.too_deep.is_some() {
+            return Ok(cost);
+        }
+    }
+}
+
+/// How much `YamlLoader` copies (each anchored node once, and the node an alias
+/// names once per alias), and the first place collections nest past
+/// [`MAX_NESTING`], an alias nesting as deep as the node it names.
 #[derive(Default)]
-struct AliasCopies {
-    /// The size of each anchored node, its aliases expanded.
-    anchors: HashMap<usize, u64>,
-    /// The anchor and size so far of each collection that is open.
-    open: Vec<(usize, u64)>,
-    total: u64,
+struct LoadCost {
+    /// Each anchored node, its aliases expanded.
+    anchors: HashMap<usize, Node>,
+    /// The anchor of each collection that is open, and the node so far.
+    open: Vec<(usize, Node)>,
+    copies: u64,
+    /// Where collections first nest more than [`MAX_NESTING`] deep.
+    too_deep: Option<Marker>,
 }
 
-impl EventReceiver for AliasCopies {
-    fn on_event(&mut self, event: Event) {
+/// The size and depth of a loaded node, with its aliases expanded.
+#[derive(Clone, Copy)]
+struct Node {
+    /// One, plus the length of its text for a scalar, plus its children's sizes.
+    size: u64,
+    /// How many levels of collections it holds: 0 for a scalar, 1 for a
+    /// collection of scalars.
+    depth: usize,
+}
+
+impl LoadCost {
+    /// Note that the stream nests `levels` deep at `mark`.
+    fn nests(&mut self, levels: usize, mark: Marker) {
+        if levels > MAX_NESTING && self.too_deep.is_none() {
+            self.too_deep = Some(mark);
+        }
+    }
+}
+
+impl MarkedEventReceiver for LoadCost {
+    fn on_event(&mut self, event: Event, mark: Marker) {
         let (node, anchor) = match event {
-            Event::Scalar(text, _, anchor, _) => {
-                (1 + u64::try_from(text.len()).unwrap_or(u64::MAX), anchor)
+            // Anchors belong to their document. The loader forgets them at each new
+            // document, so an alias that names an earlier document's anchor fails to
+            // load there and must not be counted as a copy of that anchor here.
+            Event::DocumentStart => {
+                self.anchors.clear();
+                return;
             }
+            Event::Scalar(text, _, anchor, _) => (
+                Node {
+                    size: 1 + u64::try_from(text.len()).unwrap_or(u64::MAX),
+                    depth: 0,
+                },
+                anchor,
+            ),
             Event::Alias(id) => {
-                let node = self.anchors.get(&id).copied().unwrap_or(1);
-                self.total = self.total.saturating_add(node);
+                let node = self
+                    .anchors
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(Node { size: 1, depth: 0 });
+                self.copies = self.copies.saturating_add(node.size);
+                self.nests(self.open.len().saturating_add(node.depth), mark);
                 (node, 0)
             }
             Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => {
-                self.open.push((anchor, 1));
+                self.open.push((anchor, Node { size: 1, depth: 1 }));
+                self.nests(self.open.len(), mark);
                 return;
             }
             Event::SequenceEnd | Event::MappingEnd => match self.open.pop() {
@@ -177,10 +252,11 @@ impl EventReceiver for AliasCopies {
         };
         if anchor != 0 {
             self.anchors.insert(anchor, node);
-            self.total = self.total.saturating_add(node);
+            self.copies = self.copies.saturating_add(node.size);
         }
         if let Some((_, parent)) = self.open.last_mut() {
-            *parent = parent.saturating_add(node);
+            parent.size = parent.size.saturating_add(node.size);
+            parent.depth = parent.depth.max(node.depth.saturating_add(1));
         }
     }
 }
@@ -1187,8 +1263,11 @@ simple: shallow
     /// The anchored `abc` (4) is copied once for its anchor and once per alias.
     #[test]
     fn alias_copies_count_the_anchor_and_each_alias() {
-        assert_eq!(alias_copies("[&a abc, *a, *a]").expect("valid YAML"), 12);
-        assert_eq!(alias_copies("[abc, abc, abc]").expect("valid YAML"), 0);
+        assert_eq!(
+            load_cost("[&a abc, *a, *a]").expect("valid YAML").copies,
+            12
+        );
+        assert_eq!(load_cost("[abc, abc, abc]").expect("valid YAML").copies, 0);
     }
 
     /// `&a` is 5 and `&b`, holding two copies of `&a`, is 11: copies are
@@ -1196,7 +1275,9 @@ simple: shallow
     #[test]
     fn alias_copies_count_an_anchor_with_its_aliases_expanded() {
         assert_eq!(
-            alias_copies("{a: &a [x, x], b: &b [*a, *a], c: [*b, *b]}").expect("valid YAML"),
+            load_cost("{a: &a [x, x], b: &b [*a, *a], c: [*b, *b]}")
+                .expect("valid YAML")
+                .copies,
             48
         );
     }
@@ -1237,5 +1318,88 @@ simple: shallow
                 .contains("more than 1000000 nodes and characters"),
             "{err}"
         );
+    }
+
+    /// `levels` block sequences nested on one line, around a scalar.
+    fn nested_sequences(levels: usize) -> String {
+        format!("{}x\n", "- ".repeat(levels))
+    }
+
+    /// `levels` block mappings, each the value of the key `k`, around a scalar.
+    fn nested_mappings(levels: usize) -> String {
+        let mut yaml = String::new();
+        for level in 0..levels {
+            yaml.push_str(&" ".repeat(level));
+            yaml.push_str("k:");
+            yaml.push_str(if level + 1 == levels { " x\n" } else { "\n" });
+        }
+        yaml
+    }
+
+    /// The depth of `value`'s deepest scalar, counting each collection around it.
+    fn depth(value: &Value) -> usize {
+        match value {
+            Value::Sequence(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+            Value::Mapping(map) => {
+                1 + map
+                    .iter()
+                    .map(|(k, v)| depth(k).max(depth(v)))
+                    .max()
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    fn assert_too_deep(yaml: &str, line: usize) {
+        let err = crate::from_str::<Value>(yaml).expect_err("nesting past the limit is refused");
+        assert!(
+            err.to_string()
+                .contains("mappings and sequences nest more than 128 levels deep"),
+            "{err}"
+        );
+        assert_eq!(err.location().map(|l| l.line()), Some(line), "{err}");
+    }
+
+    #[test]
+    fn from_str_loads_sequences_and_mappings_nested_to_the_limit() {
+        let value: Value = crate::from_str(&nested_sequences(128)).expect("128 levels load");
+        assert_eq!(depth(&value), 128);
+        let value: Value = crate::from_str(&nested_mappings(128)).expect("128 levels load");
+        assert_eq!(depth(&value), 128);
+    }
+
+    #[test]
+    fn from_str_refuses_sequences_and_mappings_nested_past_the_limit() {
+        assert_too_deep(&nested_sequences(129), 1);
+        // The 129th mapping starts at its key, on line 129.
+        assert_too_deep(&nested_mappings(129), 129);
+        // A collection used as a mapping key nests as deep as a value.
+        let key = format!("{}x{}", "[".repeat(128), "]".repeat(128));
+        assert_too_deep(&format!("{{{key}: v}}\n"), 1);
+    }
+
+    /// An alias nests as deep as the node it names, so nesting aliases of
+    /// nested anchors cannot build a tree past the limit.
+    #[test]
+    fn from_str_counts_the_nesting_that_aliases_expand_to() {
+        let wrap = |levels: usize, inner: &str| {
+            format!("{}{inner}{}", "[".repeat(levels), "]".repeat(levels))
+        };
+        // `&a` is 64 deep, and `*a` sits 64 deep (the root mapping and 63
+        // sequences): 128 in all, within the limit.
+        let within = format!("a: &a {}\nb: &b {}\n", wrap(64, "x"), wrap(63, "*a"));
+        let value: Value = crate::from_str(&within).expect("128 levels load");
+        assert_eq!(depth(&value), 128);
+        // One more sequence around the alias: 129.
+        let past = format!("a: &a {}\nb: &b {}\n", wrap(64, "x"), wrap(64, "*a"));
+        assert_too_deep(&past, 2);
+    }
+
+    /// Far past the limit, loading still returns the error on a test thread's
+    /// stack instead of overflowing it.
+    #[test]
+    fn from_str_refuses_nesting_far_past_the_limit_without_overflowing() {
+        assert_too_deep(&nested_sequences(100_000), 1);
     }
 }

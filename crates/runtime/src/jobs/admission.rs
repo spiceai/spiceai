@@ -31,6 +31,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The most bytes one async query may store: 100 GiB.
 pub const MAX_JOB_RESULT_BYTES: u64 = 100 << 30;
 
+/// The most bytes an async query's SQL and parameters may take together: 1 MiB, counting the
+/// SQL's UTF-8 bytes and the parameters' compact JSON. The job store keeps them with the job
+/// until it finishes, so they are bounded on their own rather than only by the request body.
+pub const MAX_JOB_REQUEST_BYTES: u64 = 1 << 20;
+
 /// Stored results are counted by the minute they expire in, so a caller's budget holds at most
 /// one entry per minute of the result TTL however many results it keeps. A result counts until
 /// the end of its minute.

@@ -31,9 +31,11 @@ use evaluate_api::openai::{
     system_one_to_decision_request,
 };
 use evaluate_api::{Evaluate, EvaluateRequest, EvaluateResponse, Result};
+use http_body_limit::Limit;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use runtime_rate_control::RateController;
 
+use crate::model_http::Limits;
 use crate::provider::create_http_client;
 
 /// Whether `endpoint` is `OpenAI`'s own API, which needs an API key. An
@@ -272,13 +274,14 @@ impl OpenAiDecisions {
                 message: e.to_string(),
             })?;
         let status = response.status();
-        let text = response
-            .text()
+        let limit = Limit::Size(Limits::default().max_response_bytes);
+        let body = http_body_limit::read_bytes(response, limit)
             .await
             .map_err(|e| evaluate_api::Error::ModelCallFailed {
                 model: self.name.clone(),
                 source: Box::new(e),
             })?;
+        let text = String::from_utf8_lossy(&body).into_owned();
         if status != StatusCode::OK {
             return Err(self.error_for(status, text));
         }

@@ -14,6 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use crate::batching::{
+    CHANGE_STREAM_BATCH_MAX_BYTES, ChunkLimits, bounded_chunks, change_event_retained_bytes,
+};
 use crate::stream::{
     change_events_to_change_batch, default_unnest_parameters, nullable_clone, truncate_change_batch,
 };
@@ -43,7 +46,6 @@ use runtime_component::dataset::DatasetSpec;
 use runtime_component::dataset::acceleration::Acceleration;
 use runtime_parameters::{ExposedParamLookup, Parameters};
 use std::{sync::Arc, time::Duration};
-use tokio_stream::StreamExt as TokioStreamExt;
 
 const DEFAULT_CHANGE_STREAM_BATCH_MAX_SIZE: usize = 1_000;
 const DEFAULT_CHANGE_STREAM_BATCH_SIZE: u32 = 1_000;
@@ -264,13 +266,21 @@ pub fn build_changes_stream(
         };
 
         let unnest_parameters = default_unnest_parameters(config.unnest_depth);
-        let event_batches = live_change_stream.chunks_timeout(
-            config.batch_max_size,
-            config.batch_max_duration,
+        // Bound each batch by retained bytes as well as event count and time:
+        // events carry source-sized full documents, and the whole batch stays in
+        // memory until it is converted to Arrow.
+        let event_batches = bounded_chunks(
+            live_change_stream,
+            ChunkLimits {
+                items: config.batch_max_size,
+                bytes: CHANGE_STREAM_BATCH_MAX_BYTES,
+                duration: config.batch_max_duration,
+            },
+            change_event_retained_bytes,
         );
         tokio::pin!(event_batches);
 
-        while let Some(batch) = TokioStreamExt::next(&mut event_batches).await {
+        while let Some(batch) = FuturesStreamExt::next(&mut event_batches).await {
             if batch.is_empty() {
                 continue;
             }

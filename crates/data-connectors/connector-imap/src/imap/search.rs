@@ -42,8 +42,8 @@ const DATE_COLUMN: &str = "date";
 /// predicate — never dropping a row the filter would have kept.
 const SKEW_DAYS: u64 = 1;
 
-/// Every message in the mailbox, as an IMAP identifier set.
-pub(crate) const ALL_MESSAGES: &str = "1:*";
+/// The `SEARCH` criteria matching every message in the mailbox.
+pub(crate) const ALL_MESSAGES: &str = "ALL";
 
 /// The IMAP `SEARCH` criteria matching a superset of the messages that satisfy
 /// `filters`, or `None` when nothing could be translated and the whole mailbox

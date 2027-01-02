@@ -37,7 +37,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use snafu::prelude::*;
 
-use crate::cache::{HubCache, file_options, is_valid_etag, set_mode};
+use crate::cache::{HubCache, file_options, is_valid_etag};
 use crate::client::{self, Hub, TreeEntry};
 use crate::location::RepoId;
 
@@ -329,7 +329,6 @@ async fn download(
         }
         let file = file.into_inner().map_err(io::IntoInnerError::into_error)?;
         file.sync_all()?;
-        set_mode(&path, false)?;
         Ok((written, hasher.finish()))
     });
 

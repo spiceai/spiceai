@@ -753,6 +753,10 @@ impl TransactionCommit {
 
 #[async_trait::async_trait]
 impl runtime_request_context::Extension for CayenneTransaction {
+    fn results_cache_scope(&self) -> Option<&str> {
+        None
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

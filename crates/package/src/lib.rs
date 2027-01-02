@@ -19,9 +19,13 @@ limitations under the License.
 //! Responsible for fetching Spicepods from an object store and packaging them into a zip file.
 
 use std::path::PathBuf;
-use std::{collections::HashSet, io::Write};
+use std::{
+    collections::HashSet,
+    io::{Read, Seek, SeekFrom, Write},
+};
 
 use bytes::{Bytes, BytesMut};
+use futures::stream::BoxStream;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use snafu::prelude::*;
 use spicepod::component::ComponentOrReference;
@@ -32,6 +36,7 @@ use spicepod::component::model::Model;
 use spicepod::component::tool::Tool;
 use spicepod::component::view::View;
 use spicepod::spec::SpicepodDefinition;
+use tempfile::{SpooledData, SpooledTempFile};
 
 use futures::StreamExt;
 
@@ -40,7 +45,7 @@ pub enum Error {
     #[snafu(display("Failed to read object from object store. {}", source))]
     FailedToReadObject { source: object_store::Error },
 
-    #[snafu(display("Unable to parse the provided Spicepod. {}", source))]
+    #[snafu(display("Unable to parse the provided Spicepod. {}", Shortened(source)))]
     FailedToParseSpicepod { source: yaml::Error },
 
     #[snafu(display("Failed to create zip archive. {}", source))]
@@ -62,7 +67,10 @@ pub enum Error {
     #[snafu(display("A file referenced by the Spicepod is not a valid path. {}", source))]
     LinkedFileNotAValidPath { source: object_store::path::Error },
 
-    #[snafu(display("Failed to parse the provided Spicepod component. {}", source))]
+    #[snafu(display(
+        "Failed to parse the provided Spicepod component. {}",
+        Shortened(source)
+    ))]
     UnableToParseSpicepodComponent { source: yaml::Error },
 
     #[snafu(display("Failed to create zip archive. {}", source))]
@@ -91,13 +99,74 @@ pub enum Error {
         bytes: u64,
         max_bytes: u64,
     },
+
+    #[snafu(display(
+        "{origin} is larger than {}, the most a Spicepod or component file may be. Make that file smaller. See https://spiceai.org/docs/api/http/packages",
+        human_bytes(*max_bytes)
+    ))]
+    SpicepodFileTooLarge { origin: Origin, max_bytes: u64 },
 }
 
 impl Error {
-    /// Whether the package was refused for its size: more files or bytes than a package may hold.
+    /// Whether the package was refused for its size: more files or bytes than a package may
+    /// hold, or a Spicepod or component file larger than one may be.
     #[must_use]
     pub fn is_over_budget(&self) -> bool {
-        matches!(self, Self::TooManyFiles { .. } | Self::TooManyBytes { .. })
+        matches!(
+            self,
+            Self::TooManyFiles { .. }
+                | Self::TooManyBytes { .. }
+                | Self::SpicepodFileTooLarge { .. }
+        )
+    }
+}
+
+/// The most characters of a YAML parse error shown. The error can quote the whole value it failed
+/// to parse, which for a file that is not a Spicepod is the whole file.
+const PARSE_ERROR_CHARS: usize = 512;
+
+/// An error shown to at most [`PARSE_ERROR_CHARS`] characters, ending in `…` when cut. The rest
+/// is never formatted.
+struct Shortened<'a, E>(&'a E);
+
+impl<E: std::fmt::Display> std::fmt::Display for Shortened<'_, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = LimitedText {
+            text: String::new(),
+            left: PARSE_ERROR_CHARS,
+            cut: false,
+        };
+        // A cut ends the formatting with an error, so that the rest of the error is not formatted.
+        let formatted = std::fmt::Write::write_fmt(&mut shown, format_args!("{}", self.0));
+        if formatted.is_err() && !shown.cut {
+            return Err(std::fmt::Error);
+        }
+        f.write_str(&shown.text)?;
+        if shown.cut {
+            f.write_str("…")?;
+        }
+        Ok(())
+    }
+}
+
+/// Text that takes at most `left` more characters, and refuses any beyond them.
+struct LimitedText {
+    text: String,
+    left: usize,
+    cut: bool,
+}
+
+impl std::fmt::Write for LimitedText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        for c in s.chars() {
+            if self.left == 0 {
+                self.cut = true;
+                return Err(std::fmt::Error);
+            }
+            self.text.push(c);
+            self.left -= 1;
+        }
+        Ok(())
     }
 }
 
@@ -190,6 +259,10 @@ impl Default for PackageBudget {
 pub const MAX_PACKAGE_FILES: usize = 10_000;
 /// The most bytes a package may download in total (1 GiB).
 pub const MAX_PACKAGE_BYTES: u64 = 1 << 30;
+/// The most bytes of one Spicepod or component file (16 MiB), the largest Spicepod a
+/// cloud-managed deployment delivers. Unlike data files, which are written to the archive as they
+/// download, these are read whole to parse them, so their size is bounded on its own.
+pub const MAX_SPICEPOD_FILE_BYTES: u64 = 16 << 20;
 
 impl PackageBudget {
     /// A budget of `max_files` files and `max_bytes` bytes.
@@ -346,30 +419,134 @@ fn is_folder_reference(path: &PathReference) -> bool {
     }
 }
 
+/// The most of an archive kept in memory. A larger archive is moved to an unnamed temporary file,
+/// which is deleted when the [`Package`] is dropped, so a package's size is bounded by the disk
+/// rather than by the runtime's memory.
+const ARCHIVE_IN_MEMORY_BYTES: usize = 8 << 20;
+
+/// The most downloaded bytes gathered before they are written to the archive. A download is
+/// written as it arrives, so the package holds at most this much of a data file at once (or one
+/// chunk of the download, when the store sends a larger one).
+const WRITE_BATCH_BYTES: usize = 1 << 20;
+
+/// The size of each read of an archive kept in a temporary file, as [`Package::into_stream`]
+/// sends it.
+const READ_CHUNK_BYTES: usize = 64 << 10;
+
+/// A built package: a zip archive, kept in memory while it is at most
+/// [`ARCHIVE_IN_MEMORY_BYTES`], and in an unnamed temporary file (deleted when this is dropped)
+/// once larger.
+#[derive(Debug)]
+pub struct Package {
+    /// `None` only once [`Package::into_stream`] has taken it.
+    data: Option<SpooledData>,
+    size: u64,
+}
+
+impl Drop for Package {
+    fn drop(&mut self) {
+        // Closing the temporary file frees its blocks on disk, which is I/O.
+        if let Some(data @ SpooledData::OnDisk(_)) = self.data.take() {
+            drop_blocking(data);
+        }
+    }
+}
+
+/// Drops `value` on the blocking thread pool when a Tokio runtime is running, and here otherwise:
+/// dropping it writes to or closes a file, which must not run on the async runtime.
+fn drop_blocking<T: Send + 'static>(value: T) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        drop(runtime.spawn_blocking(move || drop(value)));
+    } else {
+        drop(value);
+    }
+}
+
+/// An archive's temporary file as [`Package::into_stream`] reads it, closed on the blocking
+/// thread pool when the stream ends or is dropped.
+struct ArchiveFile(Option<std::fs::File>);
+
+impl Drop for ArchiveFile {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            drop_blocking(file);
+        }
+    }
+}
+
+impl Package {
+    /// The size of the archive in bytes.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The archive as a stream of chunks, read from its temporary file as the stream is polled.
+    pub fn into_stream(mut self) -> BoxStream<'static, std::io::Result<Bytes>> {
+        match self.data.take() {
+            Some(SpooledData::InMemory(cursor)) => {
+                futures::stream::once(std::future::ready(Ok(Bytes::from(cursor.into_inner()))))
+                    .boxed()
+            }
+            Some(SpooledData::OnDisk(file)) => {
+                futures::stream::try_unfold(ArchiveFile(Some(file)), |file| async move {
+                    let (file, chunk) = tokio::task::spawn_blocking(move || read_chunk(file))
+                        .await
+                        .map_err(std::io::Error::other)??;
+                    Ok::<_, std::io::Error>((!chunk.is_empty()).then(|| (Bytes::from(chunk), file)))
+                })
+                .boxed()
+            }
+            None => futures::stream::empty().boxed(),
+        }
+    }
+}
+
+/// Reads the next chunk of `file`, at most [`READ_CHUNK_BYTES`]; an empty chunk is its end.
+fn read_chunk(mut file: ArchiveFile) -> std::io::Result<(ArchiveFile, Vec<u8>)> {
+    let Some(open) = file.0.as_mut() else {
+        return Ok((file, Vec::new()));
+    };
+    let mut chunk = vec![0; READ_CHUNK_BYTES];
+    let read = loop {
+        match open.read(&mut chunk) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            read => break read?,
+        }
+    };
+    chunk.truncate(read);
+    Ok((file, chunk))
+}
+
 /// Creates a zip package from the given object store and path to a spicepod.yaml, within the
 /// product [`PackageBudget`]: [`MAX_PACKAGE_FILES`] files and [`MAX_PACKAGE_BYTES`] bytes.
 ///
 /// It will parse the spicepod and find all of the linked files, and add them to the returned zip archive.
 ///
 /// The Spicepod and component files, downloaded first to find the files they reference, are added
-/// to the archive before anything else. A data file (a view's SQL, a dataset's file, or each file
-/// of a dataset's folder) is added as soon as it is downloaded and is not kept after that, so
-/// besides the archive the package then holds at most one data file. A path referenced more than
-/// once (by two datasets, by a folder and a file in it, or by a folder and a Spicepod or component
-/// file in it) is downloaded, counted against the budget, and added once.
-pub async fn make_zip(store: &dyn ObjectStore, spicepod_path: &Path) -> Result<Bytes> {
+/// to the archive before anything else. They are read whole to parse them, so each may be at most
+/// [`MAX_SPICEPOD_FILE_BYTES`], and each is parsed on the blocking thread pool. A data file (a
+/// view's SQL, a dataset's file, or each file of a dataset's folder) is written to the archive as
+/// it downloads, [`WRITE_BATCH_BYTES`] at a time, so besides the archive the package holds at most
+/// that much of it. The archive itself
+/// moves from memory to a temporary file once it passes [`ARCHIVE_IN_MEMORY_BYTES`]. A path
+/// referenced more than once (by two datasets, by a folder and a file in it, or by a folder and a
+/// Spicepod or component file in it) is downloaded, counted against the budget, and added once.
+pub async fn make_zip(store: &dyn ObjectStore, spicepod_path: &Path) -> Result<Package> {
     zip_package(store, spicepod_path, PackageBudget::default(), ()).await
 }
 
 /// [`make_zip`] that holds `held` (a build permit, say) for as long as any work on the package
 /// runs. The archive is written on the blocking thread pool, and dropping this future (its
 /// deadline passed, or its caller went away) does not stop the write in progress, so `held` is
-/// released when that write ends rather than when the future is dropped.
+/// released when that write ends rather than when the future is dropped. Each write is at most
+/// [`WRITE_BATCH_BYTES`] of a download (or one chunk of it), and no further one starts once the
+/// future is dropped.
 pub async fn make_zip_holding<H: Send + 'static>(
     store: &dyn ObjectStore,
     spicepod_path: &Path,
     held: H,
-) -> Result<Bytes> {
+) -> Result<Package> {
     zip_package(store, spicepod_path, PackageBudget::default(), held).await
 }
 
@@ -380,7 +557,7 @@ pub async fn make_zip_within(
     store: &dyn ObjectStore,
     spicepod_path: &Path,
     budget: PackageBudget,
-) -> Result<Bytes> {
+) -> Result<Package> {
     zip_package(store, spicepod_path, budget, ()).await
 }
 
@@ -390,7 +567,7 @@ async fn zip_package<H: Send + 'static>(
     spicepod_path: &Path,
     mut budget: PackageBudget,
     held: H,
-) -> Result<Bytes> {
+) -> Result<Package> {
     let (spicepod_references, spicepods) =
         load_spicepods(store, spicepod_path, &mut budget).await?;
     let mut linked_paths = find_linked_files(store, &spicepods, &mut budget).await?;
@@ -428,16 +605,10 @@ async fn zip_package<H: Send + 'static>(
             let listed = files.len();
             let mut origin_bytes = 0;
             for meta in files {
-                let file_bytes = download(
-                    store,
-                    &meta.location,
-                    &mut budget,
-                    &origin,
-                    listed,
-                    &mut origin_bytes,
-                )
-                .await?;
-                zip = zip.add(meta.location, file_bytes).await?;
+                let body = open(store, &meta.location, &mut budget, &origin, listed).await?;
+                zip = zip
+                    .add_download(meta.location, body, &mut budget, &origin, &mut origin_bytes)
+                    .await?;
             }
             tracing::debug!(
                 "[zip package] Folder reference {:?} resolved in {listed} files",
@@ -448,9 +619,16 @@ async fn zip_package<H: Send + 'static>(
             if zip.contains(&file_path) {
                 continue;
             }
-            let file_bytes =
-                get_file_bytes_from_reference(store, &linked_path, &mut budget).await?;
-            zip = zip.add(file_path, file_bytes).await?;
+            zip = match &linked_path {
+                PathReference::Retrieved { file_bytes, .. } => {
+                    zip.add(file_path, file_bytes.clone()).await?
+                }
+                PathReference::Direct { .. } | PathReference::YmlOrYaml { .. } => {
+                    let body = open_reference(store, &linked_path, &mut budget).await?;
+                    zip.add_download(file_path, body, &mut budget, &origin, &mut 0)
+                        .await?
+                }
+            };
         }
     }
 
@@ -463,75 +641,177 @@ async fn zip_package<H: Send + 'static>(
     zip.finish().await
 }
 
-/// A zip archive built in memory. Compressing a file is CPU work, so each file is written on the
-/// blocking thread pool rather than on the async runtime.
+/// A zip archive, written to memory and then, past [`ARCHIVE_IN_MEMORY_BYTES`], to an unnamed
+/// temporary file. Compressing is CPU work, and the temporary file is disk I/O, so every write is
+/// made on the blocking thread pool rather than on the async runtime.
 ///
 /// The archive owns `held` and takes it into each blocking task that writes to it, so `held` is
 /// released only when the last write ends, even when the future building the archive is dropped
 /// while a write runs (a blocking task runs to its end regardless).
-struct ZipArchive<H> {
-    writer: zip::ZipWriter<std::io::Cursor<Vec<u8>>>,
+///
+/// An archive dropped unfinished (its build failed, or its future was dropped) is dropped on the
+/// blocking thread pool, and releases `held` after: dropping a `ZipWriter` writes the end of the
+/// archive to it, which is I/O once the archive is in a temporary file.
+struct ZipArchive<H: Send + 'static> {
+    /// `None` only once [`ZipArchive::finish`] or the drop has taken it.
+    writer: Option<zip::ZipWriter<SpooledTempFile>>,
     /// The directories already added to the archive.
     directories: HashSet<String>,
     /// The paths of the files already added to the archive.
     files: HashSet<Path>,
     /// The bytes of the files added, before compression.
     input_bytes: usize,
-    /// Held as long as the archive is: see [`make_zip_holding`].
-    held: H,
+    /// Held as long as the archive is: see [`make_zip_holding`]. `None` only once
+    /// [`ZipArchive::finish`] or the drop has taken it.
+    held: Option<H>,
+}
+
+impl<H: Send + 'static> Drop for ZipArchive<H> {
+    fn drop(&mut self) {
+        if self.writer.is_some() || self.held.is_some() {
+            // A tuple drops its fields in order: the writer, then what it holds.
+            drop_blocking((self.writer.take(), self.held.take()));
+        }
+    }
 }
 
 impl<H: Send + 'static> ZipArchive<H> {
     fn new(held: H) -> Self {
         Self {
-            writer: zip::ZipWriter::new(std::io::Cursor::new(Vec::new())),
+            writer: Some(zip::ZipWriter::new(SpooledTempFile::new(
+                ARCHIVE_IN_MEMORY_BYTES,
+            ))),
             directories: HashSet::new(),
             files: HashSet::new(),
             input_bytes: 0,
-            held,
+            held: Some(held),
         }
+    }
+
+    /// The archive's writer, until the archive is finished.
+    fn writer(
+        writer: &mut Option<zip::ZipWriter<SpooledTempFile>>,
+    ) -> Result<&mut zip::ZipWriter<SpooledTempFile>> {
+        writer.as_mut().ok_or_else(already_finished)
     }
 
     fn contains(&self, file_path: &Path) -> bool {
         self.files.contains(file_path)
     }
 
-    /// Adds `file_bytes` to the archive as `file_path`, and drops them.
-    async fn add(mut self, file_path: Path, file_bytes: Bytes) -> Result<Self> {
-        let input_bytes = file_bytes.len();
-        let mut zip = tokio::task::spawn_blocking(move || {
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            add_file_to_zip(
-                &mut self.writer,
-                options,
-                &mut self.directories,
-                std::path::Path::new(file_path.as_ref()),
-                &file_bytes,
-            )
-            .map(|()| {
-                self.files.insert(file_path);
-                self
-            })
+    /// Runs `write` on the archive on the blocking thread pool.
+    async fn write_blocking(
+        self,
+        write: impl FnOnce(&mut Self) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let mut zip = self;
+            write(&mut zip).map(|()| zip)
         })
         .await
-        .context(ZipTaskFailedSnafu)??;
+        .context(ZipTaskFailedSnafu)?
+    }
+
+    /// Writes `data` to the archive, and drops it: to a new entry for `file_path` when it is
+    /// given, and otherwise to the entry last started.
+    async fn write_data(self, file_path: Option<Path>, data: Bytes) -> Result<Self> {
+        let input_bytes = data.len();
+        let mut zip = self
+            .write_blocking(move |zip| {
+                let writer = Self::writer(&mut zip.writer)?;
+                if let Some(file_path) = file_path {
+                    start_zip_file(
+                        writer,
+                        &mut zip.directories,
+                        std::path::Path::new(file_path.as_ref()),
+                    )?;
+                    zip.files.insert(file_path);
+                }
+                writer.write_all(&data).context(FailedToWriteZipFileSnafu)
+            })
+            .await?;
         zip.input_bytes = zip.input_bytes.saturating_add(input_bytes);
         Ok(zip)
     }
 
-    async fn finish(self) -> Result<Bytes> {
-        let Self { writer, held, .. } = self;
-        let archive = tokio::task::spawn_blocking(move || {
-            let archive = writer.finish();
+    /// Adds `file_bytes`, already downloaded, to the archive as `file_path`, and drops them.
+    async fn add(self, file_path: Path, file_bytes: Bytes) -> Result<Self> {
+        self.write_data(Some(file_path), file_bytes).await
+    }
+
+    /// Adds the download `body` to the archive as `file_path` as it arrives, counting its bytes
+    /// against `budget` as bytes of `origin`, which has now added `origin_bytes` in all. At most
+    /// [`WRITE_BATCH_BYTES`] of it (or one chunk, when the store sends a larger one) is held at
+    /// once. A download that passes the budget, or fails, fails the whole package, so the part
+    /// of it already written is never served.
+    async fn add_download(
+        self,
+        file_path: Path,
+        mut body: BoxStream<'static, object_store::Result<Bytes>>,
+        budget: &mut PackageBudget,
+        origin: &Origin,
+        origin_bytes: &mut u64,
+    ) -> Result<Self> {
+        tracing::trace!("[zip package] Downloading file content: {file_path:?}");
+        let mut zip = self;
+        // The entry is started with its first write, on the same blocking task.
+        let mut start = Some(file_path);
+        let mut batch = BytesMut::new();
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.context(FailedToReadObjectSnafu)?;
+            let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            *origin_bytes = origin_bytes.saturating_add(len);
+            budget.count_bytes(origin, len, *origin_bytes)?;
+            if batch.is_empty() && chunk.len() >= WRITE_BATCH_BYTES {
+                // A chunk that fills a batch on its own is written as it is, without a copy.
+                zip = zip.write_data(start.take(), chunk).await?;
+                continue;
+            }
+            batch.extend_from_slice(&chunk);
+            drop(chunk);
+            if batch.len() >= WRITE_BATCH_BYTES {
+                zip = zip
+                    .write_data(start.take(), std::mem::take(&mut batch).freeze())
+                    .await?;
+            }
+        }
+        if !batch.is_empty() || start.is_some() {
+            zip = zip.write_data(start.take(), batch.freeze()).await?;
+        }
+        Ok(zip)
+    }
+
+    async fn finish(mut self) -> Result<Package> {
+        let (writer, held) = (self.writer.take(), self.held.take());
+        let package = tokio::task::spawn_blocking(move || {
+            let package = writer.map_or_else(|| Err(already_finished()), finish_archive);
             drop(held);
-            archive
+            package
         })
         .await
-        .context(ZipTaskFailedSnafu)?
-        .context(FailedToCreateZipSnafu)?;
-        Ok(Bytes::from(archive.into_inner()))
+        .context(ZipTaskFailedSnafu)??;
+        Ok(package)
     }
+}
+
+/// The error for a write to an archive already finished, which the package never makes.
+fn already_finished() -> Error {
+    Error::FailedToWriteZipFile {
+        source: std::io::Error::other("the archive is already finished"),
+    }
+}
+
+/// Writes the end of the archive in `writer`, and returns it ready to be read from its start.
+fn finish_archive(writer: zip::ZipWriter<SpooledTempFile>) -> Result<Package> {
+    let mut archive = writer.finish().context(FailedToCreateZipSnafu)?;
+    let size = archive
+        .seek(SeekFrom::End(0))
+        .context(FailedToWriteZipFileSnafu)?;
+    archive.rewind().context(FailedToWriteZipFileSnafu)?;
+    Ok(Package {
+        data: Some(archive.into_inner()),
+        size,
+    })
 }
 
 async fn load_spicepods(
@@ -580,11 +860,21 @@ async fn get_spicepod(
     };
     let spicepod_bytes = download(store, spicepod_path, budget, &origin, 1, &mut 0).await?;
     // A clone of `Bytes` is just incrementing a reference count, so it's cheap.
-    let cursor = std::io::Cursor::new(spicepod_bytes.clone());
-    Ok((
-        spicepod_bytes,
-        yaml::from_reader(cursor).context(FailedToParseSpicepodSnafu)?,
-    ))
+    let spicepod = parse_yaml(spicepod_bytes.clone())
+        .await?
+        .context(FailedToParseSpicepodSnafu)?;
+    Ok((spicepod_bytes, spicepod))
+}
+
+/// Parses the YAML file `bytes` on the blocking thread pool: parsing a file of up to
+/// [`MAX_SPICEPOD_FILE_BYTES`] is CPU work that would stall the async runtime.
+async fn parse_yaml<T>(bytes: Bytes) -> Result<std::result::Result<T, yaml::Error>>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || yaml::from_reader(std::io::Cursor::new(bytes)))
+        .await
+        .context(ZipTaskFailedSnafu)
 }
 
 /// Finds all of the files that are referenced by the given Spicepod.
@@ -670,7 +960,7 @@ async fn add_linked_components<ComponentType>(
     extract_linked_files: Option<impl Fn(&ComponentType) -> Result<Vec<PathReference>>>,
 ) -> Result<()>
 where
-    ComponentType: serde::de::DeserializeOwned,
+    ComponentType: serde::de::DeserializeOwned + Send + 'static,
 {
     for component in components {
         if let ComponentOrReference::Component(component) = component
@@ -702,9 +992,9 @@ where
                 file_bytes: component_bytes.clone(),
             });
 
-            let component_rdr = std::io::Cursor::new(component_bytes);
-            let component: ComponentType =
-                yaml::from_reader(component_rdr).context(UnableToParseSpicepodComponentSnafu)?;
+            let component: ComponentType = parse_yaml(component_bytes)
+                .await?
+                .context(UnableToParseSpicepodComponentSnafu)?;
             linked_files.extend(extract_linked_files(&component)?);
         } else {
             linked_files.push(PathReference::YmlOrYaml {
@@ -747,16 +1037,29 @@ fn extract_linked_files_from_dataset(dataset: &Dataset) -> Result<Vec<PathRefere
     Ok(linked_files)
 }
 
+/// Downloads a component file referenced by `reference` whole, to parse it.
 async fn get_file_bytes_from_reference(
     store: &dyn ObjectStore,
     reference: &PathReference,
     budget: &mut PackageBudget,
 ) -> Result<Bytes> {
+    if let PathReference::Retrieved { file_bytes, .. } = reference {
+        return Ok(file_bytes.clone());
+    }
+    let body = open_reference(store, reference, budget).await?;
+    collect(body, budget, &reference.origin(), &mut 0).await
+}
+
+/// Starts the download of the file `reference` names, counting it as a file of its origin. A
+/// component reference is the `.yaml` file, or the `.yml` file when there is no `.yaml` one.
+async fn open_reference(
+    store: &dyn ObjectStore,
+    reference: &PathReference,
+    budget: &mut PackageBudget,
+) -> Result<BoxStream<'static, object_store::Result<Bytes>>> {
     let origin = reference.origin();
     match reference {
-        PathReference::Direct { path, .. } => {
-            download(store, path, budget, &origin, 1, &mut 0).await
-        }
+        PathReference::Direct { path, .. } => open(store, path, budget, &origin, 1).await,
         PathReference::YmlOrYaml {
             base_path,
             base_name,
@@ -767,8 +1070,8 @@ async fn get_file_bytes_from_reference(
             for yaml_file in yaml_files {
                 let file_path = Path::parse(base_path.join(yaml_file).to_string_lossy())
                     .context(LinkedFileNotAValidPathSnafu)?;
-                match download(store, &file_path, budget, &origin, 1, &mut 0).await {
-                    Ok(bytes) => return Ok(bytes),
+                match open(store, &file_path, budget, &origin, 1).await {
+                    Ok(body) => return Ok(body),
                     // The package is over its budget; the other extension cannot change that,
                     // and its absence must not replace the explanation.
                     Err(e) if e.is_over_budget() => return Err(e),
@@ -783,13 +1086,35 @@ async fn get_file_bytes_from_reference(
             };
             Err(error)
         }
-        PathReference::Retrieved { file_bytes, .. } => Ok(file_bytes.clone()),
+        PathReference::Retrieved { file_bytes, .. } => {
+            let file_bytes = file_bytes.clone();
+            Ok(futures::stream::once(std::future::ready(Ok(file_bytes))).boxed())
+        }
     }
 }
 
-/// Downloads `file_path`, counting it as a file of `origin` (which lists `origin_files`) and its
-/// bytes as they arrive, so the download stops as soon as the package would pass its budget.
-/// `origin_bytes` is what `origin` has added so far, for the error.
+/// Starts the download of `file_path`, counting it as a file of `origin` (which lists
+/// `origin_files`). Its bytes are counted as they are read from the returned body.
+async fn open(
+    store: &dyn ObjectStore,
+    file_path: &Path,
+    budget: &mut PackageBudget,
+    origin: &Origin,
+    origin_files: usize,
+) -> Result<BoxStream<'static, object_store::Result<Bytes>>> {
+    tracing::trace!("[zip package] Opening file content: {file_path:?}");
+    let body = store
+        .get(file_path)
+        .await
+        .context(FailedToReadObjectSnafu)?
+        .into_stream();
+    budget.count_file(origin, origin_files)?;
+    Ok(body)
+}
+
+/// Downloads `file_path` whole, counting it as a file of `origin` (which lists `origin_files`)
+/// and its bytes as they arrive, so the download stops as soon as the package would pass its
+/// budget. `origin_bytes` is what `origin` has added so far, for the error.
 async fn download(
     store: &dyn ObjectStore,
     file_path: &Path,
@@ -798,21 +1123,34 @@ async fn download(
     origin_files: usize,
     origin_bytes: &mut u64,
 ) -> Result<Bytes> {
-    tracing::trace!("[zip package] Downloading file content: {file_path:?}");
-    let mut stream = store
-        .get(file_path)
-        .await
-        .context(FailedToReadObjectSnafu)?
-        .into_stream();
-    budget.count_file(origin, origin_files)?;
+    let body = open(store, file_path, budget, origin, origin_files).await?;
+    collect(body, budget, origin, origin_bytes).await
+}
+
+/// Reads all of the Spicepod or component file `body`, counting its bytes as bytes of `origin`
+/// as they arrive. The read stops as soon as the file passes [`MAX_SPICEPOD_FILE_BYTES`], so at
+/// most that much of it (and one chunk) is held.
+async fn collect(
+    mut body: BoxStream<'static, object_store::Result<Bytes>>,
+    budget: &mut PackageBudget,
+    origin: &Origin,
+    origin_bytes: &mut u64,
+) -> Result<Bytes> {
     let mut chunks: Vec<Bytes> = Vec::new();
     let mut total = 0usize;
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = body.next().await {
         let chunk = chunk.context(FailedToReadObjectSnafu)?;
         let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
         *origin_bytes = origin_bytes.saturating_add(len);
         budget.count_bytes(origin, len, *origin_bytes)?;
         total = total.saturating_add(chunk.len());
+        ensure!(
+            u64::try_from(total).unwrap_or(u64::MAX) <= MAX_SPICEPOD_FILE_BYTES,
+            SpicepodFileTooLargeSnafu {
+                origin: origin.clone(),
+                max_bytes: MAX_SPICEPOD_FILE_BYTES,
+            }
+        );
         chunks.push(chunk);
     }
     // A body that arrived in one chunk is returned as it is, without a copy.
@@ -826,13 +1164,15 @@ async fn download(
     Ok(body.freeze())
 }
 
-fn add_file_to_zip(
-    zip: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>,
-    options: zip::write::SimpleFileOptions,
+/// Starts the entry of `file_path` in `zip`, adding the directories above it that are not yet
+/// in the archive.
+fn start_zip_file(
+    zip: &mut zip::ZipWriter<SpooledTempFile>,
     directories: &mut HashSet<String>,
     file_path: &std::path::Path,
-    file_bytes: &Bytes,
 ) -> Result<()> {
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
     let zip_path = file_path
         .components()
         .map(|c| c.as_os_str().to_string_lossy())
@@ -855,8 +1195,6 @@ fn add_file_to_zip(
 
     zip.start_file(zip_path, options)
         .context(FailedToCreateZipSnafu)?;
-    zip.write_all(file_bytes)
-        .context(FailedToWriteZipFileSnafu)?;
     Ok(())
 }
 

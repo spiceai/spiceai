@@ -668,9 +668,24 @@ impl FileFormat for SpiceJsonFormat {
 
     async fn create_physical_plan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         conf: FileScanConfig,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        // A file that must be parsed whole is held under the query memory pool.
+        let json_source = conf
+            .file_source()
+            .downcast_ref::<SpiceJsonSource>()
+            .cloned();
+        let conf = match json_source {
+            Some(source) => {
+                let source = source.with_memory_pool(Arc::clone(&state.runtime_env().memory_pool));
+                FileScanConfigBuilder::from(conf)
+                    .with_source(Arc::new(source))
+                    .build()
+            }
+            None => conf,
+        };
+
         let needs_non_repartitioned = matches!(
             self.options.format,
             Format::Array | Format::Object | Format::Auto | Format::Json | Format::Soda

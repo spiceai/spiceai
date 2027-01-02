@@ -36,7 +36,7 @@ use super::prepared_statement_handle;
 use super::prepared_statement_query::{
     PreparedStatement, decode_param_values, encode_single_row_parameters, param_error_to_status,
 };
-use super::within_decompression_bound;
+use super::{ParameterDecodeBudget, within_decompression_bound};
 use crate::flight::write_access_refusal;
 use crate::{
     datafusion::{query::QueryBuilder, request_context_extension::get_current_datafusion},
@@ -186,13 +186,19 @@ pub(crate) async fn do_put_update(
     streaming_flight: Peekable<Streaming<FlightData>>,
 ) -> Result<Response<<Service as FlightService>::DoPutStream>, Status> {
     let _start = metrics::track_flight_request("do_put", Some("prepared_statement_update")).await;
+    // The handle is checked before any parameter is read, so a request naming no statement
+    // this server prepared is refused without decoding what it sent.
+    let mut stmt = prepared_statement_handle::open(&query.prepared_statement_handle)?;
+
     let decodable = DecodableSchema::default();
     let streaming_flight = streaming_flight.map({
         let decodable = decodable.clone();
+        let mut budget = ParameterDecodeBudget::default();
         move |flight_data| {
             flight_data
                 .map_err(|status| FlightError::Tonic(Box::new(status)))
                 .and_then(within_decompression_bound)
+                .and_then(|message| budget.admit(message))
                 .map(|message| decodable.repair(message))
         }
     });
@@ -206,7 +212,6 @@ pub(crate) async fn do_put_update(
     let normalizer = MapEntriesNormalizer::for_schema(&schema);
     let parameters = encode_single_row_parameters(&mut decoder, &normalizer).await?;
 
-    let mut stmt = prepared_statement_handle::open(&query.prepared_statement_handle)?;
     stmt.parameters = parameters;
     let handle = prepared_statement_handle::seal(&stmt)?;
 

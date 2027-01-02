@@ -15,6 +15,8 @@ bytes.workspace = true
 futures.workspace = true
 # The compression ratio check and memory accounting every remote read shares.
 http-body-limit = { path = "../http-body-limit" }
+# Walks JSON documents without parsing them into a `serde_json::Value`.
+serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 datafusion.workspace = true
 datafusion-datasource.workspace = true

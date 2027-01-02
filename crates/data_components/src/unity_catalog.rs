@@ -46,6 +46,13 @@ pub enum Error {
     ))]
     ConnectionError { source: reqwest::Error },
 
+    #[snafu(display(
+        "Failed to connect to the Unity Catalog API: {source}. A Unity Catalog request is sent only to the configured endpoint's origin, so it does not follow this redirect. Configure the endpoint the server redirects to. For details, visit: https://spiceai.org/docs/components/catalogs/unity-catalog#configuration"
+    ))]
+    EndpointRedirected {
+        source: http_egress::RedirectRefused,
+    },
+
     #[snafu(display("Failed to read a response from the Unity Catalog API: {source}"))]
     ResponseBody { source: http_body_limit::Error },
 
@@ -97,6 +104,15 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// A failed request: [`Error::EndpointRedirected`] when the server redirected it to another
+/// origin, which names the fix.
+fn request_failed(source: reqwest::Error) -> Error {
+    if let Some(refused) = http_egress::refused_redirect(&source).cloned() {
+        return Error::EndpointRedirected { source: refused };
+    }
+    Error::ConnectionError { source }
+}
 
 /// An ergonomic wrapper around calling Unity Catalog APIs.
 ///
@@ -154,12 +170,17 @@ impl UnityCatalog {
         }
 
         // Every body is read through `read_json` or `read_bounded_error_body`, which decode
-        // it while refusing decompression amplification.
+        // it while refusing decompression amplification. Requests carry the catalog's token, so
+        // they follow a redirect only within the endpoint's origin: one to another host, port
+        // or scheme fails the request instead of reaching that destination.
         let client =
-            http_body_limit::decode_manually(configure_client_builder(reqwest::Client::builder()))
-                .user_agent(util::spiceai_user_agent())
-                .build()
-                .context(UnableToCreateHttpClientSnafu)?;
+            http_body_limit::decode_manually(configure_client_builder(http_egress::origin_bound(
+                reqwest::Client::builder(),
+                "a Unity Catalog request follows a redirect only within its endpoint's origin",
+            )))
+            .user_agent(util::spiceai_user_agent())
+            .build()
+            .context(UnableToCreateHttpClientSnafu)?;
 
         Ok(Self {
             endpoint: endpoint_str,
@@ -473,7 +494,7 @@ impl UnityCatalog {
             },
         )
         .await
-        .context(ConnectionSnafu)?;
+        .map_err(request_failed)?;
         drop(rate_controller_permit);
         Ok(response)
     }
@@ -495,7 +516,7 @@ impl UnityCatalog {
             },
         )
         .await
-        .context(ConnectionSnafu)?;
+        .map_err(request_failed)?;
         drop(rate_controller_permit);
         Ok(response)
     }
@@ -843,12 +864,29 @@ pub struct TemporaryTableCredentials {
     pub gcp_oauth_token: Option<GcpOauthToken>,
     #[serde(default)]
     pub r2_temp_credentials: Option<R2TempCredentials>,
+    /// Whether the answer holds a Microsoft Entra ID token. Spice reads no storage with one,
+    /// so the token itself is not kept.
+    #[serde(default)]
+    pub azure_aad: Option<serde::de::IgnoredAny>,
     /// Expiration of the credentials as epoch milliseconds.
     #[serde(default)]
     pub expiration_time: i64,
     /// The storage URL the credentials are scoped to.
     #[serde(default)]
     pub url: Option<String>,
+}
+
+impl TemporaryTableCredentials {
+    /// Whether the answer holds a credential of any kind. Unity Catalog gives one to a
+    /// principal it lets read the table's storage.
+    #[must_use]
+    pub fn holds_a_credential(&self) -> bool {
+        self.aws_temp_credentials.is_some()
+            || self.azure_user_delegation_sas.is_some()
+            || self.gcp_oauth_token.is_some()
+            || self.r2_temp_credentials.is_some()
+            || self.azure_aad.is_some()
+    }
 }
 
 // Manual `Debug` so credential material can never leak into logs.
@@ -862,6 +900,7 @@ impl std::fmt::Debug for TemporaryTableCredentials {
             )
             .field("gcp_oauth_token", &self.gcp_oauth_token.is_some())
             .field("r2_temp_credentials", &self.r2_temp_credentials.is_some())
+            .field("azure_aad", &self.azure_aad.is_some())
             .field("expiration_time", &self.expiration_time)
             .field("url", &self.url)
             .finish()
@@ -1343,6 +1382,30 @@ mod tests {
         assert!(creds.azure_user_delegation_sas.is_none());
         assert!(creds.gcp_oauth_token.is_none());
         assert!(creds.r2_temp_credentials.is_none());
+    }
+
+    /// A Microsoft Entra ID token counts as a credential, and the token is not kept.
+    #[test]
+    fn test_temporary_table_credentials_note_an_entra_id_token_without_keeping_it() {
+        let entra: TemporaryTableCredentials = serde_json::from_str(
+            r#"{"azure_aad": {"aad_token": "CANARY-TOKEN"}, "expiration_time": 1}"#,
+        )
+        .expect("valid Entra ID credentials JSON");
+        assert!(entra.holds_a_credential());
+        assert!(entra.azure_user_delegation_sas.is_none());
+        assert!(
+            !format!("{entra:?}").contains("CANARY"),
+            "the token is not kept: {entra:?}"
+        );
+
+        for none in [
+            r#"{"expiration_time": 1}"#,
+            r#"{"azure_aad": null, "aws_temp_credentials": null, "expiration_time": 1}"#,
+        ] {
+            let creds: TemporaryTableCredentials =
+                serde_json::from_str(none).expect("valid JSON without a credential");
+            assert!(!creds.holds_a_credential(), "{none}");
+        }
     }
 
     #[test]

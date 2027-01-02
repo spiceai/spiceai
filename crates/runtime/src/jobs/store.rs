@@ -14,17 +14,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::RecordBatch;
-use arrow::datatypes::SchemaRef;
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions};
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
+use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::StreamExt;
 use object_store::path::Path;
-use object_store::{Error as ObjectStoreError, ObjectStore, ObjectStoreExt, UpdateVersion};
+use object_store::{
+    Error as ObjectStoreError, ObjectStore, ObjectStoreExt, PutPayload, UpdateVersion,
+};
 use object_store_occ::lease::{Fenced, FencedPutError, fenced_put};
 use object_store_occ::{
     Attempt, ConditionalWriteError, ConflictRetry, Expected, RetryOnConflictError, conditional_put,
@@ -40,12 +44,48 @@ use crate::jobs::state::JobErrorCode;
 
 use super::error::{
     DeserializeChunkSnafu, DeserializeStateSnafu, JobAlreadyFinishedSnafu, ObjectStoreDeleteSnafu,
-    ObjectStoreListSnafu, ObjectStoreReadSnafu, Result, SerializeChunkSnafu, SerializeStateSnafu,
+    ObjectStoreIndexWriteSnafu, ObjectStoreListSnafu, ObjectStoreReadSnafu, Result,
+    SerializeChunkSnafu, SerializeStateSnafu,
 };
 use super::state::{
     ColumnSchema, DEFAULT_CHUNK_SIZE, DEFAULT_RESULT_TTL, JobDriver, JobResult, JobResultManifest,
     JobSchema, JobState, JobStatus, now_ms_or_zero,
 };
+
+/// The most Arrow IPC bytes a result chunk holds: 4 MiB. Retrieving a chunk reads it whole and
+/// converts it to a response several times its size, so a chunk is cut at this size as well as at
+/// the row threshold. Only a row too large to slice further, or a record batch holding a
+/// dictionary nested inside another type (which is not sliced), takes a chunk past it by more
+/// than one slice.
+const MAX_CHUNK_BYTES: usize = 4 << 20;
+
+/// How many of a chunk's bytes one record batch may add to it, by its in-memory size. A batch
+/// larger than this is written as slices, so a chunk overshoots `MAX_CHUNK_BYTES` by at most about
+/// one slice.
+const CHUNK_SLICE_DIVISOR: usize = 4;
+
+/// The directory, under the base prefix, of the owner index: one empty object per job, named
+/// by its job id, under a key derived from the job's owner.
+const OWNER_INDEX_DIR: &str = "job-owners";
+
+/// How old an owner index entry without a job must be before cleanup deletes it. A submission
+/// writes the entry just before the job, so a younger entry may belong to a job being written.
+const ORPHAN_INDEX_ENTRY_AGE_MS: u64 = 60 * 60 * 1000;
+
+/// The owner index key of `owner`: the lower-case hex SHA-256 of the owner scope, so any scope
+/// fits in one path segment of fixed length. Jobs are still checked against their recorded
+/// owner when read, so two scopes sharing a key would not reach each other's jobs.
+fn owner_index_key(owner: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(owner.as_bytes());
+    let mut key = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
+}
 
 /// The result bytes a job may still store: `maximum_size` less the bytes of the chunks it
 /// already `written`.
@@ -53,6 +93,201 @@ use super::state::{
 struct ChunkBudget {
     written: usize,
     maximum_size: Option<u64>,
+}
+
+/// The chunks a job has stored so far.
+#[derive(Debug, Default)]
+struct ChunkProgress {
+    /// Encoded bytes of all stored chunks.
+    total_bytes: usize,
+    /// Index of every stored chunk, in order.
+    chunk_indices: Vec<usize>,
+    /// Cumulative starting row offset of each stored chunk (rows in all prior chunks).
+    chunk_row_offsets: Vec<usize>,
+    /// Rows already committed to prior chunks; the starting offset of the next chunk.
+    committed_rows: usize,
+    /// Index the next chunk is stored at.
+    chunk_index: usize,
+}
+
+impl ChunkProgress {
+    /// Records a chunk of `rows` rows and `bytes` encoded bytes stored at `chunk_index`.
+    fn record(&mut self, bytes: usize, rows: usize) -> Result<()> {
+        self.total_bytes = self.total_bytes.checked_add(bytes).ok_or_else(|| {
+            super::error::Error::IntegerOverflow {
+                field: "total_byte_count".to_string(),
+                left_value: self.total_bytes,
+                right_value: bytes,
+            }
+        })?;
+        self.chunk_indices.push(self.chunk_index);
+        self.chunk_row_offsets.push(self.committed_rows);
+        self.committed_rows = self.committed_rows.checked_add(rows).ok_or_else(|| {
+            super::error::Error::IntegerOverflow {
+                field: "chunk_row_offset".to_string(),
+                left_value: self.committed_rows,
+                right_value: rows,
+            }
+        })?;
+        self.chunk_index = self.chunk_index.checked_add(1).ok_or_else(|| {
+            super::error::Error::IntegerOverflow {
+                field: "chunk_index".to_string(),
+                left_value: self.chunk_index,
+                right_value: 1,
+            }
+        })?;
+        Ok(())
+    }
+}
+
+/// A result chunk being encoded as an Arrow IPC stream.
+struct ChunkEncoder {
+    writer: StreamWriter<Vec<u8>>,
+    rows: usize,
+}
+
+impl ChunkEncoder {
+    fn try_new(schema: &SchemaRef) -> Result<Self> {
+        Ok(Self {
+            writer: StreamWriter::try_new(Vec::new(), schema).context(SerializeChunkSnafu)?,
+            rows: 0,
+        })
+    }
+
+    fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        self.writer.write(batch).context(SerializeChunkSnafu)?;
+        let batch_rows = batch.num_rows();
+        self.rows = self.rows.checked_add(batch_rows).ok_or_else(|| {
+            super::error::Error::IntegerOverflow {
+                field: "chunk_row_count".to_string(),
+                left_value: self.rows,
+                right_value: batch_rows,
+            }
+        })?;
+        Ok(())
+    }
+
+    /// The bytes encoded so far.
+    fn encoded_len(&self) -> usize {
+        self.writer.get_ref().len()
+    }
+
+    /// Ends the IPC stream and returns its bytes.
+    fn finish(self) -> Result<Vec<u8>> {
+        self.writer.into_inner().context(SerializeChunkSnafu)
+    }
+}
+
+/// `batch` as consecutive row slices of at most about `slice_bytes` bytes each, and at least one
+/// row each. A batch within `slice_bytes`, or with no rows, is returned whole.
+///
+/// Every chunk is its own Arrow IPC stream and so carries the full dictionary of each dictionary
+/// column its batches hold. A slice of a dictionary column would otherwise keep the whole
+/// dictionary of its batch, and every chunk of slices would store it again: a large dictionary
+/// would be stored once per chunk, and no chunk would be smaller than it. So the dictionaries of
+/// a batch that is split, and of each of its slices, are cut down to the values their rows use,
+/// and a slice stores no more than its own rows' values. A batch with a dictionary nested inside
+/// another type, which cannot be cut down that way, is returned whole: splitting it would store
+/// that dictionary once per chunk.
+fn byte_bounded_slices(batch: &RecordBatch, slice_bytes: usize) -> Result<Vec<RecordBatch>> {
+    let rows = batch.num_rows();
+    if rows == 0 || batch_bytes(batch) <= slice_bytes || has_nested_dictionary(batch) {
+        return Ok(vec![batch.clone()]);
+    }
+    let batch = compact_dictionaries(batch)?;
+    let bytes = batch_bytes(&batch);
+    if bytes <= slice_bytes {
+        return Ok(vec![batch]);
+    }
+    let rows_per_slice = (rows.saturating_mul(slice_bytes) / bytes).max(1);
+    let mut slices = Vec::with_capacity(rows.div_ceil(rows_per_slice));
+    let mut offset = 0;
+    while offset < rows {
+        let len = rows_per_slice.min(rows - offset);
+        slices.push(compact_dictionaries(&batch.slice(offset, len))?);
+        offset += len;
+    }
+    Ok(slices)
+}
+
+/// The bytes the rows of `batch` hold: for each column, the part of its buffers its rows cover,
+/// or, for a type that cannot be measured that way, its whole in-memory size. A column that is a
+/// slice of larger buffers, such as the output of a limit, counts only its own rows, though a
+/// list still counts all of its values.
+fn batch_bytes(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|column| {
+            column
+                .to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| column.get_array_memory_size())
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Whether a column of `batch` holds a dictionary inside another type, including inside the
+/// values of a dictionary, where [`compact_dictionaries`] cannot reach it.
+fn has_nested_dictionary(batch: &RecordBatch) -> bool {
+    batch
+        .schema_ref()
+        .fields()
+        .iter()
+        .any(|field| match field.data_type() {
+            DataType::Dictionary(_, values) => contains_dictionary(values),
+            other => contains_dictionary(other),
+        })
+}
+
+/// Whether `data_type` is or holds a dictionary.
+fn contains_dictionary(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(..) => true,
+        DataType::List(field)
+        | DataType::ListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::LargeList(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => contains_dictionary(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_dictionary(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_dictionary(field.data_type())),
+        DataType::RunEndEncoded(run_ends, values) => {
+            contains_dictionary(run_ends.data_type()) || contains_dictionary(values.data_type())
+        }
+        _ => false,
+    }
+}
+
+/// `batch` with the dictionary of each dictionary column cut down to the values its rows use.
+/// Rows, their values and the schema are unchanged.
+fn compact_dictionaries(batch: &RecordBatch) -> Result<RecordBatch> {
+    if !batch
+        .columns()
+        .iter()
+        .any(|column| column.as_any_dictionary_opt().is_some())
+    {
+        return Ok(batch.clone());
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| match column.as_any_dictionary_opt() {
+            Some(dictionary) => garbage_collect_any_dictionary(dictionary),
+            None => Ok(Arc::clone(column)),
+        })
+        .collect::<std::result::Result<Vec<ArrayRef>, _>>()
+        .context(SerializeChunkSnafu)?;
+    RecordBatch::try_new_with_options(
+        batch.schema(),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .context(SerializeChunkSnafu)
 }
 
 /// Stores job state and results in the shared object store.
@@ -66,13 +301,22 @@ struct ChunkBudget {
 /// │       ├── chunk_0.arrow      # Result chunk 0
 /// │       ├── chunk_1.arrow      # Result chunk 1
 /// │       └── ...
+/// └── job-owners/
+///     └── {sha256(owner)}/
+///         └── {job_id}           # Empty: the job belongs to this owner
 /// ```
+///
+/// The owner index lets a caller's listing read only that caller's jobs, so its cost does not
+/// depend on how many jobs other callers keep. A job's entry is written before the job and
+/// deleted after it; cleanup writes the entry of a job that lacks one (one written by a release
+/// without the index) and deletes entries whose job is gone.
 pub struct JobStore {
     store: Arc<dyn ObjectStore>,
     base_prefix: String,
     node_id: String,
     result_ttl: Duration,
     chunk_size: usize,
+    max_chunk_bytes: usize,
 }
 
 impl std::fmt::Debug for JobStore {
@@ -82,6 +326,7 @@ impl std::fmt::Debug for JobStore {
             .field("node_id", &self.node_id)
             .field("result_ttl", &self.result_ttl)
             .field("chunk_size", &self.chunk_size)
+            .field("max_chunk_bytes", &self.max_chunk_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -100,6 +345,7 @@ impl JobStore {
             node_id: node_id.into(),
             result_ttl: object_store_occ::cleanup::age(DEFAULT_RESULT_TTL),
             chunk_size: DEFAULT_CHUNK_SIZE,
+            max_chunk_bytes: MAX_CHUNK_BYTES,
         }
     }
 
@@ -114,6 +360,14 @@ impl JobStore {
     #[must_use]
     pub fn with_chunk_size(mut self, size: usize) -> Self {
         self.chunk_size = size;
+        self
+    }
+
+    /// Sets the most Arrow IPC bytes a result chunk holds.
+    #[cfg(test)]
+    #[must_use]
+    fn with_max_chunk_bytes(mut self, bytes: usize) -> Self {
+        self.max_chunk_bytes = bytes;
         self
     }
 
@@ -247,8 +501,42 @@ impl JobStore {
         // The scheduler that accepted the job holds it until it starts, so the recovery sweep
         // can tell a queued job whose scheduler stopped.
         state.scheduler_node = Some(self.node_id.clone());
+        // The index entry goes first, so every job a submission wrote is listed by its owner.
+        // A submission that fails after it leaves an entry without a job, which listings skip
+        // and cleanup deletes.
+        self.write_owner_index_entry(state.owner_scope(), &state.job_id)
+            .await?;
         self.write_job_state(&mut state).await?;
         Ok(state)
+    }
+
+    /// Writes the owner index entry of `job_id`, owned by `owner`. Writing it again is
+    /// harmless.
+    async fn write_owner_index_entry(&self, owner: &str, job_id: &str) -> Result<()> {
+        self.store
+            .put(&self.owner_index_path(owner, job_id), PutPayload::default())
+            .await
+            .context(ObjectStoreIndexWriteSnafu)?;
+        Ok(())
+    }
+
+    /// Deletes, best effort, the owner index entry of `job_id`, owned by `owner`.
+    async fn delete_owner_index_entry(&self, owner: &str, job_id: &str) {
+        self.delete_index_object(&self.owner_index_path(owner, job_id), job_id)
+            .await;
+    }
+
+    /// Deletes, best effort, the owner index entry at `path`, of `job_id`.
+    async fn delete_index_object(&self, path: &Path, job_id: &str) {
+        match self.store.delete(path).await {
+            Ok(()) | Err(ObjectStoreError::NotFound { .. }) => {}
+            Err(err) => tracing::debug!(
+                job_id,
+                path = %path,
+                error = %err,
+                "Failed to delete an async query's owner index entry; cleanup retries it"
+            ),
+        }
     }
 
     /// Gets the current state of a job, refusing one whose results expired.
@@ -391,9 +679,12 @@ impl JobStore {
 
     /// Writes result chunks for a completed job from a stream of record batches.
     ///
-    /// Streams `RecordBatch`es and writes them as Arrow IPC chunks as they arrive,
-    /// avoiding loading all results into memory at once. Chunks are flushed when
-    /// the configured `chunk_size` row threshold is reached.
+    /// Streams `RecordBatch`es and encodes them as Arrow IPC chunks as they arrive,
+    /// avoiding loading all results into memory at once. A chunk is flushed once it
+    /// reaches the configured `chunk_size` row threshold or `max_chunk_bytes` encoded
+    /// bytes, whichever comes first; a batch larger than a fraction of `max_chunk_bytes`
+    /// is split into row slices so that no chunk grows far past it, each slice keeping only
+    /// the dictionary values its rows use.
     ///
     /// Each chunk is written only while `driver` still drives the job, over a
     /// chunk a former driver may have left at its index.
@@ -411,17 +702,10 @@ impl JobStore {
         let schema: SchemaRef = stream.schema();
 
         let mut total_rows = 0usize;
-        let mut total_bytes = 0usize;
-        let mut chunk_indices = Vec::new();
-        // Cumulative starting row offset of each flushed chunk (rows in all prior chunks).
-        let mut chunk_row_offsets = Vec::new();
-
-        // Buffer for accumulating batches until we reach chunk_size
-        let mut current_chunk_batches: Vec<RecordBatch> = Vec::new();
-        let mut current_chunk_rows = 0usize;
-        let mut chunk_index = 0usize;
-        // Rows already committed to prior chunks; the starting offset of the next chunk.
-        let mut committed_rows = 0usize;
+        let mut progress = ChunkProgress::default();
+        // The chunk being encoded, until it reaches the row or byte threshold.
+        let mut current: Option<ChunkEncoder> = None;
+        let slice_bytes = (self.max_chunk_bytes / CHUNK_SLICE_DIVISOR).max(1);
 
         while let Some(batch_result) = stream.next().await {
             let batch = batch_result.map_err(|e| super::error::Error::StreamRead {
@@ -437,95 +721,67 @@ impl JobStore {
                 }
             })?;
 
-            current_chunk_batches.push(batch);
-            current_chunk_rows = current_chunk_rows.checked_add(batch_rows).ok_or_else(|| {
-                super::error::Error::IntegerOverflow {
-                    field: "chunk_row_count".to_string(),
-                    left_value: current_chunk_rows,
-                    right_value: batch_rows,
+            for piece in byte_bounded_slices(&batch, slice_bytes)? {
+                if current.is_none() {
+                    current = Some(ChunkEncoder::try_new(&piece.schema())?);
                 }
-            })?;
+                let Some(encoder) = current.as_mut() else {
+                    continue;
+                };
+                encoder.write(&piece)?;
 
-            // Flush chunk if we've reached the chunk size
-            if current_chunk_rows >= self.chunk_size {
-                let bytes = self
-                    .write_chunk(
-                        job_id,
-                        driver,
-                        chunk_index,
-                        &current_chunk_batches,
-                        ChunkBudget {
-                            written: total_bytes,
-                            maximum_size: state.maximum_size,
-                        },
-                    )
-                    .await?;
-                total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
-                    super::error::Error::IntegerOverflow {
-                        field: "total_byte_count".to_string(),
-                        left_value: total_bytes,
-                        right_value: bytes,
-                    }
-                })?;
-
-                on_written(u64::try_from(total_bytes).unwrap_or(u64::MAX));
-
-                chunk_indices.push(chunk_index);
-                chunk_row_offsets.push(committed_rows);
-                committed_rows =
-                    committed_rows
-                        .checked_add(current_chunk_rows)
-                        .ok_or_else(|| super::error::Error::IntegerOverflow {
-                            field: "chunk_row_offset".to_string(),
-                            left_value: committed_rows,
-                            right_value: current_chunk_rows,
-                        })?;
-                chunk_index = chunk_index.checked_add(1).ok_or_else(|| {
-                    super::error::Error::IntegerOverflow {
-                        field: "chunk_index".to_string(),
-                        left_value: chunk_index,
-                        right_value: 1,
-                    }
-                })?;
-                current_chunk_batches.clear();
-                current_chunk_rows = 0;
+                if encoder.rows >= self.chunk_size || encoder.encoded_len() >= self.max_chunk_bytes
+                {
+                    let Some(full) = current.take() else {
+                        continue;
+                    };
+                    self.flush_chunk(job_id, driver, full, &mut progress, state.maximum_size)
+                        .await?;
+                    on_written(u64::try_from(progress.total_bytes).unwrap_or(u64::MAX));
+                }
             }
         }
 
         // Flush remaining batches
-        if !current_chunk_batches.is_empty() {
-            let bytes = self
-                .write_chunk(
-                    job_id,
-                    driver,
-                    chunk_index,
-                    &current_chunk_batches,
-                    ChunkBudget {
-                        written: total_bytes,
-                        maximum_size: state.maximum_size,
-                    },
-                )
+        if let Some(rest) = current.take() {
+            self.flush_chunk(job_id, driver, rest, &mut progress, state.maximum_size)
                 .await?;
-            total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
-                super::error::Error::IntegerOverflow {
-                    field: "total_byte_count".to_string(),
-                    left_value: total_bytes,
-                    right_value: bytes,
-                }
-            })?;
-
-            chunk_indices.push(chunk_index);
-            chunk_row_offsets.push(committed_rows);
         }
 
         Ok(Self::build_job_result(
             &schema,
             total_rows,
-            total_bytes,
-            chunk_indices.len(),
-            chunk_indices,
-            chunk_row_offsets,
+            progress.total_bytes,
+            progress.chunk_indices.len(),
+            progress.chunk_indices,
+            progress.chunk_row_offsets,
         ))
+    }
+
+    /// Stores the chunk `encoder` holds at the next chunk index and records it in `progress`.
+    async fn flush_chunk(
+        &self,
+        job_id: &str,
+        driver: &JobDriver,
+        encoder: ChunkEncoder,
+        progress: &mut ChunkProgress,
+        maximum_size: Option<u64>,
+    ) -> Result<()> {
+        let rows = encoder.rows;
+        let buffer = encoder.finish()?;
+        let bytes = self
+            .write_chunk(
+                job_id,
+                driver,
+                progress.chunk_index,
+                buffer,
+                ChunkBudget {
+                    written: progress.total_bytes,
+                    maximum_size,
+                },
+            )
+            .await?;
+        progress.record(bytes, rows)
     }
 
     /// Builds a `JobResult` from the given schema and result statistics.
@@ -578,33 +834,15 @@ impl JobStore {
         }
     }
 
-    /// Writes a single chunk to the object store while `driver` drives the job.
+    /// Writes a single encoded chunk to the object store while `driver` drives the job.
     async fn write_chunk(
         &self,
         job_id: &str,
         driver: &JobDriver,
         chunk_index: usize,
-        batches: &[RecordBatch],
+        buffer: Vec<u8>,
         budget: ChunkBudget,
     ) -> Result<usize> {
-        if batches.is_empty() {
-            return Ok(0);
-        }
-
-        let schema = batches[0].schema();
-        let mut buffer = Vec::new();
-
-        {
-            let mut writer =
-                StreamWriter::try_new(&mut buffer, &schema).context(SerializeChunkSnafu)?;
-
-            for batch in batches {
-                writer.write(batch).context(SerializeChunkSnafu)?;
-            }
-
-            writer.finish().context(SerializeChunkSnafu)?;
-        }
-
         let path = self.chunk_path(job_id, chunk_index);
         let bytes_len = buffer.len();
 
@@ -788,6 +1026,19 @@ impl JobStore {
     ///
     /// Returns an error if any job state file fails to be read or deserialized.
     pub async fn list_jobs(&self, status_filter: Option<JobStatus>) -> Result<Vec<JobState>> {
+        self.list_jobs_selecting(status_filter, Some).await
+    }
+
+    /// Lists the unexpired jobs, optionally filtered by status, keeping what `select` returns
+    /// for each as it is read, newest first. Only the job being read is held whole, so a
+    /// `select` that drops or shrinks jobs bounds the memory of the listing.
+    ///
+    /// Returns an error if any job state file fails to be read or deserialized.
+    pub(crate) async fn list_jobs_selecting(
+        &self,
+        status_filter: Option<JobStatus>,
+        mut select: impl FnMut(JobState) -> Option<JobState> + Send,
+    ) -> Result<Vec<JobState>> {
         let jobs_prefix = self.jobs_prefix();
         let mut stream = self.store.list(Some(&jobs_prefix));
         let mut jobs = Vec::new();
@@ -821,13 +1072,98 @@ impl JobStore {
                 continue;
             }
 
-            jobs.push(state);
+            if let Some(state) = select(state) {
+                jobs.push(state);
+            }
         }
 
         // Sort by created_at descending (newest first)
         jobs.sort_by_key(|b| std::cmp::Reverse(b.created_at_ms));
 
         Ok(jobs)
+    }
+
+    /// Lists the unexpired jobs owned by one of `owners`, optionally filtered by status, newest
+    /// first, keeping what `select` returns for each as it is read, and at most `limit` of them.
+    ///
+    /// The owner index avoids reading other owners' job state when it is
+    /// available. Unindexed state is still considered, including when an older
+    /// scheduler is writing jobs during an upgrade.
+    ///
+    /// Returns an error if job metadata cannot be listed or state cannot be read.
+    pub(crate) async fn list_owned_jobs(
+        &self,
+        owners: &[&str],
+        status_filter: Option<JobStatus>,
+        limit: Option<usize>,
+        mut select: impl FnMut(JobState) -> Option<JobState> + Send,
+    ) -> Result<Vec<JobState>> {
+        let prefixes: Vec<Path> = owners
+            .iter()
+            .map(|owner| self.owner_index_prefix(owner))
+            .collect();
+        // A job written after this index scan remains visible through its state.
+        let indexed = self.owner_index_entries().await?;
+        let jobs_prefix = self.jobs_prefix();
+        let mut stream = self.store.list(Some(&jobs_prefix));
+        let mut job_ids = Vec::new();
+        while let Some(entry) = stream.next().await {
+            let meta = entry.context(ObjectStoreListSnafu)?;
+            let Some(job_id) = meta
+                .location
+                .filename()
+                .and_then(|name| name.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if indexed
+                .get(job_id)
+                .is_none_or(|(path, _)| prefixes.iter().any(|prefix| path.prefix_matches(prefix)))
+            {
+                job_ids.push(job_id.to_string());
+            }
+        }
+        let limit = limit.unwrap_or(usize::MAX);
+        let mut jobs = BTreeMap::new();
+        for job_id in job_ids {
+            let state = match self.get_job_ignoring_expiry(&job_id).await {
+                Ok(state) => state,
+                // An entry whose job was deleted, or whose submission failed.
+                Err(super::error::Error::JobNotFound { .. }) => continue,
+                Err(e) => return Err(e),
+            };
+            if !owners.iter().any(|owner| *owner == state.owner_scope())
+                || status_filter.is_some_and(|filter| state.status != filter)
+                || state.is_expired()
+            {
+                continue;
+            }
+            if let Some(state) = select(state) {
+                jobs.insert((state.created_at_ms, job_id), state);
+                if jobs.len() > limit {
+                    jobs.pop_first();
+                }
+            }
+        }
+
+        Ok(jobs.into_values().rev().collect())
+    }
+
+    /// The owner index entries under this store's base prefix, by job id, with when each was
+    /// written (milliseconds since the Unix epoch).
+    async fn owner_index_entries(&self) -> Result<HashMap<String, (Path, u64)>> {
+        let root = join_path(&self.base_prefix, OWNER_INDEX_DIR);
+        let mut stream = self.store.list(Some(&root));
+        let mut entries = HashMap::new();
+        while let Some(entry) = stream.next().await {
+            let meta = entry.context(ObjectStoreListSnafu)?;
+            let Some(job_id) = meta.location.filename().map(str::to_string) else {
+                continue;
+            };
+            let written_ms = u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0);
+            entries.insert(job_id, (meta.location, written_ms));
+        }
+        Ok(entries)
     }
 
     /// Deletes, with their result chunks, the jobs whose results expired and the
@@ -840,6 +1176,17 @@ impl JobStore {
     /// Returns the count of successfully deleted jobs.
     pub async fn cleanup_expired_jobs(&self) -> Result<usize> {
         let now_ms = now_ms_or_zero();
+        // Listed before the jobs, so an entry written after this listing is never taken for an
+        // entry without a job.
+        let mut index_entries = match self.owner_index_entries().await {
+            Ok(entries) => Some(entries),
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to list the async query owner index during cleanup: {e}. Index entries are repaired on a later cleanup pass."
+                );
+                None
+            }
+        };
         let jobs_prefix = self.jobs_prefix();
         let mut stream = self.store.list(Some(&jobs_prefix));
         let mut deleted_count = 0usize;
@@ -864,6 +1211,15 @@ impl JobStore {
             {
                 continue;
             }
+
+            // A listed job keeps its index entry; whether the entry is missing is checked
+            // once its owner is read.
+            let indexed = match (&mut index_entries, meta.location.filename()) {
+                (Some(entries), Some(file)) => file
+                    .strip_suffix(".json")
+                    .is_some_and(|job_id| entries.remove(job_id).is_some()),
+                _ => true,
+            };
 
             let result = match self.store.get(&meta.location).await {
                 Ok(r) => r,
@@ -906,6 +1262,8 @@ impl JobStore {
             if state.is_reclaimable(now_ms, self.result_ttl) {
                 match self.delete_job(&state.job_id).await {
                     Ok(objects) => {
+                        self.delete_owner_index_entry(state.owner_scope(), &state.job_id)
+                            .await;
                         // Saturate at MAX on overflow - cleanup count is informational only
                         deleted_count = deleted_count.saturating_add(1);
                         deleted_objects = deleted_objects.saturating_add(objects);
@@ -916,6 +1274,34 @@ impl JobStore {
                             job_id = state.job_id
                         );
                     }
+                }
+            } else if !indexed {
+                // A job written by a release without the owner index: index it so its owner's
+                // listing shows it.
+                if let Err(e) = self
+                    .write_owner_index_entry(state.owner_scope(), &state.job_id)
+                    .await
+                {
+                    tracing::debug!(
+                        job_id = %state.job_id,
+                        "Failed to index an async query by its owner during cleanup: {e}"
+                    );
+                }
+            }
+        }
+
+        // Entries left belong to no listed job: their job was deleted, or its submission failed
+        // after writing the entry. Only entries old enough that their job cannot still be being
+        // written are deleted.
+        if let Some(entries) = index_entries {
+            for (job_id, (path, written_ms)) in entries {
+                if now_ms.saturating_sub(written_ms) < ORPHAN_INDEX_ENTRY_AGE_MS {
+                    continue;
+                }
+                if let Err(ObjectStoreError::NotFound { .. }) =
+                    self.store.head(&self.job_state_path(&job_id)).await
+                {
+                    self.delete_index_object(&path, &job_id).await;
                 }
             }
         }
@@ -943,6 +1329,20 @@ impl JobStore {
 
     fn jobs_prefix(&self) -> Path {
         join_path(&self.base_prefix, "jobs")
+    }
+
+    fn owner_index_prefix(&self, owner: &str) -> Path {
+        join_path(
+            &self.base_prefix,
+            &format!("{OWNER_INDEX_DIR}/{}", owner_index_key(owner)),
+        )
+    }
+
+    fn owner_index_path(&self, owner: &str, job_id: &str) -> Path {
+        join_path(
+            &self.base_prefix,
+            &format!("{OWNER_INDEX_DIR}/{}/{job_id}", owner_index_key(owner)),
+        )
     }
 
     fn job_state_path(&self, job_id: &str) -> Path {
@@ -1633,6 +2033,141 @@ mod tests {
             .expect("a second delete is not an error");
     }
 
+    /// A caller's listing reads only the jobs in its owner index: another owner's job is not
+    /// read, even when it cannot be, and reading stops at the limit, newest first.
+    #[tokio::test]
+    async fn listing_reads_only_the_callers_jobs_up_to_the_limit() {
+        let store = Arc::new(InMemory::new());
+        let job_store = JobStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test", "node-1");
+        let owner = test_owner();
+        for job_id in ["J1", "J2", "J3"] {
+            job_store
+                .create_job_with_id(
+                    job_id.to_string(),
+                    make_request("SELECT 1"),
+                    false,
+                    owner.clone(),
+                    None,
+                )
+                .await
+                .expect("to create job");
+        }
+        job_store
+            .create_job_with_id(
+                "J9".to_string(),
+                make_request("SELECT 2"),
+                false,
+                "apikey:fedcba9876543210".to_string(),
+                None,
+            )
+            .await
+            .expect("to create job");
+        store
+            .put(
+                &job_store.job_state_path("J9"),
+                b"not a job".to_vec().into(),
+            )
+            .await
+            .expect("to overwrite the other owner's job");
+        assert!(
+            job_store.list_jobs(None).await.is_err(),
+            "a listing of every job reads the other owner's job"
+        );
+
+        let ids = |jobs: Vec<JobState>| -> Vec<String> {
+            jobs.into_iter().map(|job| job.job_id).collect()
+        };
+        let owners = [owner.as_str()];
+        assert_eq!(
+            ids(job_store
+                .list_owned_jobs(&owners, None, Some(2), Some)
+                .await
+                .expect("the caller's listing reads only its own jobs")),
+            vec!["J3", "J2"]
+        );
+        assert_eq!(
+            ids(job_store
+                .list_owned_jobs(&owners, None, None, Some)
+                .await
+                .expect("listed")),
+            vec!["J3", "J2", "J1"]
+        );
+        assert_eq!(
+            ids(job_store
+                .list_owned_jobs(&owners, Some(JobStatus::Running), None, Some)
+                .await
+                .expect("listed")),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Jobs written by an older release are visible before cleanup backfills the index.
+    /// Deleting a job removes its index entry.
+    #[tokio::test]
+    async fn cleanup_indexes_unindexed_jobs_and_deletes_the_entries_of_deleted_ones() {
+        let store = Arc::new(InMemory::new());
+        let job_store = JobStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test", "node-1");
+        let owner = test_owner();
+        let owners = [owner.as_str()];
+        let job_id = job_store
+            .create_job(make_request("SELECT 1"), false, owner.clone())
+            .await
+            .expect("to create job")
+            .job_id;
+        store
+            .delete(&job_store.owner_index_path(&owner, &job_id))
+            .await
+            .expect("to drop the index entry");
+        let listed: Vec<String> = job_store
+            .list_owned_jobs(&owners, None, None, Some)
+            .await
+            .expect("listed before backfill")
+            .into_iter()
+            .map(|job| job.job_id)
+            .collect();
+        assert_eq!(listed, vec![job_id.clone()]);
+
+        assert_eq!(
+            job_store
+                .cleanup_expired_jobs()
+                .await
+                .expect("cleanup succeeds"),
+            0
+        );
+        let listed: Vec<String> = job_store
+            .list_owned_jobs(&owners, None, None, Some)
+            .await
+            .expect("listed")
+            .into_iter()
+            .map(|job| job.job_id)
+            .collect();
+        assert_eq!(listed, vec![job_id.clone()]);
+
+        let reclaimable =
+            finished_job(&job_store, JobStatus::Failed, Duration::from_hours(13)).await;
+        assert_eq!(
+            job_store
+                .cleanup_expired_jobs()
+                .await
+                .expect("cleanup succeeds"),
+            1
+        );
+        let remaining = stored_paths(&store).await;
+        assert!(
+            remaining
+                .iter()
+                .all(|path| !path.contains(reclaimable.as_str())),
+            "the deleted job's index entry is gone: {remaining:?}"
+        );
+        assert!(
+            remaining.contains(&format!(
+                "test/{OWNER_INDEX_DIR}/{}/{job_id}",
+                owner_index_key(&owner)
+            )),
+            "the live job keeps its entry: {remaining:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_cancel_job() {
         let store = Arc::new(InMemory::new());
@@ -1920,6 +2455,300 @@ mod tests {
             // True cumulative offsets are 0, 3, 6 — NOT the 0, 2, 4 that the old
             // `chunk_index * chunk_size` formula would have produced.
             assert_eq!(result.chunk_row_offsets, vec![0, 3, 6]);
+        }
+
+        #[tokio::test]
+        async fn a_batch_larger_than_the_chunk_byte_limit_is_split_across_chunks() {
+            // One 100,000-row Int32 batch is about 400,000 bytes. With a 64 KiB chunk limit and
+            // no effective row threshold, it must be stored as several chunks, each at most
+            // about one 16 KiB slice past the limit, holding every row once and in order.
+            const MAX_CHUNK: usize = 64 << 10;
+            const ROWS: i32 = 100_000;
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let job_store = JobStore::new(Arc::clone(&store), "test", "node-1")
+                .with_chunk_size(usize::MAX)
+                .with_max_chunk_bytes(MAX_CHUNK);
+
+            let state = job_store
+                .create_job(make_request("SELECT * FROM test"), false, test_owner())
+                .await
+                .expect("to create job");
+
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from_iter_values(0..ROWS))],
+            )
+            .expect("to create batch");
+            let stream = create_test_stream(Arc::clone(&schema), vec![batch]);
+
+            let result = job_store
+                .write_result_chunks_from_stream(
+                    &state.job_id,
+                    &start(&job_store, &state.job_id).await,
+                    stream,
+                    &|_| {},
+                )
+                .await
+                .expect("to write stream");
+
+            let chunks = result.manifest.total_chunk_count;
+            assert!(chunks > 1, "expected several chunks, got {chunks}");
+            assert_eq!(result.manifest.total_row_count, 100_000);
+            assert_eq!(result.chunk_indices, (0..chunks).collect::<Vec<_>>());
+
+            let mut values = Vec::new();
+            let mut stored_bytes = 0;
+            for i in 0..chunks {
+                let stored = store
+                    .get(&job_store.chunk_path(&state.job_id, i))
+                    .await
+                    .expect("to get chunk")
+                    .bytes()
+                    .await
+                    .expect("to read chunk")
+                    .len();
+                stored_bytes += stored;
+                assert!(
+                    stored <= MAX_CHUNK + MAX_CHUNK / CHUNK_SLICE_DIVISOR + 1024,
+                    "chunk {i} holds {stored} bytes"
+                );
+                assert_eq!(result.chunk_row_offsets[i], values.len());
+                for batch in job_store
+                    .read_chunk(&state.job_id, i)
+                    .await
+                    .expect("to read chunk")
+                {
+                    let ids = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .expect("an Int32 column");
+                    values.extend(ids.values().iter().copied());
+                }
+            }
+            assert_eq!(values, (0..ROWS).collect::<Vec<_>>());
+            assert_eq!(result.manifest.total_byte_count, stored_bytes);
+        }
+
+        /// Writes `batch` as a job's whole result in chunks of at most about `max_chunk` bytes,
+        /// and returns the result, the size of each stored chunk, and the batches read back in
+        /// order.
+        async fn store_with_chunk_limit(
+            batch: RecordBatch,
+            max_chunk: usize,
+        ) -> (JobResult, Vec<usize>, Vec<RecordBatch>) {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let job_store = JobStore::new(Arc::clone(&store), "test", "node-1")
+                .with_chunk_size(usize::MAX)
+                .with_max_chunk_bytes(max_chunk);
+            let state = job_store
+                .create_job(make_request("SELECT * FROM test"), false, test_owner())
+                .await
+                .expect("to create job");
+            let stream = create_test_stream(batch.schema(), vec![batch]);
+            let result = job_store
+                .write_result_chunks_from_stream(
+                    &state.job_id,
+                    &start(&job_store, &state.job_id).await,
+                    stream,
+                    &|_| {},
+                )
+                .await
+                .expect("to write stream");
+
+            let mut sizes = Vec::new();
+            let mut batches = Vec::new();
+            for i in 0..result.manifest.total_chunk_count {
+                assert_eq!(
+                    result.chunk_row_offsets[i],
+                    batches.iter().map(RecordBatch::num_rows).sum::<usize>()
+                );
+                sizes.push(
+                    store
+                        .get(&job_store.chunk_path(&state.job_id, i))
+                        .await
+                        .expect("to get chunk")
+                        .bytes()
+                        .await
+                        .expect("to read chunk")
+                        .len(),
+                );
+                batches.extend(
+                    job_store
+                        .read_chunk(&state.job_id, i)
+                        .await
+                        .expect("to read chunk"),
+                );
+            }
+            assert_eq!(
+                result.manifest.total_byte_count,
+                sizes.iter().sum::<usize>()
+            );
+            (result, sizes, batches)
+        }
+
+        /// The bytes of `batches` encoded as one Arrow IPC stream, as the result of a query
+        /// would be stored in a single chunk.
+        fn ipc_len(schema: &SchemaRef, batches: &[RecordBatch]) -> usize {
+            let mut writer =
+                StreamWriter::try_new(Vec::new(), schema).expect("to start an IPC stream");
+            for batch in batches {
+                writer.write(batch).expect("to encode a batch");
+            }
+            writer.into_inner().expect("to end the IPC stream").len()
+        }
+
+        /// The strings of a `Utf8` or dictionary-of-`Utf8` column, in row order.
+        fn strings_of(column: &ArrayRef) -> Vec<String> {
+            arrow::compute::cast(column, &DataType::Utf8)
+                .expect("to cast to Utf8")
+                .as_string::<i32>()
+                .iter()
+                .map(|value| value.expect("no nulls").to_string())
+                .collect()
+        }
+
+        /// 2,048 distinct strings of 200 bytes each: about 400 KB.
+        fn wide_strings() -> Vec<String> {
+            (0..2048).map(|i| format!("{i:0>200}")).collect()
+        }
+
+        #[tokio::test]
+        async fn a_dictionary_larger_than_the_chunk_byte_limit_is_not_stored_in_every_chunk() {
+            // Every row is its own value of a dictionary of about 400 KB, far above a 64 KiB
+            // chunk limit. Each chunk is its own IPC stream, so a chunk that kept the whole
+            // dictionary would store all 400 KB again. Each chunk must hold only its own rows'
+            // values: the chunks together hold about what the same rows hold as plain strings
+            // stored as one stream, and each chunk stays within about one 16 KiB slice of the
+            // limit.
+            use arrow::array::{DictionaryArray, StringArray};
+            use arrow::datatypes::Int32Type;
+
+            const MAX_CHUNK: usize = 64 << 10;
+            let strings = wide_strings();
+
+            let plain_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+            let plain = RecordBatch::try_new(
+                Arc::clone(&plain_schema),
+                vec![Arc::new(StringArray::from_iter_values(&strings))],
+            )
+            .expect("to create batch");
+            let plain_bytes = ipc_len(&plain_schema, &[plain]);
+
+            let dictionary: DictionaryArray<Int32Type> =
+                strings.iter().map(String::as_str).collect();
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "s",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            )]));
+            let batch =
+                RecordBatch::try_new(schema, vec![Arc::new(dictionary)]).expect("to create batch");
+
+            let (result, sizes, batches) = store_with_chunk_limit(batch, MAX_CHUNK).await;
+
+            assert!(sizes.len() > 1, "expected several chunks, got {sizes:?}");
+            assert_eq!(result.manifest.total_row_count, strings.len());
+            for (i, size) in sizes.iter().enumerate() {
+                assert!(
+                    *size <= MAX_CHUNK + MAX_CHUNK / CHUNK_SLICE_DIVISOR + 4096,
+                    "chunk {i} holds {size} bytes"
+                );
+            }
+            let stored = result.manifest.total_byte_count;
+            assert!(
+                stored <= plain_bytes + plain_bytes / 4,
+                "stored {stored} bytes for rows that hold {plain_bytes} bytes as plain strings"
+            );
+            let read: Vec<String> = batches
+                .iter()
+                .flat_map(|batch| strings_of(batch.column(0)))
+                .collect();
+            assert_eq!(read, strings);
+        }
+
+        #[tokio::test]
+        async fn a_batch_with_a_nested_dictionary_is_not_split() {
+            // A dictionary inside a struct cannot be cut down to a slice's values, so splitting
+            // the batch would store the whole 400 KB dictionary once per chunk. The batch must be
+            // stored whole: no more bytes than it encodes to as one stream.
+            use arrow::array::{DictionaryArray, StructArray};
+            use arrow::datatypes::Int32Type;
+
+            const MAX_CHUNK: usize = 64 << 10;
+            let strings = wide_strings();
+            let dictionary: DictionaryArray<Int32Type> =
+                strings.iter().map(String::as_str).collect();
+            let inner = Arc::new(Field::new(
+                "s",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ));
+            let row = StructArray::from(vec![(inner, Arc::new(dictionary) as ArrayRef)]);
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "row",
+                row.data_type().clone(),
+                false,
+            )]));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(row)])
+                .expect("to create batch");
+            let whole_bytes = ipc_len(&schema, std::slice::from_ref(&batch));
+
+            let (result, _, batches) = store_with_chunk_limit(batch, MAX_CHUNK).await;
+
+            assert_eq!(result.manifest.total_row_count, strings.len());
+            let stored = result.manifest.total_byte_count;
+            assert!(
+                stored <= whole_bytes + whole_bytes / 4,
+                "stored {stored} bytes for a batch that encodes to {whole_bytes} bytes"
+            );
+            let read: Vec<String> = batches
+                .iter()
+                .flat_map(|batch| strings_of(batch.column(0).as_struct().column(0)))
+                .collect();
+            assert_eq!(read, strings);
+        }
+
+        #[tokio::test]
+        async fn a_batch_sliced_from_larger_buffers_is_split_by_its_own_rows() {
+            // A batch of 2,000 rows of 100 bytes (about 200 KB) that is a slice of 50,000 rows
+            // (about 5 MB), as the output of a limit can be. It must be split by the bytes its
+            // own rows hold, not by the buffers it shares: split by the shared 5 MB it would be
+            // written as hundreds of few-row IPC messages, whose framing would outweigh the data.
+            use arrow::array::StringArray;
+
+            const MAX_CHUNK: usize = 64 << 10;
+            let all: Vec<String> = (0..50_000).map(|i| format!("{i:0>100}")).collect();
+            let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringArray::from_iter_values(&all))],
+            )
+            .expect("to create batch")
+            .slice(0, 2000);
+            let own_bytes = ipc_len(&schema, std::slice::from_ref(&batch));
+
+            let (result, sizes, batches) = store_with_chunk_limit(batch, MAX_CHUNK).await;
+
+            assert!(sizes.len() > 1, "expected several chunks, got {sizes:?}");
+            assert_eq!(result.manifest.total_row_count, 2000);
+            for (i, size) in sizes.iter().enumerate() {
+                assert!(
+                    *size <= MAX_CHUNK + MAX_CHUNK / CHUNK_SLICE_DIVISOR + 4096,
+                    "chunk {i} holds {size} bytes"
+                );
+            }
+            let stored = result.manifest.total_byte_count;
+            assert!(
+                stored <= own_bytes + own_bytes / 4,
+                "stored {stored} bytes for rows that encode to {own_bytes} bytes"
+            );
+            let read: Vec<String> = batches
+                .iter()
+                .flat_map(|batch| strings_of(batch.column(0)))
+                .collect();
+            assert_eq!(read, all[..2000]);
         }
 
         #[tokio::test]

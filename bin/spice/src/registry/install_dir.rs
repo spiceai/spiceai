@@ -23,12 +23,22 @@ limitations under the License.
 //! to: swapping it, or any directory above it, for a symbolic link afterwards
 //! cannot send a write anywhere else. Elsewhere the same operations go through
 //! paths, after checking each one for a link.
+//!
+//! A local Spicepod is read the same way: each file and directory in it is
+//! opened relative to the directory above it without following a link, so a
+//! link in the Spicepod never copies something from outside it.
+//!
+//! Registry packages and local Spicepods are both staged and moved into
+//! `spicepods` through the functions here, and `spice dataset configure`
+//! writes `datasets/<name>/dataset.yaml` through [`InstallDir`] for the same
+//! reason: the project may be a checkout someone else controls.
 
+use super::{Error, Result};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// What is at a name inside an [`InstallDir`].
-pub(super) enum Entry {
+pub(crate) enum Entry {
     Missing,
     /// A symbolic link, which is never followed.
     Link,
@@ -37,8 +47,19 @@ pub(super) enum Entry {
     Other,
 }
 
-/// A directory that installation writes into.
-pub(super) struct InstallDir {
+/// What [`InstallDir::open_regular_file`] found at a name.
+pub(super) enum OpenedFile {
+    Regular(std::fs::File),
+    /// A symbolic link, which is never followed.
+    Link,
+    /// A named pipe, device, socket, or anything else that is not a regular
+    /// file. It is never read.
+    NotRegular,
+}
+
+/// A directory that installation writes into, or a local Spicepod that is
+/// read from.
+pub(crate) struct InstallDir {
     /// The path the directory was reached by, for messages only. On Unix it
     /// may no longer name this directory; the descriptor is what is used.
     path: PathBuf,
@@ -50,7 +71,7 @@ impl InstallDir {
     /// Open the project directory, `path`. A link in `path` is followed: the
     /// project is where the user chose to run, and everything beneath it is
     /// reached from it without following links.
-    pub(super) fn open(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
             use rustix::fs::{Mode, OFlags};
@@ -81,7 +102,7 @@ impl InstallDir {
     }
 
     /// The path of `name` inside this directory, for messages.
-    pub(super) fn child_path(&self, name: &OsStr) -> PathBuf {
+    pub(crate) fn child_path(&self, name: &OsStr) -> PathBuf {
         self.path.join(name)
     }
 
@@ -95,7 +116,7 @@ impl InstallDir {
 
     /// What is at `name`, opening it when it is a directory. A link is
     /// reported, not followed.
-    pub(super) fn entry(&self, name: &OsStr) -> std::io::Result<Entry> {
+    pub(crate) fn entry(&self, name: &OsStr) -> std::io::Result<Entry> {
         #[cfg(unix)]
         {
             use rustix::fs::{Mode, OFlags};
@@ -144,9 +165,77 @@ impl InstallDir {
         }
     }
 
+    /// Open the file `name` here for reading, only when it is a regular file.
+    /// A link is reported, not followed, and a named pipe, device or socket is
+    /// reported without being read: opening one can block, or read without end.
+    pub(super) fn open_regular_file(&self, name: &OsStr) -> std::io::Result<OpenedFile> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+            use rustix::io::Errno;
+            // Look before opening, so nothing but a regular file is ever opened.
+            let stat = rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::RegularFile => {}
+                FileType::Symlink => return Ok(OpenedFile::Link),
+                _ => return Ok(OpenedFile::NotRegular),
+            }
+            // The entry can be swapped between the look and the open: the open
+            // still refuses a link, and does not wait on a named pipe, and the
+            // opened file is checked again.
+            let fd = match rustix::fs::openat(
+                &self.fd,
+                name,
+                OFlags::RDONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::NOCTTY
+                    | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(Errno::LOOP) => return Ok(OpenedFile::Link),
+                Err(error) => return Err(error.into()),
+            };
+            if FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) != FileType::RegularFile {
+                return Ok(OpenedFile::NotRegular);
+            }
+            Ok(OpenedFile::Regular(std::fs::File::from(fd)))
+        }
+        #[cfg(not(unix))]
+        {
+            let path = self.child_path(name);
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                return Ok(OpenedFile::Link);
+            }
+            if !metadata.is_file() {
+                return Ok(OpenedFile::NotRegular);
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                // `FILE_FLAG_OPEN_REPARSE_POINT`: open a link swapped in since
+                // the look as the link itself, so it is refused below.
+                options.custom_flags(0x0020_0000);
+            }
+            let file = options.open(&path)?;
+            let file_type = file.metadata()?.file_type();
+            if file_type.is_symlink() {
+                Ok(OpenedFile::Link)
+            } else if file_type.is_file() {
+                Ok(OpenedFile::Regular(file))
+            } else {
+                Ok(OpenedFile::NotRegular)
+            }
+        }
+    }
+
     /// Create the directory `name`, readable only by its owner when `private`.
     /// Returns `false` when something is already at `name`.
-    pub(super) fn create_dir(&self, name: &OsStr, private: bool) -> std::io::Result<bool> {
+    pub(crate) fn create_dir(&self, name: &OsStr, private: bool) -> std::io::Result<bool> {
         #[cfg(unix)]
         {
             let mode = if private {
@@ -194,9 +283,59 @@ impl InstallDir {
         }
     }
 
+    /// Create the new file `name` for writing, readable and writable only by its
+    /// owner. Fails when anything, a link included, is already at `name`.
+    pub(crate) fn create_new_private_file(&self, name: &OsStr) -> std::io::Result<std::fs::File> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            let fd = rustix::fs::openat(
+                &self.fd,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?;
+            Ok(std::fs::File::from(fd))
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.child_path(name))
+        }
+    }
+
+    /// Make this directory accessible only by its owner. The change is made
+    /// through the descriptor, so it applies to this directory wherever its
+    /// path now leads.
+    #[cfg(unix)]
+    pub(crate) fn set_owner_only(&self) -> std::io::Result<()> {
+        rustix::fs::fchmod(&self.fd, rustix::fs::Mode::RWXU).map_err(Into::into)
+    }
+
+    /// Remove the file `name` here. A link is removed, never followed, and a
+    /// missing entry is not an error.
+    pub(crate) fn remove_file(&self, name: &OsStr) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            match rustix::fs::unlinkat(&self.fd, name, rustix::fs::AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::remove_file(self.child_path(name)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            }
+        }
+    }
+
     /// Move the entry `name` here to `to_name` in `to`. An entry already at
     /// `to_name` is replaced, and a link there is replaced, not followed.
-    pub(super) fn rename(
+    pub(crate) fn rename(
         &self,
         name: &OsStr,
         to: &InstallDir,
@@ -322,5 +461,344 @@ impl InstallDir {
             }
             Ok(names)
         }
+    }
+}
+
+/// The error for an install path that is a symbolic link, naming it relative
+/// to the project directory.
+pub(super) fn linked_install_path(
+    pod: &str,
+    origin: &str,
+    pods: &InstallDir,
+    path: &Path,
+) -> Error {
+    let project = pods.path().parent().unwrap_or(pods.path());
+    Error::LinkedInstallPath {
+        pod: pod.to_string(),
+        origin: origin.to_string(),
+        path: path
+            .strip_prefix(project)
+            .unwrap_or(path)
+            .display()
+            .to_string(),
+    }
+}
+
+/// Open `pods_dir`, creating it when it is missing. It is reached from the
+/// project directory without following a link: one at `spicepods` would put
+/// every package wherever it points.
+pub(super) fn open_pods_dir(pods_dir: &Path, pod: &str, origin: &str) -> Result<InstallDir> {
+    let io_error = |source| Error::Io {
+        operation: "create directory",
+        path: pods_dir.display().to_string(),
+        source,
+    };
+    let (Some(project), Some(name)) = (pods_dir.parent(), pods_dir.file_name()) else {
+        return Err(io_error(std::io::Error::from(
+            std::io::ErrorKind::InvalidInput,
+        )));
+    };
+    std::fs::create_dir_all(project).map_err(io_error)?;
+    let project = InstallDir::open(project).map_err(io_error)?;
+    child_dir(&project, name, false).map_err(|failure| match failure {
+        ChildDirFailure::Link => Error::LinkedInstallPath {
+            pod: pod.to_string(),
+            origin: origin.to_string(),
+            path: Path::new(name).display().to_string(),
+        },
+        ChildDirFailure::Io(source) => io_error(source),
+    })
+}
+
+/// Why [`child_dir`] could not open a directory.
+pub(crate) enum ChildDirFailure {
+    /// The name is a symbolic link.
+    Link,
+    Io(std::io::Error),
+}
+
+/// Open the directory `name` in `parent`, creating it when it is missing.
+pub(crate) fn child_dir(
+    parent: &InstallDir,
+    name: &std::ffi::OsStr,
+    private: bool,
+) -> std::result::Result<InstallDir, ChildDirFailure> {
+    // A second look covers a directory created by someone else between the
+    // first look and the create.
+    for _ in 0..2 {
+        match parent.entry(name).map_err(ChildDirFailure::Io)? {
+            Entry::Directory(dir) => return Ok(dir),
+            Entry::Link => return Err(ChildDirFailure::Link),
+            Entry::Other => {
+                return Err(ChildDirFailure::Io(std::io::Error::from(
+                    std::io::ErrorKind::NotADirectory,
+                )));
+            }
+            Entry::Missing => {
+                parent
+                    .create_dir(name, private)
+                    .map_err(ChildDirFailure::Io)?;
+            }
+        }
+    }
+    Err(ChildDirFailure::Io(std::io::Error::from(
+        std::io::ErrorKind::NotFound,
+    )))
+}
+
+/// The normal components of `path`, or `None` when it has any other kind
+/// (`..`, a root, a prefix).
+pub(super) fn normal_components(path: &Path) -> Option<Vec<&std::ffi::OsStr>> {
+    path.components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir))
+        .map(|component| match component {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A directory inside `pods_dir` that a package is extracted into, removed
+/// when dropped unless it was moved into place.
+pub(super) struct Staging {
+    /// The directory it was created in, which its entry is removed from.
+    pods: InstallDir,
+    pub(super) dir: InstallDir,
+    pub(super) name: std::ffi::OsString,
+    moved: bool,
+}
+
+impl Staging {
+    /// Create a new owner-only directory in `pods`.
+    pub(super) fn create(pods: &InstallDir) -> Result<Self> {
+        let mut last_error = None;
+        for _ in 0..8 {
+            let name =
+                std::ffi::OsString::from(format!(".spice-add-{}", uuid::Uuid::new_v4().simple()));
+            match pods.create_dir(&name, true) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(source) => {
+                    last_error = Some(source);
+                    continue;
+                }
+            }
+            let parent = pods.try_clone().map_err(|source| Error::Io {
+                operation: "create directory",
+                path: pods.child_path(&name).display().to_string(),
+                source,
+            })?;
+            return match pods.entry(&name) {
+                Ok(Entry::Directory(dir)) => Ok(Self {
+                    pods: parent,
+                    dir,
+                    name,
+                    moved: false,
+                }),
+                Ok(_) => Err(Error::Io {
+                    operation: "create directory",
+                    path: pods.child_path(&name).display().to_string(),
+                    source: std::io::Error::from(std::io::ErrorKind::NotADirectory),
+                }),
+                Err(source) => Err(Error::Io {
+                    operation: "create directory",
+                    path: pods.child_path(&name).display().to_string(),
+                    source,
+                }),
+            };
+        }
+        Err(Error::Io {
+            operation: "create directory",
+            path: pods.path().display().to_string(),
+            source: last_error
+                .unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+        })
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.moved {
+            // Its contents are removed through its own descriptor, and its
+            // entry in the directory it was created in only while that entry is
+            // still this directory. A `spicepods` swapped for a link, or another
+            // directory renamed to the staging name, is never removed instead.
+            if self.dir.clear().is_ok() {
+                let _ = self.pods.remove_empty_dir_if_same(&self.name, &self.dir);
+            }
+        }
+    }
+}
+
+/// Move a fully extracted Spicepod to `pod_path` inside `pods`, returning
+/// where it was installed.
+///
+/// A first install renames the whole directory into place. Re-installing over
+/// an existing directory keeps today's behavior of writing the package's files
+/// over it, now only after the package has been extracted in full.
+///
+/// Nothing is written through a symbolic link. Every directory from `pods` to
+/// the install, and every directory inside an existing install that the
+/// package writes into, is opened without following a link, and each file is
+/// moved relative to the directory it was opened as. All of them are checked
+/// before anything is moved, so a link already there installs nothing; one
+/// swapped in while the package is being moved fails the install at that
+/// directory, and nothing is written through it.
+pub(super) fn promote(
+    mut staged: Staging,
+    pods: &InstallDir,
+    pod_path: &str,
+    pod: &str,
+    origin: &str,
+) -> Result<PathBuf> {
+    let dest_path = pods.path().join(pod_path);
+    let invalid = || Error::Io {
+        operation: "install",
+        path: dest_path.display().to_string(),
+        source: std::io::Error::from(std::io::ErrorKind::InvalidInput),
+    };
+    let components = normal_components(Path::new(pod_path)).ok_or_else(invalid)?;
+    let (leaf, parents) = components.split_last().ok_or_else(invalid)?;
+
+    let mut parent = pods.try_clone().map_err(|e| Error::Io {
+        operation: "create directory",
+        path: pods.path().display().to_string(),
+        source: e,
+    })?;
+    for name in parents {
+        parent = child_dir(&parent, name, false).map_err(|failure| match failure {
+            ChildDirFailure::Link => {
+                linked_install_path(pod, origin, pods, &parent.child_path(name))
+            }
+            ChildDirFailure::Io(source) => Error::Io {
+                operation: "create directory",
+                path: parent.child_path(name).display().to_string(),
+                source,
+            },
+        })?;
+    }
+
+    let inspect_error = |source| Error::Io {
+        operation: "inspect",
+        path: dest_path.display().to_string(),
+        source,
+    };
+    match parent.entry(leaf).map_err(inspect_error)? {
+        Entry::Missing => {
+            pods.rename(&staged.name, &parent, leaf)
+                .map_err(|e| Error::Io {
+                    operation: "install",
+                    path: dest_path.display().to_string(),
+                    source: e,
+                })?;
+            staged.moved = true;
+        }
+        Entry::Link => {
+            return Err(linked_install_path(
+                pod,
+                origin,
+                pods,
+                &parent.child_path(leaf),
+            ));
+        }
+        Entry::Other => {
+            return Err(Error::Io {
+                operation: "install",
+                path: dest_path.display().to_string(),
+                source: std::io::Error::from(std::io::ErrorKind::NotADirectory),
+            });
+        }
+        Entry::Directory(dest) => {
+            if let Some(path) = first_linked_directory(&staged.dir, &dest)? {
+                return Err(linked_install_path(pod, origin, pods, &path));
+            }
+            move_entries(&staged.dir, &dest)?;
+        }
+    }
+    Ok(dest_path)
+}
+
+/// The first directory under `to` that a move of `from`'s tree would write
+/// into and that is a symbolic link, if any.
+pub(super) fn first_linked_directory(
+    from: &InstallDir,
+    to: &InstallDir,
+) -> Result<Option<PathBuf>> {
+    for (name, is_dir) in list(from)? {
+        if !is_dir {
+            continue;
+        }
+        match to.entry(&name).map_err(|e| Error::Io {
+            operation: "inspect",
+            path: to.child_path(&name).display().to_string(),
+            source: e,
+        })? {
+            Entry::Link => return Ok(Some(to.child_path(&name))),
+            Entry::Directory(target) => {
+                let source = staged_dir(from, &name)?;
+                if let Some(linked) = first_linked_directory(&source, &target)? {
+                    return Ok(Some(linked));
+                }
+            }
+            // Nothing below a missing directory exists yet, and a file where
+            // the package has a directory fails the move itself.
+            Entry::Missing | Entry::Other => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Move every file under `from` to the same relative path under `to`.
+pub(super) fn move_entries(from: &InstallDir, to: &InstallDir) -> Result<()> {
+    for (name, is_dir) in list(from)? {
+        let target_path = to.child_path(&name);
+        if is_dir {
+            let target = child_dir(to, &name, false).map_err(|failure| Error::Io {
+                operation: "install",
+                path: target_path.display().to_string(),
+                source: match failure {
+                    // Checked before anything was moved, so a link here was
+                    // swapped in since; nothing is written through it.
+                    ChildDirFailure::Link => {
+                        std::io::Error::other("it became a symbolic link during the install")
+                    }
+                    ChildDirFailure::Io(source) => source,
+                },
+            })?;
+            move_entries(&staged_dir(from, &name)?, &target)?;
+        } else {
+            from.rename(&name, to, &name).map_err(|e| Error::Io {
+                operation: "install",
+                path: target_path.display().to_string(),
+                source: e,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// The names in a directory of the extracted package.
+pub(super) fn list(dir: &InstallDir) -> Result<Vec<(std::ffi::OsString, bool)>> {
+    dir.list().map_err(|e| Error::Io {
+        operation: "read directory",
+        path: dir.path().display().to_string(),
+        source: e,
+    })
+}
+
+/// The subdirectory `name` of the extracted package.
+pub(super) fn staged_dir(dir: &InstallDir, name: &std::ffi::OsStr) -> Result<InstallDir> {
+    match dir.entry(name) {
+        Ok(Entry::Directory(staged)) => Ok(staged),
+        Ok(_) => Err(Error::Io {
+            operation: "read directory",
+            path: dir.child_path(name).display().to_string(),
+            source: std::io::Error::from(std::io::ErrorKind::NotADirectory),
+        }),
+        Err(source) => Err(Error::Io {
+            operation: "read directory",
+            path: dir.child_path(name).display().to_string(),
+            source,
+        }),
     }
 }

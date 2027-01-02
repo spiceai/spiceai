@@ -21,7 +21,8 @@ use snafu::ResultExt;
 use std::{any::Any, collections::HashMap, sync::Arc};
 
 use crate::{
-    Document, DocumentParser, DocumentParserFactory, DocumentType, InternalParsingSnafu, Result,
+    Charge, Document, DocumentParser, DocumentParserFactory, DocumentType, InternalParsingSnafu,
+    ParseMemory, Result,
     archive::{DecompressionBudget, Limits, ensure_text_within_limit, open_consistent_archive},
 };
 
@@ -52,15 +53,25 @@ impl PptxParser {
 
 #[async_trait::async_trait]
 impl DocumentParser for PptxParser {
-    async fn parse(&self, raw: &Bytes) -> Result<Arc<dyn Document>> {
+    async fn parse_within(
+        &self,
+        raw: &Bytes,
+        memory: Arc<dyn ParseMemory>,
+    ) -> Result<Arc<dyn Document>> {
         let raw = raw.clone();
-        let doc = crate::parse_blocking(DocumentType::Pptx, move || parse_slides(&raw)).await?;
+        let charge = Charge::new(memory, DocumentType::Pptx);
+        let doc =
+            crate::parse_blocking(DocumentType::Pptx, move || parse_slides(&raw, &charge)).await?;
         Ok(Arc::new(doc))
     }
 }
 
-fn parse_slides(raw: &Bytes) -> Result<PptxDocument> {
-    let mut archive = open_consistent_archive(raw, DocumentType::Pptx)?;
+/// Reads the text of every slide. Each slide's XML is charged to `charge` as it is
+/// decompressed, and its text before it is extracted: the text is never longer than the
+/// XML, and its buffer at most doubles past its length. The text joined from the slides
+/// is charged at the end.
+fn parse_slides(raw: &Bytes, charge: &Charge) -> Result<PptxDocument> {
+    let mut archive = open_consistent_archive(raw, DocumentType::Pptx, Limits::DEFAULT)?;
 
     // PPTX layout: slides live at `ppt/slides/slideN.xml`. Sort by
     // numeric suffix so the rendered text follows presentation order
@@ -81,7 +92,7 @@ fn parse_slides(raw: &Bytes) -> Result<PptxDocument> {
 
     // Only slide parts are read, so embedded media (often far larger than
     // any slide) never counts against the budget.
-    let mut budget = DecompressionBudget::new(DocumentType::Pptx, Limits::DEFAULT);
+    let mut budget = DecompressionBudget::new(DocumentType::Pptx, Limits::DEFAULT, charge.clone());
     let mut text_len: u64 = 0;
     let mut slides: Vec<String> = Vec::with_capacity(slide_paths.len());
     for path in slide_paths {
@@ -96,12 +107,17 @@ fn parse_slides(raw: &Bytes) -> Result<PptxDocument> {
             .context(InternalParsingSnafu {
                 format: DocumentType::Pptx,
             })?;
+        charge.grow((xml.len() as u64).saturating_mul(2))?;
         let text = extract_slide_text(&xml)?;
         text_len += text.len() as u64;
         ensure_text_within_limit(text_len, DocumentType::Pptx)?;
         slides.push(text);
     }
 
+    // The slides are joined into one text, with a heading per slide, when the text is
+    // taken; that copy is charged now.
+    let headings = (slides.len() as u64).saturating_mul(32);
+    charge.grow(text_len.saturating_add(headings).saturating_mul(2))?;
     Ok(PptxDocument { slides })
 }
 

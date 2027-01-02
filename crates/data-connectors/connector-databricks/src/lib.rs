@@ -44,7 +44,7 @@ use opentelemetry::KeyValue;
 use runtime::token_providers::databricks::{
     AUTH_MODE_DESCRIPTION, AUTH_MODES, AuthConfigError, AuthCredentials,
     DatabricksM2MTokenProvider, DatabricksU2MTokenProvider, Error as DatabricksAuthError,
-    WorkloadIdentity,
+    WorkloadIdentity, m2m_token_provider_key, u2m_token_provider_key,
 };
 use runtime_api_types::v1::ComponentType;
 use runtime_component::ComponentInitialization;
@@ -686,14 +686,17 @@ impl Databricks {
         token_provider_registry: &Arc<TokenProviderRegistry>,
     ) -> Result<Arc<dyn TokenProvider>> {
         token_provider_registry
-            .get_or_create_provider(format!("databricks_m2m_{client_id}"), || async {
-                DatabricksM2MTokenProvider::try_new(
-                    endpoint.to_string(),
-                    client_id.to_string(),
-                    client_secret.clone(),
-                )
-                .await
-            })
+            .get_or_create_provider(
+                m2m_token_provider_key(endpoint, client_id, client_secret.expose_secret()),
+                || async {
+                    DatabricksM2MTokenProvider::try_new(
+                        endpoint.to_string(),
+                        client_id.to_string(),
+                        client_secret.clone(),
+                    )
+                    .await
+                },
+            )
             .await
             .map_err(|e| Error::UnableToGetToken {
                 source: Box::new(e),
@@ -713,7 +716,7 @@ impl Databricks {
     ) -> Result<Arc<dyn TokenProvider>> {
         let Ok(provider) = token_provider_registry
             .get_or_create_provider::<DatabricksU2MTokenProvider, std::convert::Infallible, _, _>(
-                format!("databricks_u2m_{client_id}"),
+                u2m_token_provider_key(endpoint, client_id),
                 || async {
                     Ok(DatabricksU2MTokenProvider::new(
                         endpoint.to_string(),

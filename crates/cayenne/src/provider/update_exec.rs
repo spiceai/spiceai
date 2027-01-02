@@ -42,7 +42,9 @@ use std::time::Duration;
 use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use async_trait::async_trait;
-use data_components::update::{PreparableUpdate, UpdateValidator};
+use data_components::update::{
+    PreparableUpdate, UpdateValidator, UpdatedRows, collect_updated_rows,
+};
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::execute_stream;
 use datafusion_catalog::TableProvider;
@@ -125,7 +127,7 @@ impl PreparableUpdate for CayenneUpdateExec {
         // A row whose partition key cannot be computed refuses the statement
         // here, before any table it updates is written.
         self.table
-            .check_partition_key_computes(&rows)
+            .check_partition_key_computes(rows.batches())
             .await
             .map_err(DataFusionError::from)?;
         Ok(())
@@ -596,13 +598,16 @@ async fn apply_legs(
     // statement rewrites. The delete leg's count is not that number: it counts
     // what the deletion sink newly tombstoned, which misses a key an earlier
     // UPDATE already re-inserted.
-    let matched: u64 = rows.iter().map(|b| b.num_rows() as u64).sum();
+    let matched = rows.num_rows();
     // A replacement row whose partition key cannot be computed is refused
     // before the rows it replaces are deleted.
     table
-        .check_partition_key_computes(&rows)
+        .check_partition_key_computes(rows.batches())
         .await
         .map_err(DataFusionError::from)?;
+    // The rows stay charged to the query memory pool until they are written
+    // (see the delete leg for the one exception).
+    let (rows, reservation) = rows.into_parts();
     let provider: Arc<dyn TableProvider> = Arc::new(table.clone_for_write());
     let target_schema = provider.schema();
 
@@ -610,6 +615,10 @@ async fn apply_legs(
         let delete_plan = provider.delete_from(session_state, filters).await?;
         let delete_stream = execute_stream(delete_plan, Arc::clone(&context))?;
         let _delete_batches: Vec<RecordBatch> = delete_stream.try_collect().await?;
+        // The delete leg has committed, so a refused insert would leave the
+        // matched rows deleted without their replacements. Release the charge
+        // rather than let it crowd out a charge the insert leg makes for itself.
+        reservation.free();
         hold_update_for_test("after_delete").await;
     }
 
@@ -651,6 +660,7 @@ async fn apply_legs(
             table.clear_cached_pk_keyset();
         }
     }
+    drop(reservation);
     Ok(matched)
 }
 
@@ -918,7 +928,7 @@ async fn materialize_from_logical(
     table: &CayenneTableProvider,
     validator: Option<&dyn UpdateValidator>,
     context: Arc<TaskContext>,
-) -> Result<Vec<RecordBatch>, DataFusionError> {
+) -> Result<UpdatedRows, DataFusionError> {
     let source_plan = session_state.create_physical_plan(logical_plan).await?;
     let source_plan: Arc<dyn ExecutionPlan> = if source_plan
         .properties()
@@ -931,25 +941,19 @@ async fn materialize_from_logical(
         source_plan
     };
     let provider: Arc<dyn TableProvider> = Arc::new(table.clone_for_write());
-    materialize(&source_plan, &provider, validator, context).await
-}
-
-async fn materialize(
-    source_plan: &Arc<dyn ExecutionPlan>,
-    table_provider: &Arc<dyn TableProvider>,
-    validator: Option<&dyn UpdateValidator>,
-    context: Arc<TaskContext>,
-) -> Result<Vec<RecordBatch>, DataFusionError> {
-    let source_stream = execute_stream(Arc::clone(source_plan), Arc::clone(&context))?;
-    let updated_batches: Vec<RecordBatch> = source_stream.try_collect().await?;
-    let target_schema = table_provider.schema();
-    let rows = updated_batches
-        .into_iter()
-        .map(|batch| arrow_tools::record_batch::try_cast_to(batch, Arc::clone(&target_schema)))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(DataFusionError::from)?;
+    // Every row the statement rewrites is held until the write, so each batch
+    // is charged to the query memory pool before it is kept: the scan frees its
+    // own charge for a batch once it hands it on.
+    let source_stream = execute_stream(source_plan, Arc::clone(&context))?;
+    let rows = collect_updated_rows(
+        source_stream,
+        &provider.schema(),
+        Some(table.dataset_name()),
+        &context,
+    )
+    .await?;
     if let Some(validator) = validator {
-        validator.validate(&rows, context).await?;
+        validator.validate(rows.batches(), context).await?;
     }
     Ok(rows)
 }

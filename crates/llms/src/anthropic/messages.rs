@@ -41,6 +41,8 @@ pub struct AnthropicMessages {
     /// The most of an answer held in memory: a whole body once decoded, or one event of a
     /// stream.
     max_response_bytes: usize,
+    /// The most of all the events of one stream together.
+    max_stream_bytes: usize,
     config: HostedModelConfig,
     model: String,
     model_from_default: bool,
@@ -60,6 +62,7 @@ impl Anthropic {
         AnthropicMessages {
             http: limits.http_client(),
             max_response_bytes: limits.max_response_bytes,
+            max_stream_bytes: limits.max_stream_bytes,
             config,
             model: self.model.clone(),
             model_from_default: self.model_from_default,
@@ -229,6 +232,7 @@ impl Messages for AnthropicMessages {
             response,
             self.model.clone(),
             self.max_response_bytes,
+            self.max_stream_bytes,
         ))
     }
 
@@ -251,22 +255,40 @@ struct SseDecoder {
     max_event_bytes: usize,
     /// Whether an event passed `max_event_bytes`, which ends the stream.
     refused: bool,
+    /// The most bytes the whole stream may hold, each byte counted as it arrives.
+    max_stream_bytes: usize,
+    /// The bytes of the stream received so far, up to `max_stream_bytes`.
+    received: usize,
+    /// Whether the stream passed `max_stream_bytes`, which ends it.
+    stream_refused: bool,
 }
 
 impl SseDecoder {
-    fn new(max_event_bytes: usize) -> Self {
+    fn new(max_event_bytes: usize, max_stream_bytes: usize) -> Self {
         Self {
             buffer: Vec::new(),
             after_cr: false,
             searched: 0,
             max_event_bytes,
             refused: false,
+            max_stream_bytes,
+            received: 0,
+            stream_refused: false,
         }
     }
 
     /// Adds `chunk` and returns the data of each event it completes, up to the first that passes
-    /// the cap, which sets `refused`.
+    /// the cap, which sets `refused`. Only the bytes under the cap on the whole stream are
+    /// read; a chunk that passes it sets `stream_refused`.
     fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        let room = self.max_stream_bytes - self.received;
+        let chunk = if chunk.len() > room {
+            self.stream_refused = true;
+            &chunk[..room]
+        } else {
+            chunk
+        };
+        self.received += chunk.len();
         // A line ends with LF, CRLF or CR. Each is written as LF as soon as it arrives, so an
         // event is dispatched at its blank line rather than when the next chunk shows whether a
         // CR began a CRLF; the LF of a CRLF is then dropped, in whichever chunk it comes.
@@ -355,6 +377,12 @@ impl StreamState {
                  was ended",
                 self.model, self.decoder.max_event_bytes
             ))));
+        } else if !self.done && self.decoder.stream_refused {
+            self.done = true;
+            self.queue.push_back(Err(MessagesError::api(format!(
+                "Anthropic streamed more than {} bytes for model '{}', so the stream was ended",
+                self.decoder.max_stream_bytes, self.model
+            ))));
         }
     }
 }
@@ -365,10 +393,11 @@ fn event_stream(
     response: reqwest::Response,
     model: String,
     max_event_bytes: usize,
+    max_stream_bytes: usize,
 ) -> MessageStream {
     let state = StreamState {
         response,
-        decoder: SseDecoder::new(max_event_bytes),
+        decoder: SseDecoder::new(max_event_bytes, max_stream_bytes),
         queue: VecDeque::new(),
         model,
         done: false,
@@ -422,6 +451,7 @@ mod tests {
         let messages = |max_response_bytes| AnthropicMessages {
             http: reqwest::Client::new(),
             max_response_bytes,
+            max_stream_bytes: usize::MAX,
             config: HostedModelConfig::from_url(&server.uri()),
             model: "model".to_string(),
             model_from_default: false,
@@ -485,6 +515,7 @@ mod tests {
         let messages = AnthropicMessages {
             http: reqwest::Client::new(),
             max_response_bytes: usize::MAX,
+            max_stream_bytes: usize::MAX,
             config: HostedModelConfig::from_url(&format!("http://{address}")),
             model: "model".to_string(),
             model_from_default: false,
@@ -544,9 +575,10 @@ mod tests {
         )));
 
         // The first event is exactly the cap.
-        let events: Vec<_> = event_stream(response, "model".to_string(), SMALL_EVENT.len())
-            .collect()
-            .await;
+        let events: Vec<_> =
+            event_stream(response, "model".to_string(), SMALL_EVENT.len(), usize::MAX)
+                .collect()
+                .await;
         assert_eq!(events.len(), 2);
         assert_eq!(
             events[0].as_ref().expect("the event at the cap is read"),
@@ -565,9 +597,38 @@ mod tests {
         );
     }
 
+    /// A stream of exactly the cap is read whole and one byte more ends it, every event in it
+    /// under the event cap, however its bytes are split into chunks. The events wholly under the
+    /// cap are read before the refusal.
+    #[test]
+    fn a_stream_is_held_to_its_cap() {
+        let stream = SMALL_EVENT.repeat(3);
+        for size in [1, 2, 7, stream.len()] {
+            let read = |cap| {
+                let mut decoder = SseDecoder::new(SMALL_EVENT.len(), cap);
+                let mut events = Vec::new();
+                for chunk in stream.as_bytes().chunks(size) {
+                    events.extend(decoder.push(chunk));
+                }
+                (events, decoder.refused, decoder.stream_refused)
+            };
+            let ping = "{\"type\":\"ping\"}".to_string();
+            assert_eq!(
+                read(stream.len()),
+                (vec![ping.clone(), ping.clone(), ping.clone()], false, false),
+                "chunks of {size}: a stream of the cap is read whole"
+            );
+            assert_eq!(
+                read(stream.len() - 1),
+                (vec![ping.clone(), ping], false, true),
+                "chunks of {size}: a stream one byte past the cap is refused"
+            );
+        }
+    }
+
     #[test]
     fn events_are_decoded_across_chunk_boundaries() {
-        let mut decoder = SseDecoder::new(usize::MAX);
+        let mut decoder = SseDecoder::new(usize::MAX, usize::MAX);
         let stream = "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: ping\r\ndata: {\"type\": \"ping\"}\r\n\r\n: comment\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"h\u{e9}\"}}\n\n";
         let bytes = stream.as_bytes();
         let mut events = Vec::new();
@@ -594,7 +655,7 @@ mod tests {
         for ending in ["\n", "\r\n", "\r"] {
             let stream = event.replace('\n', ending);
             for size in [1, 2, 3, stream.len()] {
-                let mut decoder = SseDecoder::new(usize::MAX);
+                let mut decoder = SseDecoder::new(usize::MAX, usize::MAX);
                 let mut events = Vec::new();
                 for chunk in stream.as_bytes().chunks(size) {
                     events.extend(decoder.push(chunk));

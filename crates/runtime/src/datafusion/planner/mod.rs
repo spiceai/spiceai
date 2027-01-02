@@ -44,7 +44,8 @@ mod insert;
 mod merge;
 mod update;
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock, Weak};
 
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
@@ -110,6 +111,10 @@ pub struct PlannerContext {
     /// Used to produce a [`datafusion_ddl::DdlExtensionNode`] for the LIKE path,
     /// bypassing the standard analyzer rule.
     pub ddl_handler: Option<Arc<dyn datafusion_ddl::CatalogDdlHandler>>,
+
+    /// The catalogs configured with `access: read_write_create`. DDL the planner
+    /// builds itself, such as `CREATE TABLE ... LIKE`, is refused on any other.
+    pub ddl_enabled_catalogs: Weak<RwLock<HashSet<String>>>,
 }
 
 impl PlannerContext {

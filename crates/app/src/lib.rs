@@ -90,19 +90,26 @@ pub struct App {
     pub snapshots: Option<Arc<Snapshots>>,
 
     /// Components a Spicepod dependency declared but may not load, because
-    /// they run a program on the host and `spicepod.yaml` does not trust that
-    /// dependency. They are left out of the lists above; the runtime logs each.
+    /// they run a program on the host, run work on a schedule, sign with the
+    /// host's cloud identity, send the host's credentials to an endpoint they
+    /// set, or set up the Oracle client or write the Oracle wallet file on the
+    /// host, and `spicepod.yaml` does not trust that dependency. They are left
+    /// out of the lists above; the runtime logs each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_components: Vec<RefusedComponent>,
 }
 
 /// A component a Spicepod dependency declared but may not load, because it
-/// runs a program on the host and the dependency is not trusted to do that.
+/// runs a program on the host, runs work on a schedule, signs with the host's
+/// cloud identity, sends the host's credentials to an endpoint it sets, or
+/// sets up the Oracle client or writes the Oracle wallet file on the host, and
+/// the dependency is not trusted to do that.
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub struct RefusedComponent {
     /// The dependency's reference, as written under `dependencies:`.
     pub dependency: String,
-    /// The component's kind: `tool`, `dataset`, `catalog`.
+    /// The component's kind: `tool`, `dataset`, `catalog`, `worker`, `model`,
+    /// `embeddings`, `reranker`.
     pub kind: String,
     pub name: String,
     /// What the component runs: "the tool starts the program 'docker' on this
@@ -127,9 +134,9 @@ impl RefusedComponent {
 
     /// Why `component`, declared by `dependency`, may not load, or `None` when
     /// it may: the dependency is trusted, or the component runs nothing on the
-    /// host. A function's `build:` command never makes the runtime refuse the
-    /// function: the runtime never runs it, and the `spice` CLI applies trust
-    /// to the build.
+    /// host and references no secret. A function's `build:` command never
+    /// makes the runtime refuse the function: the runtime never runs it, and
+    /// the `spice` CLI applies trust to the build.
     #[must_use]
     pub fn of(
         dependency: &spicepod::dependency::Dependency,
@@ -1171,8 +1178,12 @@ impl AppBuilder {
         for dependency_entry in &spicepod.dependencies {
             let dependency = dependency_entry.from();
             let dependency_path = path.join("spicepods").join(dependency);
-            // A component that runs a program on the host is loaded from a
-            // dependency only when `spicepod.yaml` trusts it.
+            // A component that runs a program on the host, runs work on a
+            // schedule, signs with the host's cloud identity, sends the host's
+            // credentials to an endpoint it sets, sets up the Oracle client or
+            // writes the Oracle wallet file on the host, or reads a secret from
+            // the host's secret stores, is loaded from a dependency only when
+            // `spicepod.yaml` trusts it. Every component kind passes through this gate.
             let mut admitted =
                 |component: spicepod::host_program::ComponentRef<'_>| match RefusedComponent::of(
                     dependency_entry,
@@ -1205,17 +1216,25 @@ impl AppBuilder {
                 }
             }
             for view in &dependent_spicepod.views {
-                views.push(view.clone());
+                if admitted(spicepod::host_program::ComponentRef::View(view)) {
+                    views.push(view.clone());
+                }
             }
             for model in &dependent_spicepod.models {
-                models.push(model.clone());
+                if admitted(spicepod::host_program::ComponentRef::Model(model)) {
+                    models.push(model.clone());
+                }
             }
             for embedding in &dependent_spicepod.embeddings {
-                embeddings.push(embedding.clone());
+                if admitted(spicepod::host_program::ComponentRef::Embeddings(embedding)) {
+                    embeddings.push(embedding.clone());
+                }
             }
 
             for reranker in &dependent_spicepod.rerankers {
-                rerankers.push(reranker.clone());
+                if admitted(spicepod::host_program::ComponentRef::Reranker(reranker)) {
+                    rerankers.push(reranker.clone());
+                }
             }
 
             for tool in &dependent_spicepod.tools {
@@ -1225,11 +1244,15 @@ impl AppBuilder {
             }
 
             for worker in &dependent_spicepod.workers {
-                workers.push(worker.clone());
+                if admitted(spicepod::host_program::ComponentRef::Worker(worker)) {
+                    workers.push(worker.clone());
+                }
             }
 
             for function in &dependent_spicepod.functions {
-                functions.push(function.clone());
+                if admitted(spicepod::host_program::ComponentRef::Function(function)) {
+                    functions.push(function.clone());
+                }
             }
 
             if dependent_spicepod.runtime != Runtime::default() {

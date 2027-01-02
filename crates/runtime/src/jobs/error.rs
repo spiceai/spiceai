@@ -47,6 +47,9 @@ pub enum Error {
         source: object_store_occ::ConditionalWriteError,
     },
 
+    #[snafu(display("Failed to write the job's owner index entry to object store: {source}"))]
+    ObjectStoreIndexWrite { source: ObjectStoreError },
+
     #[snafu(display("Failed to delete job state from object store: {source}"))]
     ObjectStoreDelete { source: ObjectStoreError },
 
@@ -105,6 +108,12 @@ pub enum Error {
         super::admission::MAX_JOB_RESULT_BYTES
     ))]
     MaximumSizeAboveLimit { requested: u64 },
+
+    #[snafu(display(
+        "Failed to submit the async query: its SQL and parameters are {bytes} bytes, above {} (1 MiB), the most an async query can hold. Shorten the SQL or its parameters, or run the query with POST /v1/sql. See https://spiceai.org/docs/api/http/queries",
+        super::admission::MAX_JOB_REQUEST_BYTES
+    ))]
+    RequestAboveLimit { bytes: u64 },
 
     #[snafu(display(
         "Failed to submit the async query: you already have {pending} async queries waiting to run, the most one caller may queue. Wait for some to start, or cancel one with POST /v1/queries/{{query_id}}/cancel, then retry. See https://spiceai.org/docs/api/http/queries"
@@ -203,6 +212,10 @@ mod tests {
             }
             .to_string(),
             "`maximum_size` is 214748364800 bytes, above 107374182400 (100 GiB), the most an async query can store. Omit it to use 100 GiB, or set a smaller value. See https://spiceai.org/docs/api/http/queries"
+        );
+        assert_eq!(
+            Error::RequestAboveLimit { bytes: 1_048_577 }.to_string(),
+            "Failed to submit the async query: its SQL and parameters are 1048577 bytes, above 1048576 (1 MiB), the most an async query can hold. Shorten the SQL or its parameters, or run the query with POST /v1/sql. See https://spiceai.org/docs/api/http/queries"
         );
         assert_eq!(
             Error::QueueFull { pending: 1_000 }.to_string(),

@@ -61,7 +61,8 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, ToSocketAddrs};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
@@ -84,6 +85,7 @@ use runtime_object_store::url_table::{
     DATASET_SCOPED_SCHEME_PREFIX, DatasetScope, ObjectLocation, OutsideDatasetScope, ScopedStore,
     StoreFamily,
 };
+use tokio::sync::Semaphore;
 use url::{Url, form_urlencoded};
 
 /// Supported URL schemes for direct object store queries.
@@ -151,13 +153,80 @@ fn validate_azure_url(url_str: &str) -> DFResult<()> {
     )))
 }
 
-/// Upper bound on how long the SSRF guard waits for a host's DNS resolution.
-/// Caps the query-visible wait so a slow or hanging resolver can't stall the
-/// query indefinitely. `spawn_blocking` work can't be cancelled, so the
-/// underlying `getaddrinfo` thread keeps running until the OS resolver's own
-/// timeout — but the caller stops waiting after this bound and returns a clear
-/// error instead of pinning the request on a slow lookup.
-const DNS_RESOLUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Upper bound on how long the SSRF guard waits for a host's DNS resolution,
+/// including the wait for a free lookup slot. Caps the query-visible wait so a
+/// slow or hanging resolver can't stall the query indefinitely.
+const DNS_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most URL-table host lookups that may occupy a blocking thread at once.
+///
+/// The system resolver (`getaddrinfo`) blocks a thread and can't be cancelled,
+/// so a lookup whose caller timed out keeps its thread until the OS resolver
+/// gives up. Each lookup holds a permit of [`URL_TABLE_DNS_LOOKUPS`] until its
+/// thread returns, not until its caller stops waiting. Queries naming hosts on
+/// a slow DNS zone therefore occupy at most this many threads of the shared
+/// blocking pool, and the rest of the runtime keeps the remainder.
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
+
+/// Permits for URL-table host lookups; see [`MAX_CONCURRENT_DNS_LOOKUPS`].
+static URL_TABLE_DNS_LOOKUPS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)));
+
+/// The system resolver's answer for `host`.
+fn system_resolve(host: &str) -> std::io::Result<Vec<IpAddr>> {
+    (host, 0u16)
+        .to_socket_addrs()
+        .map(|iter| iter.map(|s| s.ip()).collect())
+}
+
+/// Resolves `host` for URL table `url_str` with `resolve` on the blocking pool,
+/// holding a permit of `lookups` until `resolve` returns, and waiting at most
+/// `timeout` in total for both the permit and the answer.
+async fn resolve_url_table_host(
+    url_str: &str,
+    host: String,
+    lookups: &Arc<Semaphore>,
+    timeout: Duration,
+    resolve: impl FnOnce(&str) -> std::io::Result<Vec<IpAddr>> + Send + 'static,
+) -> DFResult<Vec<IpAddr>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let permit = match tokio::time::timeout_at(deadline, Arc::clone(lookups).acquire_owned()).await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_closed)) => {
+            return Err(DataFusionError::Execution(format!(
+                "Failed to resolve host for URL table {url_str:?}: the host lookup limiter is closed"
+            )));
+        }
+        Err(_elapsed) => {
+            return Err(DataFusionError::Plan(format!(
+                "Failed to resolve host for URL table {url_str:?}: the limit of concurrent URL table host lookups was still reached after {timeout:?}, so this lookup was not started. Earlier lookups against slow DNS servers hold their slots until the system resolver answers them. Retry the query later, or query the data through a configured dataset."
+            )));
+        }
+    };
+    let lookup = tokio::task::spawn_blocking(move || {
+        // The permit is released when the lookup returns, even after the
+        // caller stopped waiting.
+        let _permit = permit;
+        resolve(&host)
+    });
+    match tokio::time::timeout_at(deadline, lookup).await {
+        Err(_elapsed) => Err(DataFusionError::Plan(format!(
+            "Timed out resolving host for URL table {url_str:?} after {timeout:?}"
+        ))),
+        Ok(join_result) => join_result
+            .map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "DNS resolution task failed for URL table {url_str:?}: {e}"
+                ))
+            })?
+            .map_err(|e| {
+                DataFusionError::Plan(format!(
+                    "Failed to resolve host for URL table {url_str:?}: {e}"
+                ))
+            }),
+    }
+}
 
 /// Builds the error returned when a URL table targets a blocked internal host.
 /// `url_str` is debug-formatted (`{:?}`) so user-controlled control characters
@@ -304,34 +373,17 @@ async fn validate_http_url_with_policy(url_str: &str, allow_private: bool) -> DF
             }
 
             // Resolve the host and reject if ANY resolved address is internal.
-            // Bound the blocking lookup with a timeout so a malicious query that
-            // supplies slow/hanging hosts can't make the caller wait unboundedly
-            // on the blocking pool.
-            let lookup_host = domain.to_ascii_lowercase();
-            let resolve = tokio::task::spawn_blocking(move || {
-                (lookup_host.as_str(), 0u16)
-                    .to_socket_addrs()
-                    .map(|iter| iter.map(|s| s.ip()).collect::<Vec<IpAddr>>())
-            });
-            let addrs = match tokio::time::timeout(DNS_RESOLUTION_TIMEOUT, resolve).await {
-                Err(_) => {
-                    return Err(DataFusionError::Plan(format!(
-                        "Timed out resolving host for URL table {url_str:?} after {}s",
-                        DNS_RESOLUTION_TIMEOUT.as_secs()
-                    )));
-                }
-                Ok(join_result) => join_result
-                    .map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "DNS resolution task failed for URL table {url_str:?}: {e}"
-                        ))
-                    })?
-                    .map_err(|e| {
-                        DataFusionError::Plan(format!(
-                            "Failed to resolve host for URL table {url_str:?}: {e}"
-                        ))
-                    })?,
-            };
+            // The lookup is bounded in time for the caller and in concurrency
+            // for the blocking pool, so queries naming slow or hanging hosts
+            // can neither stall the query nor starve other blocking work.
+            let addrs = resolve_url_table_host(
+                url_str,
+                domain.to_ascii_lowercase(),
+                &URL_TABLE_DNS_LOOKUPS,
+                DNS_RESOLUTION_TIMEOUT,
+                system_resolve,
+            )
+            .await?;
 
             if addrs.is_empty() {
                 return Err(DataFusionError::Plan(format!(
@@ -1267,6 +1319,78 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("{url} should be allowed: {e}"));
         }
+    }
+
+    /// A lookup whose caller stopped waiting keeps its slot until the resolver returns, so
+    /// lookups that never answer occupy at most the limiter's permits of the blocking pool,
+    /// and a lookup that finds no free slot never reaches the resolver.
+    #[tokio::test]
+    async fn url_table_host_lookups_hold_their_slot_until_the_resolver_returns() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let public = IpAddr::from([93, 184, 216, 34]);
+        let lookups = Arc::new(Semaphore::new(1));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let err = resolve_url_table_host(
+            "https://slow.example/a.parquet",
+            "slow.example".to_string(),
+            &lookups,
+            Duration::from_millis(200),
+            move |_host: &str| {
+                release_rx
+                    .recv()
+                    .expect("the test releases the hung lookup");
+                Ok(vec![public])
+            },
+        )
+        .await
+        .expect_err("a lookup that does not answer in time is an error");
+        assert!(
+            err.to_string().contains("Timed out resolving host"),
+            "unexpected error: {err}"
+        );
+
+        let second_ran = Arc::new(AtomicBool::new(false));
+        let err = resolve_url_table_host(
+            "https://other.example/b.parquet",
+            "other.example".to_string(),
+            &lookups,
+            Duration::from_millis(200),
+            {
+                let second_ran = Arc::clone(&second_ran);
+                move |_host: &str| {
+                    second_ran.store(true, Ordering::SeqCst);
+                    Ok(vec![public])
+                }
+            },
+        )
+        .await
+        .expect_err("no slot is free while the first lookup still runs");
+        assert!(
+            err.to_string().contains(
+                "the limit of concurrent URL table host lookups was still reached after 200ms"
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !second_ran.load(Ordering::SeqCst),
+            "a lookup without a slot must not reach the resolver"
+        );
+
+        release_tx
+            .send(())
+            .expect("the hung lookup is still waiting for its answer");
+        let addrs = resolve_url_table_host(
+            "https://other.example/b.parquet",
+            "other.example".to_string(),
+            &lookups,
+            Duration::from_secs(5),
+            move |_host: &str| Ok(vec![public]),
+        )
+        .await
+        .expect("the slot is free once the hung lookup returns");
+        assert_eq!(addrs, vec![public]);
     }
 
     const DATA_CONNECTORS_DOCS: &str = "https://spiceai.org/docs/components/data-connectors";

@@ -172,14 +172,18 @@ pub enum DdlNodeOp {
 }
 
 impl DdlNodeOp {
-    fn kind_label(&self) -> &'static str {
+    /// The operation's name, such as `CreateTable`.
+    #[must_use]
+    pub fn kind_label(&self) -> &'static str {
         match self {
             Self::CreateTable(_) => "CreateTable",
             Self::DropTable(_) => "DropTable",
             Self::CreateSchema(_) => "CreateSchema",
         }
     }
-    fn catalog_name(&self) -> &str {
+    /// The catalog the operation changes, which decides whether it is allowed.
+    #[must_use]
+    pub fn catalog_name(&self) -> &str {
         match self {
             Self::CreateTable(p) => &p.catalog_name,
             Self::DropTable(p) => &p.catalog_name,

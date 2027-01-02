@@ -17,10 +17,12 @@
 
 //! Execution plan for reading JSON files
 
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
-use std::sync::Arc;
-use std::task::Poll;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 
 use crate::file_format::{Format, SpiceJsonDecoder};
 use crate::{
@@ -40,13 +42,18 @@ use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
 use datafusion_datasource::{FileRange, PartitionedFile, TableSchema};
 
+use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use arrow::json::ReaderBuilder;
+use bytes::Bytes;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_physical_expr::projection::ProjectionExprs;
-use futures::{StreamExt, TryStreamExt};
+use futures::stream::BoxStream;
+use futures::{Stream, StreamExt, TryStreamExt};
+use http_body_limit::Expansion;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, GetResultPayload, ObjectStore};
 
@@ -62,6 +69,7 @@ pub struct SpiceJsonOpener {
     unnest_struct: Option<String>,
     soda_metadata: bool,
     source: Option<crate::limits::SourceLabel>,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
 }
 
 /// `SpiceJsonSource` holds the extra configuration that is necessary for [`SpiceJsonOpener`]
@@ -74,6 +82,9 @@ pub struct SpiceJsonSource {
     unnest_struct: Option<String>,
     soda_metadata: bool,
     source: Option<crate::limits::SourceLabel>,
+    /// The query memory pool a file that must be parsed whole is held under, set when
+    /// [`SpiceJsonFormat`](crate::SpiceJsonFormat) plans the scan.
+    memory_pool: Option<Arc<dyn MemoryPool>>,
     table_schema: TableSchema,
     projection: SplitProjection,
 }
@@ -91,6 +102,7 @@ impl SpiceJsonSource {
             unnest_struct: None,
             soda_metadata: false,
             source: None,
+            memory_pool: None,
             table_schema,
             projection,
         }
@@ -100,6 +112,15 @@ impl SpiceJsonSource {
     #[must_use]
     pub fn with_source(mut self, source: Option<crate::limits::SourceLabel>) -> Self {
         self.source = source;
+        self
+    }
+
+    /// The query memory pool a JSON document that must be parsed whole, such as one read
+    /// through `json_pointer` or a SODA response, is charged to while the scan holds it.
+    /// A scan that must hold a document without one fails.
+    #[must_use]
+    pub fn with_memory_pool(mut self, memory_pool: Arc<dyn MemoryPool>) -> Self {
+        self.memory_pool = Some(memory_pool);
         self
     }
 
@@ -156,6 +177,7 @@ impl FileSource for SpiceJsonSource {
             unnest_struct: self.unnest_struct.clone(),
             soda_metadata: self.soda_metadata,
             source: self.source.clone(),
+            memory_pool: self.memory_pool.clone(),
         });
 
         ProjectionOpener::try_new(self.projection.clone(), opener, file_schema)
@@ -255,6 +277,7 @@ impl FileOpener for SpiceJsonOpener {
         let unnest_struct_separator = self.unnest_struct.clone();
         let soda_metadata = self.soda_metadata;
         let source = self.source.clone();
+        let memory_pool = self.memory_pool.clone();
         let file_range = partitioned_file.range.clone();
 
         tracing::trace!(
@@ -285,137 +308,116 @@ impl FileOpener for SpiceJsonOpener {
                 .get_opts(&partitioned_file.object_meta.location, options)
                 .await?;
 
+            let body = BodyScan {
+                projected_schema,
+                projected_flattened_schema,
+                batch_size,
+                format,
+                json_pointer,
+                unnest_struct_separator,
+                soda_metadata,
+                source,
+                location: partitioned_file.object_meta.location.clone(),
+                memory_pool,
+            };
+
             match result.payload {
                 #[cfg(not(target_arch = "wasm32"))]
                 GetResultPayload::File(mut file, _) => {
+                    if file_range.is_some() {
+                        file.seek(SeekFrom::Start(result.range.start as _))?;
+                    }
+                    let start = result.range.start;
+                    let limit = result.range.end - result.range.start;
                     // A compressed file is refused as a compression bomb once it expands
                     // past what real data in its codec compresses to.
-                    let location = &partitioned_file.object_meta.location;
-                    let bytes = if file_range.is_none() {
-                        crate::limits::decoder(file_compression_type, file)?
-                    } else {
-                        file.seek(SeekFrom::Start(result.range.start as _))?;
-                        let limit = result.range.end - result.range.start;
-                        crate::limits::decoder(file_compression_type, file.take(limit as u64))?
-                    };
-
-                    // Buffer the content for SODA auto-detection when Auto
-                    let mut raw_buf = Vec::new();
-                    let mut bytes = bytes;
-                    bytes.read_to_end(&mut raw_buf).map_err(|e| {
-                        crate::limits::locate_refusal(
-                            "JSON",
-                            location,
-                            source.as_ref(),
-                            DataFusionError::from(e),
-                        )
-                    })?;
-
-                    // Check SODA on raw data before json_pointer extraction.
-                    let is_soda = format == Format::Soda
-                        || (format == Format::Auto && is_soda_response(&raw_buf));
-
-                    if is_soda && json_pointer.is_some() {
-                        return Err(DataFusionError::Configuration(
-                            "'json_pointer' cannot be used with SODA format data. \
-                             SODA responses contain their own schema in 'meta.view.columns' \
-                             and data is extracted automatically. \
-                             Remove 'json_pointer' or set 'file_format: json' to treat the file as regular JSON."
-                                .to_string(),
-                        ));
-                    }
-
-                    // SODA format: convert to NDJSON via SodaReader
-                    if is_soda {
-                        let soda = SodaReader::from_vec(&raw_buf, soda_metadata)
-                            .map_err(DataFusionError::from)?;
-                        let reader = ReaderBuilder::new(Arc::clone(&projected_schema))
-                            .with_batch_size(batch_size)
-                            .build(BufReader::new(soda))?;
-                        let stream = futures::stream::iter(reader).boxed();
-                        // Apply flatten if configured (don't early-return to skip it)
-                        if let Some(separator) = &unnest_struct_separator {
-                            let separator = separator.clone();
-                            return Ok(stream
-                                .map(move |batch| {
-                                    batch
-                                        .map(|batch| {
-                                            extract_flattened_from_nested(
-                                                &batch,
-                                                &projected_flattened_schema,
-                                                &separator,
-                                            )
-                                            .unwrap_or(batch)
-                                        })
-                                        .map_err(DataFusionError::from)
-                                })
-                                .boxed());
+                    let decode = |file: std::fs::File| {
+                        if file_range.is_none() {
+                            crate::limits::checked_decoder(file_compression_type, file)
+                        } else {
+                            crate::limits::checked_decoder(
+                                file_compression_type,
+                                file.take(limit as u64),
+                            )
                         }
-                        return Ok(stream.map(|b| b.map_err(DataFusionError::from)).boxed());
+                    };
+                    // A second handle on the file, to read it again from `start` after
+                    // deciding whether an `auto` file is a SODA response.
+                    let reread = if format == Format::Auto && body.json_pointer.is_none() {
+                        Some(file.try_clone()?)
+                    } else {
+                        None
+                    };
+                    let (decoded, mut expansion) = decode(file)?;
+                    let mut reader = BufReader::new(decoded);
+
+                    // Records stream from the file; only a document that must be parsed
+                    // whole is read into memory, under the query memory pool. With a
+                    // `json_pointer`, whether the extracted value is an array is decided
+                    // after extraction.
+                    let mut opens_array = match format {
+                        Format::Auto | Format::Json if body.json_pointer.is_none() => Some(
+                            body_opens_a_json_array(&mut reader)
+                                .map_err(|e| body.locate(DataFusionError::from(e)))?,
+                        ),
+                        _ => None,
+                    };
+                    // A SODA response is told apart from records only by its shape, which
+                    // is decided by reading the file's first JSON value; the file is then
+                    // read again from its start.
+                    let is_soda = match (format, reread) {
+                        (Format::Soda, _) => true,
+                        (Format::Auto, Some(mut reread)) if opens_array == Some(false) => {
+                            let is_soda = body.is_soda_file(reader, expansion.as_ref())?;
+                            reread.seek(SeekFrom::Start(start as _))?;
+                            let (decoded, again) = decode(reread)?;
+                            expansion = again;
+                            reader = BufReader::new(decoded);
+                            opens_array = Some(
+                                body_opens_a_json_array(&mut reader)
+                                    .map_err(|e| body.locate(DataFusionError::from(e)))?,
+                            );
+                            is_soda
+                        }
+                        _ => false,
+                    };
+                    if body.json_pointer.is_some() || is_soda {
+                        let reservation = body.reservation()?;
+                        let raw = http_body_limit::read_to_end(
+                            reader,
+                            http_body_limit::Limit::Reserve(&reservation),
+                        )
+                        .map_err(|e| body.read_error(e))?;
+                        return body.document(raw, reservation);
                     }
 
-                    // Not SODA — apply json_pointer if configured
-                    let buf = if let Some(path) = &json_pointer {
-                        let ptr = JsonPointerReader::from_vec(&raw_buf, path)
-                            .map_err(DataFusionError::from)?;
-                        let mut out = Vec::new();
-                        BufReader::new(ptr)
-                            .read_to_end(&mut out)
-                            .map_err(DataFusionError::from)?;
-                        out
-                    } else {
-                        raw_buf
-                    };
-
-                    let mut buf_reader = BufReader::new(std::io::Cursor::new(buf));
-
-                    // Determine if the content is a JSON array
-                    let is_array = match format {
-                        Format::Array => true,
-                        Format::Jsonl | Format::Object => false,
-                        Format::Soda => unreachable!("handled above"),
-                        Format::Auto | Format::Json => body_opens_a_json_array(&mut buf_reader)?,
-                    };
-
-                    let stream = if is_array {
-                        let adapter = ArrayToNdjson::try_new(buf_reader)?;
-                        let reader = ReaderBuilder::new(Arc::clone(&projected_schema))
-                            .with_batch_size(batch_size)
-                            .build(adapter)?;
-                        futures::stream::iter(reader).boxed()
-                    } else {
-                        let reader = ReaderBuilder::new(Arc::clone(&projected_schema))
-                            .with_batch_size(batch_size)
-                            .build(buf_reader)?;
-                        futures::stream::iter(reader).boxed()
-                    };
-
-                    if let Some(separator) = &unnest_struct_separator {
-                        let separator = separator.clone();
-                        Ok(stream
-                            .map(move |batch| {
-                                batch
-                                    .map(|batch| {
-                                        extract_flattened_from_nested(
-                                            &batch,
-                                            &projected_flattened_schema,
-                                            &separator,
-                                        )
-                                        .unwrap_or(batch)
-                                    })
-                                    .map_err(DataFusionError::from)
-                            })
-                            .boxed())
-                    } else {
-                        Ok(stream.map(|b| b.map_err(DataFusionError::from)).boxed())
-                    }
+                    // The bytes the decoder holds, read since the last batch it emitted,
+                    // are charged to the query memory pool, so one record or batch the
+                    // pool cannot hold fails the query instead of exhausting the process.
+                    let budget = RecordBudget::new(body.reservation()?);
+                    let charged = ChargedReader::new(reader, Arc::clone(&budget));
+                    let is_array = format == Format::Array || opens_array == Some(true);
+                    let batches = body.records(charged, is_array)?;
+                    // The record reader reports a failed read as text; the checks still
+                    // know whether the file was refused.
+                    Ok(batches
+                        .map(move |batch| match batch {
+                            Ok(batch) => {
+                                budget.batch_emitted();
+                                Ok(batch)
+                            }
+                            Err(error) => {
+                                Err(body.refusal(expansion.as_ref(), Some(&*budget), error))
+                            }
+                        })
+                        .boxed())
                 }
                 GetResultPayload::Stream(s) => {
                     // SODA and json_pointer require buffering the full response
                     // because they must parse the entire JSON document.
                     // Auto needs buffering to peek the first byte then decode.
                     // Object needs buffering because the single JSON value may span multiple chunks.
-                    if json_pointer.is_some()
+                    if body.json_pointer.is_some()
                         || matches!(
                             format,
                             Format::Auto | Format::Json | Format::Soda | Format::Object
@@ -426,128 +428,25 @@ impl FileOpener for SpiceJsonOpener {
                             file_compression_type,
                             s.boxed(),
                             "JSON",
-                            &partitioned_file.object_meta.location,
-                            source.as_ref(),
+                            &body.location,
+                            body.source.as_ref(),
                         )?;
-                        let chunks: Vec<bytes::Bytes> = decompressed.try_collect().await?;
-
-                        let total_len: usize = chunks.iter().map(bytes::Bytes::len).sum();
-                        let mut all_bytes = Vec::with_capacity(total_len);
-                        for chunk in &chunks {
-                            all_bytes.extend_from_slice(chunk);
-                        }
-
-                        // Check SODA on raw data before json_pointer extraction
-                        let is_soda = format == Format::Soda
-                            || (format == Format::Auto && is_soda_response(&all_bytes));
-
-                        if is_soda && json_pointer.is_some() {
-                            return Err(DataFusionError::Configuration(
-                                "'json_pointer' cannot be used with SODA format data. \
-                                 SODA responses contain their own schema in 'meta.view.columns' \
-                                 and data is extracted automatically. \
-                                 Remove 'json_pointer' or set 'file_format: json' to treat the file as regular JSON."
-                                    .to_string(),
-                            ));
-                        }
-
-                        if is_soda {
-                            let soda = SodaReader::from_vec(&all_bytes, soda_metadata)
-                                .map_err(DataFusionError::from)?;
-                            let reader = ReaderBuilder::new(Arc::clone(&projected_schema))
-                                .with_batch_size(batch_size)
-                                .build(BufReader::new(soda))?;
-                            let stream = futures::stream::iter(reader).boxed();
-                            // Apply flatten if configured
-                            if let Some(separator) = &unnest_struct_separator {
-                                let separator = separator.clone();
-                                return Ok(stream
-                                    .map(move |batch| {
-                                        batch
-                                            .map(|batch| {
-                                                extract_flattened_from_nested(
-                                                    &batch,
-                                                    &projected_flattened_schema,
-                                                    &separator,
-                                                )
-                                                .unwrap_or(batch)
-                                            })
-                                            .map_err(DataFusionError::from)
-                                    })
-                                    .boxed());
-                            }
-                            return Ok(stream.map(|b| b.map_err(DataFusionError::from)).boxed());
-                        }
-
-                        // Not SODA — apply json_pointer if configured
-                        let processed_bytes = if let Some(path) = &json_pointer {
-                            let ptr = JsonPointerReader::from_vec(&all_bytes, path)
-                                .map_err(DataFusionError::from)?;
-                            let mut out = Vec::new();
-                            BufReader::new(ptr)
-                                .read_to_end(&mut out)
-                                .map_err(DataFusionError::from)?;
-                            out
-                        } else {
-                            all_bytes
-                        };
-
-                        let mut buf_reader = BufReader::new(std::io::Cursor::new(processed_bytes));
-
-                        let is_array = match format {
-                            Format::Array => true,
-                            Format::Jsonl | Format::Object => false,
-                            Format::Soda => unreachable!("handled above"),
-                            Format::Auto | Format::Json => {
-                                body_opens_a_json_array(&mut buf_reader)?
-                            }
-                        };
-
-                        let stream = if is_array {
-                            let adapter = ArrayToNdjson::try_new(buf_reader)?;
-                            let reader = ReaderBuilder::new(Arc::clone(&projected_schema))
-                                .with_batch_size(batch_size)
-                                .build(adapter)?;
-                            futures::stream::iter(reader).boxed()
-                        } else {
-                            let reader = ReaderBuilder::new(Arc::clone(&projected_schema))
-                                .with_batch_size(batch_size)
-                                .build(buf_reader)?;
-                            futures::stream::iter(reader).boxed()
-                        };
-
-                        if let Some(separator) = &unnest_struct_separator {
-                            let separator = separator.clone();
-                            Ok(stream
-                                .map(move |batch| {
-                                    batch
-                                        .map(|batch| {
-                                            extract_flattened_from_nested(
-                                                &batch,
-                                                &projected_flattened_schema,
-                                                &separator,
-                                            )
-                                            .unwrap_or(batch)
-                                        })
-                                        .map_err(DataFusionError::from)
-                                })
-                                .boxed())
-                        } else {
-                            Ok(stream.map(|b| b.map_err(DataFusionError::from)).boxed())
-                        }
+                        let reservation = body.reservation()?;
+                        let raw = body.collect(decompressed, &reservation).await?;
+                        body.document(raw, reservation)
                     } else {
-                        // JSONL, Array, and Object can stream without buffering
+                        // JSONL and Array stream without buffering
                         let s = s.map_err(DataFusionError::from);
 
-                        let decoder = ReaderBuilder::new(Arc::clone(&projected_schema))
+                        let decoder = ReaderBuilder::new(Arc::clone(&body.projected_schema))
                             .with_batch_size(batch_size)
                             .build_decoder()?;
                         let input = crate::limits::decoded_stream(
                             file_compression_type,
                             s.boxed(),
                             "JSON",
-                            &partitioned_file.object_meta.location,
-                            source.as_ref(),
+                            &body.location,
+                            body.source.as_ref(),
                         )?
                         .fuse();
 
@@ -556,8 +455,8 @@ impl FileOpener for SpiceJsonOpener {
                             DecoderDeserializer::new(SpiceJsonDecoder::new(
                                 decoder,
                                 matches!(format, Format::Array),
-                                unnest_struct_separator,
-                                projected_flattened_schema,
+                                body.unnest_struct_separator,
+                                body.projected_flattened_schema,
                             )),
                         )
                         .map(|b| b.map_err(DataFusionError::from))
@@ -566,6 +465,336 @@ impl FileOpener for SpiceJsonOpener {
                 }
             }
         }))
+    }
+}
+
+/// A stream of the record batches read from one file.
+type Batches = BoxStream<'static, Result<RecordBatch>>;
+
+/// How one file's decoded body is read into record batches.
+struct BodyScan {
+    projected_schema: SchemaRef,
+    projected_flattened_schema: SchemaRef,
+    batch_size: usize,
+    format: Format,
+    json_pointer: Option<String>,
+    unnest_struct_separator: Option<String>,
+    soda_metadata: bool,
+    source: Option<crate::limits::SourceLabel>,
+    location: Path,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
+}
+
+impl BodyScan {
+    /// A reservation on the query memory pool for a document this file's scan must hold
+    /// whole.
+    fn reservation(&self) -> Result<MemoryReservation> {
+        let Some(pool) = &self.memory_pool else {
+            return Err(DataFusionError::Internal(format!(
+                "The JSON scan of '{}' was planned without a query memory pool to hold the \
+                 file in",
+                self.location
+            )));
+        };
+        Ok(MemoryConsumer::new(format!("JSON scan of '{}'", self.location)).register(pool))
+    }
+
+    /// `error`, or the error naming this file when a check refused it.
+    fn locate(&self, error: DataFusionError) -> DataFusionError {
+        crate::limits::locate_refusal("JSON", &self.location, self.source.as_ref(), error)
+    }
+
+    /// The error for a whole-document read of this file that failed or was refused.
+    fn read_error(&self, error: http_body_limit::Error) -> DataFusionError {
+        match error {
+            http_body_limit::Error::Io { source } => self.locate(DataFusionError::IoError(source)),
+            refused => {
+                crate::limits::refused("JSON", &self.location, self.source.as_ref(), &refused)
+            }
+        }
+    }
+
+    /// The error for a document of this file that the query memory pool cannot hold.
+    fn memory_refusal(&self, error: DataFusionError) -> DataFusionError {
+        self.read_error(http_body_limit::Error::MemoryLimit { source: error })
+    }
+
+    /// Reads `stream` whole, charging every chunk to `reservation` before it is held. On
+    /// success the reservation holds exactly the returned bytes.
+    async fn collect(
+        &self,
+        mut stream: BoxStream<'static, Result<Bytes>>,
+        reservation: &MemoryReservation,
+    ) -> Result<Vec<u8>> {
+        let mut chunks = Vec::new();
+        let mut total = 0usize;
+        while let Some(chunk) = stream.try_next().await? {
+            reservation
+                .try_grow(chunk.len())
+                .map_err(|e| self.memory_refusal(e))?;
+            total += chunk.len();
+            chunks.push(chunk);
+        }
+        // The join holds the data twice until the chunks are released.
+        reservation
+            .try_grow(total)
+            .map_err(|e| self.memory_refusal(e))?;
+        let mut joined = Vec::with_capacity(total);
+        for chunk in &chunks {
+            joined.extend_from_slice(chunk);
+        }
+        drop(chunks);
+        reservation.shrink(total);
+        Ok(joined)
+    }
+
+    /// Releases the charge on `reservation` for `raw`, once what was built from it holds
+    /// its own charge.
+    fn release(reservation: &MemoryReservation, raw: Vec<u8>) {
+        let raw_bytes = raw.len();
+        drop(raw);
+        reservation.shrink(raw_bytes.min(reservation.size()));
+    }
+
+    /// The error for this file's scan failing with `error`: the refusal, when the
+    /// compression check (`expansion`) or the query memory pool (`budget`) refused the
+    /// file, or else `error` naming the file when a check refused it.
+    fn refusal(
+        &self,
+        expansion: Option<&Expansion>,
+        budget: Option<&RecordBudget>,
+        error: DataFusionError,
+    ) -> DataFusionError {
+        let refusal = expansion
+            .and_then(Expansion::refused)
+            .or_else(|| budget.and_then(RecordBudget::refusal));
+        match refusal {
+            Some(refusal) => {
+                crate::limits::refused("JSON", &self.location, self.source.as_ref(), &refusal)
+            }
+            None => self.locate(error),
+        }
+    }
+
+    /// The error for a document of this file that could not be converted to records.
+    fn convert_error(&self, error: std::io::Error) -> DataFusionError {
+        self.locate(DataFusionError::IoError(error))
+    }
+
+    /// Whether the `auto` file `reader` reads, past any byte order mark and leading
+    /// whitespace, is a SODA response. Only its first JSON value is read, and the bytes
+    /// read are charged to the query memory pool while deciding.
+    fn is_soda_file<R: BufRead + Send>(
+        &self,
+        reader: R,
+        expansion: Option<&Expansion>,
+    ) -> Result<bool> {
+        let budget = RecordBudget::new(self.reservation()?);
+        let charged = ChargedReader::new(reader, Arc::clone(&budget));
+        crate::is_soda_reader(charged).map_err(|error| {
+            self.refusal(expansion, Some(&*budget), DataFusionError::IoError(error))
+        })
+    }
+
+    /// Whether `reader`, positioned at the start of the records, holds a JSON array.
+    fn opens_array<R: BufRead>(&self, reader: &mut R) -> Result<bool> {
+        match self.format {
+            Format::Array => Ok(true),
+            Format::Jsonl | Format::Object | Format::Soda => Ok(false),
+            Format::Auto | Format::Json => body_opens_a_json_array(reader).map_err(Into::into),
+        }
+    }
+
+    /// The batches of a document read whole into `raw`, which `reservation` holds the
+    /// charge for. The batches keep the charge until they are dropped.
+    fn document(&self, raw: Vec<u8>, reservation: MemoryReservation) -> Result<Batches> {
+        // Check SODA on raw data before json_pointer extraction.
+        let is_soda =
+            self.format == Format::Soda || (self.format == Format::Auto && is_soda_response(&raw));
+
+        if is_soda && self.json_pointer.is_some() {
+            return Err(DataFusionError::Configuration(
+                "'json_pointer' cannot be used with SODA format data. \
+                 SODA responses contain their own schema in 'meta.view.columns' \
+                 and data is extracted automatically. \
+                 Remove 'json_pointer' or set 'file_format: json' to treat the file as regular JSON."
+                    .to_string(),
+            ));
+        }
+
+        // SODA format: convert to NDJSON via SodaReader
+        if is_soda {
+            let soda =
+                SodaReader::from_slice_reserved(&raw, self.soda_metadata, Some(&reservation))
+                    .map_err(|e| self.convert_error(e))?;
+            Self::release(&reservation, raw);
+            return Ok(held(
+                self.records(BufReader::new(soda), false)?,
+                reservation,
+            ));
+        }
+
+        // Not SODA — apply json_pointer if configured
+        if let Some(path) = &self.json_pointer {
+            let pointed = JsonPointerReader::from_slice_reserved(&raw, path, Some(&reservation))
+                .map_err(|e| self.convert_error(e))?;
+            Self::release(&reservation, raw);
+            let mut reader = BufReader::new(pointed);
+            let is_array = self.opens_array(&mut reader)?;
+            return Ok(held(self.records(reader, is_array)?, reservation));
+        }
+
+        let mut reader = BufReader::new(std::io::Cursor::new(raw));
+        let is_array = self.opens_array(&mut reader)?;
+        Ok(held(self.records(reader, is_array)?, reservation))
+    }
+
+    /// The batches of the records `reader` holds: an array's elements when `is_array`,
+    /// else newline-delimited or concatenated values.
+    fn records<R: BufRead + Send + 'static>(&self, reader: R, is_array: bool) -> Result<Batches> {
+        let builder =
+            ReaderBuilder::new(Arc::clone(&self.projected_schema)).with_batch_size(self.batch_size);
+        let stream = if is_array {
+            let adapter = ArrayToNdjson::try_new(reader)?;
+            futures::stream::iter(builder.build(adapter)?).boxed()
+        } else {
+            futures::stream::iter(builder.build(reader)?).boxed()
+        };
+
+        let separator = self.unnest_struct_separator.clone();
+        let projected_flattened_schema = Arc::clone(&self.projected_flattened_schema);
+        Ok(stream
+            .map(move |batch| {
+                let batch = batch.map_err(DataFusionError::from)?;
+                Ok(match &separator {
+                    Some(separator) => extract_flattened_from_nested(
+                        &batch,
+                        &projected_flattened_schema,
+                        separator,
+                    )
+                    .unwrap_or(batch),
+                    None => batch,
+                })
+            })
+            .boxed())
+    }
+}
+
+/// `batches`, holding `reservation` until they are dropped.
+fn held(batches: Batches, reservation: MemoryReservation) -> Batches {
+    HeldBatches {
+        batches,
+        _reservation: reservation,
+    }
+    .boxed()
+}
+
+/// Batches read from a document held in memory, which keep the document's charge on the
+/// query memory pool for as long as they can still read it.
+struct HeldBatches {
+    batches: Batches,
+    _reservation: MemoryReservation,
+}
+
+impl Stream for HeldBatches {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.batches.poll_next_unpin(cx)
+    }
+}
+
+/// What a local file's records hold in the query memory pool while they are decoded:
+/// the bytes read from the file since the decoder last emitted a batch, which it holds
+/// until it emits the batch they make, and the bytes read ahead into the read buffer.
+struct RecordBudget {
+    reservation: MemoryReservation,
+    /// The bytes consumed from the read buffer since the last batch was emitted.
+    consumed: AtomicUsize,
+    /// What the pool said when it refused to hold more, for the error the scan returns.
+    refused: OnceLock<String>,
+}
+
+impl RecordBudget {
+    fn new(reservation: MemoryReservation) -> Arc<Self> {
+        Arc::new(Self {
+            reservation,
+            consumed: AtomicUsize::new(0),
+            refused: OnceLock::new(),
+        })
+    }
+
+    /// Charges `bytes` read into the read buffer, failing the read when the pool cannot
+    /// hold them.
+    fn grow(&self, bytes: usize) -> std::io::Result<()> {
+        self.reservation.try_grow(bytes).map_err(|source| {
+            // Only the first refusal is kept; a later one says the same.
+            let _ = self.refused.set(source.to_string());
+            http_body_limit::into_io(http_body_limit::Error::MemoryLimit { source })
+        })
+    }
+
+    /// Releases the bytes the batch just emitted was decoded from.
+    fn batch_emitted(&self) {
+        let consumed = self.consumed.swap(0, Ordering::Relaxed);
+        self.reservation
+            .shrink(consumed.min(self.reservation.size()));
+    }
+
+    /// The refusal, when the pool refused to hold the bytes a read needed.
+    fn refusal(&self) -> Option<http_body_limit::Error> {
+        self.refused
+            .get()
+            .map(|text| http_body_limit::Error::MemoryLimit {
+                source: DataFusionError::ResourcesExhausted(text.clone()),
+            })
+    }
+}
+
+/// A reader of `inner` that charges each byte to a [`RecordBudget`] once it is read into
+/// the read buffer, before a decoder sees it.
+struct ChargedReader<R> {
+    inner: R,
+    budget: Arc<RecordBudget>,
+    /// The bytes of `inner`'s read buffer already charged and not yet consumed.
+    exposed: usize,
+}
+
+impl<R> ChargedReader<R> {
+    fn new(inner: R, budget: Arc<RecordBudget>) -> Self {
+        Self {
+            inner,
+            budget,
+            exposed: 0,
+        }
+    }
+}
+
+impl<R: BufRead> BufRead for ChargedReader<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        let buf = self.inner.fill_buf()?;
+        if buf.len() > self.exposed {
+            self.budget.grow(buf.len() - self.exposed)?;
+            self.exposed = buf.len();
+        }
+        Ok(buf)
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.inner.consume(amount);
+        let amount = amount.min(self.exposed);
+        self.exposed -= amount;
+        self.budget.consumed.fetch_add(amount, Ordering::Relaxed);
+    }
+}
+
+impl<R: BufRead> Read for ChargedReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let available = self.fill_buf()?;
+        let n = available.len().min(out.len());
+        out[..n].copy_from_slice(&available[..n]);
+        self.consume(n);
+        Ok(n)
     }
 }
 

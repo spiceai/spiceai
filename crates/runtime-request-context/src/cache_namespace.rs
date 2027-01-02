@@ -28,6 +28,9 @@ limitations under the License.
 //!   health checks) → [`CacheNamespace::System`].
 //! - Authenticated principal → [`CacheNamespace::Principal`] keyed on the
 //!   principal's stable opaque id.
+//! - A request whose extensions carry the caller's own credentials for a
+//!   source (Databricks user tokens) → a [`CacheNamespace::Principal`] keyed on
+//!   the scope above and a fingerprint of those credentials.
 //!
 //! See `plans/per-user-cache-option-1-namespace.md` and issue #10680 for the
 //! full design.
@@ -122,6 +125,113 @@ impl CacheNamespace {
             CacheNamespace::System => "system",
         }
     }
+
+    /// Encodes this namespace for [`CLUSTER_CACHE_NAMESPACE_HEADER`]: `public`,
+    /// `system`, or `principal:` followed by the principal's opaque id as lower-case
+    /// hex, so any id fits in a header value. Decoded by
+    /// [`Self::from_forwarded_header_value`].
+    #[must_use]
+    pub fn to_forwarded_header_value(&self) -> String {
+        match self {
+            CacheNamespace::Public => FORWARDED_PUBLIC.to_string(),
+            CacheNamespace::System => FORWARDED_SYSTEM.to_string(),
+            CacheNamespace::Principal(id) => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut value =
+                    String::with_capacity(FORWARDED_PRINCIPAL_PREFIX.len() + id.len() * 2);
+                value.push_str(FORWARDED_PRINCIPAL_PREFIX);
+                for byte in id.as_bytes() {
+                    value.push(char::from(HEX[usize::from(byte >> 4)]));
+                    value.push(char::from(HEX[usize::from(byte & 0x0f)]));
+                }
+                value
+            }
+        }
+    }
+
+    /// Decodes a value written by [`Self::to_forwarded_header_value`]. `None` for
+    /// anything else, including a principal with an empty id, odd-length or non-hex
+    /// digits, or an id that is not UTF-8.
+    #[must_use]
+    pub fn from_forwarded_header_value(value: &str) -> Option<Self> {
+        match value {
+            FORWARDED_PUBLIC => return Some(CacheNamespace::Public),
+            FORWARDED_SYSTEM => return Some(CacheNamespace::System),
+            _ => {}
+        }
+        let hex = value.strip_prefix(FORWARDED_PRINCIPAL_PREFIX)?;
+        if hex.is_empty() || !hex.len().is_multiple_of(2) {
+            return None;
+        }
+        let digit = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        let bytes = hex
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[high, low]| Some((digit(high)? << 4) | digit(low)?))
+            .collect::<Option<Vec<u8>>>()?;
+        let id = String::from_utf8(bytes).ok()?;
+        Some(CacheNamespace::Principal(Arc::from(id)))
+    }
+}
+
+/// The gRPC metadata header a cluster scheduler sends with each scan it runs on an
+/// executor, carrying the [`CacheNamespace`] of the request the scan is for. The
+/// scheduler forwards no caller credentials, so without it the executor would scope
+/// every scheduler scan to one namespace and callers would share caching-mode
+/// acceleration entries. Encoded by [`CacheNamespace::to_forwarded_header_value`].
+///
+/// An executor honors it only from the scheduler on its cluster Flight server (see
+/// [`ForwardedCacheNamespace`]); every other listener ignores it.
+pub const CLUSTER_CACHE_NAMESPACE_HEADER: &str = "spice-cluster-cache-namespace";
+
+const FORWARDED_PUBLIC: &str = "public";
+const FORWARDED_SYSTEM: &str = "system";
+const FORWARDED_PRINCIPAL_PREFIX: &str = "principal:";
+
+/// The [`CacheNamespace`] of the request a cluster scheduler ran a scan for, set on
+/// the executor's [`crate::RequestContext`] by its cluster Flight server from
+/// [`CLUSTER_CACHE_NAMESPACE_HEADER`] once the sender is identified as the scheduler.
+/// [`crate::RequestContext::cache_namespace`] returns it in place of the namespace
+/// the executor would derive from the scheduler's connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardedCacheNamespace(pub CacheNamespace);
+
+impl crate::Extension for ForwardedCacheNamespace {
+    /// The forwarded namespace already carries the scheduler request's credential scope, and
+    /// [`crate::RequestContext::cache_namespace`] returns it before folding in any other
+    /// extension's scope, so it adds none of its own.
+    fn results_cache_scope(&self) -> Option<&str> {
+        None
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Set on a request an executor's cluster Flight server accepted without a
+/// [`ForwardedCacheNamespace`]: from a peer executor, whose header is not trusted, or from
+/// a node that sent none. The request's own connection names no caller, so the namespace
+/// [`crate::RequestContext::cache_namespace`] derives from it is shared by every caller
+/// that reaches the executor this way, and data cached per caller must not serve it (see
+/// [`crate::RequestContext::cache_namespace_names_no_caller`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnknownClusterCaller;
+
+impl crate::Extension for UnknownClusterCaller {
+    fn results_cache_scope(&self) -> Option<&str> {
+        None
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 #[cfg(test)]
@@ -192,6 +302,56 @@ mod tests {
         assert_ne!(
             CacheNamespace::Public.storage_id(),
             CacheNamespace::System.storage_id(),
+        );
+    }
+
+    #[test]
+    fn forwarded_header_value_round_trips_every_variant() {
+        for namespace in [
+            CacheNamespace::Public,
+            CacheNamespace::System,
+            CacheNamespace::Principal(Arc::from("apikey:0123456789abcdef")),
+            CacheNamespace::Principal(Arc::from("oidc:issuer/sub with spaces \u{e9}")),
+        ] {
+            let value = namespace.to_forwarded_header_value();
+            assert!(
+                http::HeaderValue::from_str(&value).is_ok(),
+                "{value} must be a valid header value"
+            );
+            assert_eq!(
+                CacheNamespace::from_forwarded_header_value(&value),
+                Some(namespace),
+            );
+        }
+        assert_eq!(
+            CacheNamespace::Principal(Arc::from("ab")).to_forwarded_header_value(),
+            "principal:6162",
+        );
+    }
+
+    #[test]
+    fn forwarded_header_value_rejects_malformed_values() {
+        for value in [
+            "",
+            "shared",
+            "Public",
+            "principal:",
+            "principal:6",
+            "principal:zz",
+            "principal:6G",
+            "principal:ff",
+            "apikey:abc",
+        ] {
+            assert_eq!(
+                CacheNamespace::from_forwarded_header_value(value),
+                None,
+                "{value:?} must not decode"
+            );
+        }
+        // A principal id that spells another variant's encoding stays a principal.
+        assert_eq!(
+            CacheNamespace::from_forwarded_header_value("principal:7075626c6963"),
+            Some(CacheNamespace::Principal(Arc::from("public"))),
         );
     }
 }

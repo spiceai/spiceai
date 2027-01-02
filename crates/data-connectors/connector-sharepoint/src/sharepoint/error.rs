@@ -67,6 +67,20 @@ pub enum Error {
     DocumentParsing { source: document_parse::Error },
 
     #[snafu(display(
+        "Failed to read SharePoint file '{name}': {source}. Raise `runtime.query.memory_limit`, or select fewer files or columns without `content`. See: https://spiceai.org/docs/reference/memory"
+    ))]
+    FileContentMemoryLimit {
+        name: String,
+        source: http_body_limit::Error,
+    },
+
+    #[snafu(display("Failed to read SharePoint file '{name}': {source}"))]
+    FileContentRead {
+        name: String,
+        source: http_body_limit::Error,
+    },
+
+    #[snafu(display(
         "Failed to list SharePoint drive items: the Microsoft Graph response is not a list of drive items: {source}. Report this at https://github.com/spiceai/spiceai/issues"
     ))]
     InvalidDriveItemPage { source: serde_json::Error },

@@ -21,6 +21,7 @@ use serde::Deserialize;
 use snafu::prelude::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 use std::{fmt, sync::Arc};
 #[cfg(feature = "databricks")]
@@ -936,14 +937,17 @@ pub async fn get_m2m_token_provider(
     token_provider_registry: &Arc<TokenProviderRegistry>,
 ) -> Result<Arc<dyn TokenProvider>, Error> {
     token_provider_registry
-        .get_or_create_provider(format!("databricks_m2m_{endpoint}_{client_id}"), || async {
-            DatabricksM2MTokenProvider::try_new(
-                endpoint.to_string(),
-                client_id.to_string(),
-                client_secret.clone(),
-            )
-            .await
-        })
+        .get_or_create_provider(
+            m2m_token_provider_key(endpoint, client_id, client_secret.expose_secret()),
+            || async {
+                DatabricksM2MTokenProvider::try_new(
+                    endpoint.to_string(),
+                    client_id.to_string(),
+                    client_secret.clone(),
+                )
+                .await
+            },
+        )
         .await
         .map_err(|e| Error::UnableToGetToken {
             source: Box::new(e),
@@ -960,7 +964,7 @@ pub async fn get_u2m_token_provider(
     // Building a U2M provider cannot fail, so neither can the lookup.
     let Ok(provider) = token_provider_registry
         .get_or_create_provider::<DatabricksU2MTokenProvider, std::convert::Infallible, _, _>(
-            format!("databricks_u2m_{endpoint}_{client_id}"),
+            u2m_token_provider_key(endpoint, client_id),
             || async {
                 Ok(DatabricksU2MTokenProvider::new(
                     endpoint.to_string(),
@@ -970,6 +974,35 @@ pub async fn get_u2m_token_provider(
         )
         .await;
     Ok(provider)
+}
+
+/// Keys the per-process fingerprints of service principal secrets in
+/// [`m2m_token_provider_key`], so a key in a log line cannot be checked against a guessed secret.
+static M2M_SECRET_FINGERPRINT_KEY: LazyLock<[u8; blake3::KEY_LEN]> = LazyLock::new(rand::random);
+
+/// The [`TokenProviderRegistry`] key of the M2M token provider a component with these credentials
+/// shares.
+///
+/// An M2M provider requests and refreshes tokens from one workspace with one secret, and every
+/// component that receives it sends those tokens to its own `databricks_endpoint`. So a component
+/// shares a provider only when it names the same workspace, client ID and secret: one naming
+/// another workspace never receives a token issued for this one, and one that knows the client ID
+/// but not the secret never borrows the service principal's token. The secret appears only as a
+/// keyed fingerprint. The endpoint and client ID are quoted, so no other pair of them spells the
+/// same key.
+#[must_use]
+pub fn m2m_token_provider_key(endpoint: &str, client_id: &str, client_secret: &str) -> String {
+    let fingerprint =
+        blake3::keyed_hash(&M2M_SECRET_FINGERPRINT_KEY, client_secret.as_bytes()).to_hex();
+    format!("databricks_m2m_{endpoint:?}_{client_id:?}_{fingerprint}")
+}
+
+/// The [`TokenProviderRegistry`] key of the U2M token provider a component with this client ID
+/// shares. It names the workspace, like [`m2m_token_provider_key`], so components of different
+/// workspaces never share one.
+#[must_use]
+pub fn u2m_token_provider_key(endpoint: &str, client_id: &str) -> String {
+    format!("databricks_u2m_{endpoint:?}_{client_id:?}")
 }
 
 #[cfg(all(test, feature = "databricks"))]

@@ -20,6 +20,8 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, Read};
 use std::sync::{Arc, Mutex};
 
+use datafusion::execution::memory_pool::MemoryReservation;
+
 /* -------------------------------------------------------------
 Tee: duplicates every byte read so we can replay it later
 -----------------------------------------------------------*/
@@ -616,22 +618,44 @@ impl JsonPointerReader {
     /// Returns an error if the bytes cannot be parsed as valid JSON or the pointer
     /// path does not resolve to a value.
     pub fn from_vec(buf: &[u8], path: &str) -> io::Result<Self> {
+        Self::from_slice_reserved(buf, path, None)
+    }
+
+    /// [`Self::from_vec`], charging the extracted value to `reservation` before it is
+    /// held.
+    ///
+    /// The document is walked without being parsed into a [`serde_json::Value`], so
+    /// extraction holds only the extracted value: its source text, with the whitespace
+    /// between tokens removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bytes cannot be parsed as valid JSON, the pointer path
+    /// does not resolve to a value, or `reservation`'s pool cannot hold the value (an
+    /// error carrying [`http_body_limit::Error::MemoryLimit`]).
+    pub fn from_slice_reserved(
+        buf: &[u8],
+        path: &str,
+        reservation: Option<&MemoryReservation>,
+    ) -> io::Result<Self> {
         // Strip leading UTF-8 BOM if present so serde_json can parse the input.
         let buf = buf.strip_prefix(&UTF8_BOM).unwrap_or(buf);
 
         // An empty pointer means "the whole document" per RFC 6901.
         if path.is_empty() {
+            charge(reservation, buf.len())?;
             return Ok(Self {
                 inner: io::Cursor::new(buf.to_vec()),
             });
         }
 
-        let value: serde_json::Value = serde_json::from_slice(buf).map_err(|e| {
+        let parse_error = |e: &dyn std::fmt::Display| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Failed to parse JSON for json_pointer extraction: {e}"),
             )
-        })?;
+        };
+        let text = std::str::from_utf8(buf).map_err(|e| parse_error(&e))?;
 
         // Normalise: ensure the pointer starts with '/'
         let pointer = if path.starts_with('/') {
@@ -639,20 +663,36 @@ impl JsonPointerReader {
         } else {
             format!("/{path}")
         };
+        // The reference tokens, unescaped as RFC 6901 and `serde_json::Value::pointer` do.
+        let tokens: Vec<String> = pointer
+            .split('/')
+            .skip(1)
+            .map(|token| token.replace("~1", "/").replace("~0", "~"))
+            .collect();
 
-        let current = value.pointer(&pointer).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("json_pointer '{pointer}' not found in JSON (RFC 6901 JSON Pointer)"),
-            )
-        })?;
+        let current = crate::doc_scan::pointer(text, &tokens)
+            .map_err(|e| parse_error(&e))?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("json_pointer '{pointer}' not found in JSON (RFC 6901 JSON Pointer)"),
+                )
+            })?;
 
-        let extracted = serde_json::to_vec(current)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let source = current.get().as_bytes();
+        charge(reservation, source.len())?;
+        let mut extracted = Vec::with_capacity(source.len());
+        crate::doc_scan::minify_into(source, &mut extracted);
 
         Ok(Self {
             inner: io::Cursor::new(extracted),
         })
+    }
+
+    /// How many bytes of the extracted value this reader holds in memory.
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.inner.get_ref().len()
     }
 }
 
@@ -812,22 +852,40 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 /// - `meta`: an object containing at least one child object (e.g. `view`)
 /// - `data`: an array of row arrays
 ///
-/// This fully parses the JSON via `serde_json::from_slice` to inspect its structure,
-/// so it should only be called on already-buffered data.
+/// The whole buffer is checked as one JSON value, by walking it rather than parsing it
+/// into a [`serde_json::Value`], so the check holds nothing but the buffer. Where a key
+/// repeats in an object, the last occurrence decides.
 pub fn is_soda_response(buf: &[u8]) -> bool {
     let buf = buf.strip_prefix(&UTF8_BOM).unwrap_or(buf);
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(buf) else {
-        return false;
-    };
-    let has_meta_with_child_object = value
-        .get("meta")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|m| m.values().any(serde_json::Value::is_object));
-    let has_data_array = value
-        .get("data")
-        .and_then(serde_json::Value::as_array)
-        .is_some();
-    has_meta_with_child_object && has_data_array
+    std::str::from_utf8(buf).is_ok_and(crate::doc_scan::is_soda_text)
+}
+
+/// Whether `reader` holds a SODA response, by the rule [`is_soda_response`] applies,
+/// reading only as far as deciding needs: newline-delimited records are read only to the
+/// end of the first record. A leading UTF-8 BOM must already have been consumed.
+///
+/// # Errors
+///
+/// Returns the error reading `reader` failed with.
+pub fn is_soda_reader<R: Read>(reader: R) -> io::Result<bool> {
+    crate::doc_scan::is_soda_reader(reader)
+}
+
+/// Charges `bytes` to `reservation`, when there is one, before they are held.
+fn charge(reservation: Option<&MemoryReservation>, bytes: usize) -> io::Result<()> {
+    match reservation {
+        Some(reservation) => reservation.try_grow(bytes).map_err(|source| {
+            http_body_limit::into_io(http_body_limit::Error::MemoryLimit { source })
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Releases `bytes` that [`charge`] charged to `reservation`.
+fn release(reservation: Option<&MemoryReservation>, bytes: usize) {
+    if let Some(reservation) = reservation {
+        reservation.shrink(bytes.min(reservation.size()));
+    }
 }
 
 /// Build an Arrow [`Field`] for a Socrata column.
@@ -930,9 +988,97 @@ pub fn soda_schema_from_meta(
 /// Internal columns with `dataTypeName == "meta_data"` are excluded.
 #[derive(Debug)]
 pub struct SodaReader {
-    inner: io::Cursor<Vec<u8>>,
+    /// The converted rows, in blocks of at least [`NDJSON_BLOCK_BYTES`], so building
+    /// them never copies what was already built.
+    blocks: VecDeque<Vec<u8>>,
+    /// How far the front block has been read.
+    offset: usize,
+    /// The bytes of converted rows built, read or not.
+    len: usize,
     schema: Schema,
     row_count: usize,
+}
+
+/// The least size of a [`SodaReader`] block.
+const NDJSON_BLOCK_BYTES: usize = 64 * 1024;
+
+/// The bytes of memory charged, for each byte of a SODA cell holding an object or
+/// array, while the cell is parsed into a [`serde_json::Value`] to be converted. A
+/// `Value` takes about 100 bytes for each byte of the densest JSON (`[{"":0},...]`,
+/// where each element is a map allocation of hundreds of bytes); this bounds it.
+const VALUE_BYTES_PER_NESTED_CELL_BYTE: usize = 128;
+
+/// Converted SODA rows, each block charged to `reservation` before it is allocated.
+struct NdjsonBlocks<'r> {
+    blocks: VecDeque<Vec<u8>>,
+    len: usize,
+    reservation: Option<&'r MemoryReservation>,
+}
+
+impl NdjsonBlocks<'_> {
+    fn push(&mut self, row: &[u8]) -> io::Result<()> {
+        let fits = self
+            .blocks
+            .back()
+            .is_some_and(|block| block.capacity() - block.len() >= row.len());
+        if !fits {
+            let capacity = row.len().max(NDJSON_BLOCK_BYTES);
+            charge(self.reservation, capacity)?;
+            self.blocks.push_back(Vec::with_capacity(capacity));
+        }
+        if let Some(block) = self.blocks.back_mut() {
+            block.extend_from_slice(row);
+        }
+        self.len += row.len();
+        Ok(())
+    }
+}
+
+/// Writes the SODA cell `cell` (`None` past the end of a short row) to `out` as JSON:
+/// for a `Utf8` column, a value that is not a string or null becomes the string of its
+/// compact JSON text, so Arrow's reader does not fail on the type mismatch.
+fn write_soda_cell(
+    out: &mut Vec<u8>,
+    cell: Option<&RawValue>,
+    utf8: bool,
+    reservation: Option<&MemoryReservation>,
+) -> io::Result<()> {
+    let Some(cell) = cell else {
+        out.extend_from_slice(b"null");
+        return Ok(());
+    };
+    let text = cell.get();
+    let nested = matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['));
+    let held = if nested {
+        text.len().saturating_mul(VALUE_BYTES_PER_NESTED_CELL_BYTE)
+    } else {
+        text.len()
+    };
+    charge(reservation, held)?;
+    let written = convert_soda_cell(out, text, utf8);
+    release(reservation, held);
+    written
+}
+
+/// Writes the SODA cell whose source text is `text` to `out`, as [`write_soda_cell`]
+/// describes.
+fn convert_soda_cell(out: &mut Vec<u8>, text: &str, utf8: bool) -> io::Result<()> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Failed to parse SODA JSON response: {e}"),
+        )
+    })?;
+    let value = if utf8
+        && !matches!(
+            value,
+            serde_json::Value::Null | serde_json::Value::String(_)
+        ) {
+        serde_json::Value::String(value.to_string())
+    } else {
+        value
+    };
+    serde_json::to_writer(out, &value).map_err(io::Error::from)
 }
 
 impl SodaReader {
@@ -962,103 +1108,126 @@ impl SodaReader {
     /// Returns an error if the bytes cannot be parsed as valid JSON or are not
     /// a valid SODA response.
     pub fn from_vec(buf: &[u8], include_metadata: bool) -> io::Result<Self> {
+        Self::from_slice_reserved(buf, include_metadata, None)
+    }
+
+    /// [`Self::from_vec`], charging what conversion holds to `reservation` before it is
+    /// held: the converted rows, and each cell while it is converted.
+    ///
+    /// The response is walked without being parsed into a [`serde_json::Value`]; only
+    /// the cells the rows keep are parsed, one at a time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bytes cannot be parsed as valid JSON, are not a valid
+    /// SODA response, or `reservation`'s pool cannot hold what conversion holds (an
+    /// error carrying [`http_body_limit::Error::MemoryLimit`]).
+    pub fn from_slice_reserved(
+        buf: &[u8],
+        include_metadata: bool,
+        reservation: Option<&MemoryReservation>,
+    ) -> io::Result<Self> {
         // Strip leading UTF-8 BOM if present so serde_json can parse the input.
         let buf = buf.strip_prefix(&UTF8_BOM).unwrap_or(buf);
 
-        let value: serde_json::Value = serde_json::from_slice(buf).map_err(|e| {
+        let parse_error = |e: &dyn std::fmt::Display| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Failed to parse SODA JSON response: {e}"),
             )
-        })?;
+        };
+        let text = std::str::from_utf8(buf).map_err(|e| parse_error(&e))?;
+        let parts = crate::doc_scan::soda_parts(text).map_err(|e| parse_error(&e))?;
 
-        let schema = soda_schema_from_meta(&value, include_metadata)?;
-
-        // Determine which column indices in the data rows correspond to user-visible columns
-        let all_columns = value
-            .pointer("/meta/view/columns")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SODA response missing 'meta.view.columns' array",
-                )
-            })?;
-
-        // Build a mapping: for each included column, store its index in the
-        // full columns array. Use the same filter as soda_schema_from_meta (both
-        // dataTypeName and fieldName must be present, and non-meta unless
-        // include_metadata is true) so that visible_indices stays in sync with
-        // schema.fields().
-        let visible_indices: Vec<usize> = all_columns
-            .iter()
-            .enumerate()
-            .filter(|(_, col)| {
-                let is_visible = col
-                    .get("dataTypeName")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|t| include_metadata || t != "meta_data");
-                let has_field_name = col
-                    .get("fieldName")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some();
-                is_visible && has_field_name
-            })
-            .map(|(i, _)| i)
-            .collect();
-
-        let data = value
-            .get("data")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SODA response missing 'data' array",
-                )
-            })?;
-
-        // Convert each data row (array) to a JSON object using field names
-        let mut ndjson = Vec::new();
-        for row in data {
-            let row_arr = row.as_array().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SODA 'data' row is not an array",
-                )
-            })?;
-
-            let mut obj = serde_json::Map::with_capacity(visible_indices.len());
-            for (field_idx, &col_idx) in visible_indices.iter().enumerate() {
-                let field = &schema.fields()[field_idx];
-                let val = row_arr
-                    .get(col_idx)
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-
-                // For Utf8 fields, coerce non-string values (numbers, objects,
-                // arrays, booleans) to their JSON string representation so
-                // Arrow's reader doesn't fail on type mismatches.
-                let val = if *field.data_type() == DataType::Utf8 {
-                    match &val {
-                        serde_json::Value::Null | serde_json::Value::String(_) => val,
-                        other => serde_json::Value::String(other.to_string()),
-                    }
-                } else {
-                    val
-                };
-
-                obj.insert(field.name().clone(), val);
-            }
-
-            serde_json::to_writer(&mut ndjson, &serde_json::Value::Object(obj))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            ndjson.push(b'\n');
+        let missing_columns = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SODA response missing 'meta.view.columns' array",
+            )
+        };
+        let columns = parts.columns.ok_or_else(missing_columns)?;
+        let columns = crate::doc_scan::soda_columns(columns, include_metadata)
+            .map_err(|e| parse_error(&e))?
+            .ok_or_else(missing_columns)?;
+        if columns.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SODA response has no user-visible columns in 'meta.view.columns'",
+            ));
         }
 
+        let schema = Schema::new(
+            columns
+                .iter()
+                .map(|column| soda_field(&column.field_name, &column.data_type_name))
+                .collect::<Vec<_>>(),
+        );
+        // Each kept column's position in a data row, ascending.
+        let visible: Vec<usize> = columns.iter().map(|column| column.index).collect();
+        drop(columns);
+        let utf8: Vec<bool> = schema
+            .fields()
+            .iter()
+            .map(|field| *field.data_type() == DataType::Utf8)
+            .collect();
+        // A row is a JSON object keyed by field name, which keeps the last of a
+        // repeated key, so only the last column of each name is written.
+        let mut kept = vec![false; schema.fields().len()];
+        let mut seen = std::collections::HashSet::new();
+        for (position, field) in schema.fields().iter().enumerate().rev() {
+            if seen.insert(field.name().as_str()) {
+                kept[position] = true;
+            }
+        }
+        drop(seen);
+
+        let data = parts.data.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SODA response missing 'data' array",
+            )
+        })?;
+
+        // Convert each data row (array) to a JSON object using field names
+        let mut out = NdjsonBlocks {
+            blocks: VecDeque::new(),
+            len: 0,
+            reservation,
+        };
+        let mut row = Vec::new();
+        let row_count = crate::doc_scan::soda_rows(data, &visible, |cells| {
+            row.clear();
+            row.push(b'{');
+            let mut first = true;
+            for (position, cell) in cells.iter().enumerate() {
+                if !kept[position] {
+                    continue;
+                }
+                if !first {
+                    row.push(b',');
+                }
+                first = false;
+                serde_json::to_writer(&mut row, schema.field(position).name())
+                    .map_err(io::Error::from)?;
+                row.push(b':');
+                write_soda_cell(&mut row, *cell, utf8[position], reservation)?;
+            }
+            row.extend_from_slice(b"}\n");
+            out.push(&row)
+        })?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SODA response missing 'data' array",
+            )
+        })?;
+
         Ok(Self {
-            inner: io::Cursor::new(ndjson),
+            blocks: out.blocks,
+            offset: 0,
+            len: out.len,
             schema,
-            row_count: data.len(),
+            row_count,
         })
     }
 
@@ -1073,11 +1242,30 @@ impl SodaReader {
     pub fn row_count(&self) -> usize {
         self.row_count
     }
+
+    /// How many bytes of converted rows this reader holds in memory.
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.len
+    }
 }
 
 impl Read for SodaReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(buf)
+        while let Some(front) = self.blocks.front() {
+            if let Some(unread) = front.get(self.offset..)
+                && !unread.is_empty()
+            {
+                let n = unread.len().min(buf.len());
+                buf[..n].copy_from_slice(&unread[..n]);
+                self.offset += n;
+                return Ok(n);
+            }
+            // A block is released once it has been read.
+            self.blocks.pop_front();
+            self.offset = 0;
+        }
+        Ok(0)
     }
 }
 

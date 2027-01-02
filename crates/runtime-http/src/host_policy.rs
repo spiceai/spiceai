@@ -190,6 +190,10 @@ impl RequestOriginPolicy {
 pub(crate) struct RequestOriginRefused;
 
 impl Extension for RequestOriginRefused {
+    fn results_cache_scope(&self) -> Option<&str> {
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

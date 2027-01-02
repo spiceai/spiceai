@@ -132,6 +132,10 @@ pub fn add_tools_used(context: &Arc<RequestContext>, value: usize) {
 
 #[async_trait::async_trait]
 impl Extension for ModelContextExtension {
+    fn results_cache_scope(&self) -> Option<&str> {
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

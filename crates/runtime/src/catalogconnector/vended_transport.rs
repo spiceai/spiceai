@@ -140,9 +140,19 @@ enum Reason {
 
 /// A connection or redirect target that the guarded client does not dial.
 #[derive(Debug)]
-struct Refused {
+pub(super) struct Refused {
     target: String,
     reason: Reason,
+}
+
+impl Refused {
+    /// `target`, a host or an origin, is or resolves to an internal address.
+    pub(super) fn internal(target: String) -> Self {
+        Self {
+            target,
+            reason: Reason::Internal,
+        }
+    }
 }
 
 impl std::fmt::Display for Refused {
@@ -234,7 +244,9 @@ impl reqwest::dns::Resolve for GuardedResolver {
     }
 }
 
-async fn public_addrs(host: String) -> std::result::Result<Vec<SocketAddr>, Refused> {
+/// The addresses `host` resolves to, when it is not a well-known internal name
+/// and every address is public.
+pub(super) async fn public_addrs(host: String) -> std::result::Result<Vec<SocketAddr>, Refused> {
     if is_blocked_internal_hostname(&host) {
         return Err(Refused {
             target: host,

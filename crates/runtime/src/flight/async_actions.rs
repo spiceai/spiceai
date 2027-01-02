@@ -251,6 +251,9 @@ pub async fn handle_submit_async_query(body: &[u8]) -> Result<Vec<u8>, Status> {
     let request: SubmitQueryRequest = serde_json::from_slice(body).map_err(|e| {
         Status::invalid_argument(format!("Failed to parse SubmitQueryRequest: {e}"))
     })?;
+    // Checked before the SQL is parsed, so an oversized query costs no parse.
+    crate::jobs::ensure_request_within_limit(&request)
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
     let read_only = current_principal_requires_read_only().await;
 
     // If the principal is read-only, validate that the SQL does not contain
@@ -268,7 +271,10 @@ pub async fn handle_submit_async_query(body: &[u8]) -> Result<Vec<u8>, Status> {
             crate::jobs::current_job_caller().await.owner().to_string(),
         )
         .await
-        .map_err(|e| Status::internal(format!("Failed to submit query: {e}")))?;
+        .map_err(|e| match e {
+            crate::jobs::Error::RequestAboveLimit { .. } => Status::invalid_argument(e.to_string()),
+            e => Status::internal(format!("Failed to submit query: {e}")),
+        })?;
 
     let response = SubmitAsyncQueryResponse {
         query_id: QueryId::new(state.job_id),

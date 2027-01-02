@@ -23,7 +23,10 @@ use datafusion::{
     common::project_schema,
     datasource::{TableProvider, TableType},
     error::{DataFusionError, Result as DataFusionResult},
-    execution::{SendableRecordBatchStream, TaskContext},
+    execution::{
+        SendableRecordBatchStream, TaskContext,
+        memory_pool::{MemoryConsumer, MemoryReservation},
+    },
     logical_expr::Expr,
     physical_expr::EquivalenceProperties,
     physical_plan::{
@@ -139,10 +142,12 @@ impl SharepointListExec {
 
     /// Returns the drive items, converted into a stream of [`RecordBatch`]s.
     /// If `include_file_content`, the file content for each drive item is downloaded and included
-    /// under the `DRIVE_ITEM_FILE_CONTENT_COLUMN` column.
+    /// under the `DRIVE_ITEM_FILE_CONTENT_COLUMN` column, charged to `reservation` until the
+    /// page's batch is handed on.
     fn create_record_stream(
         self: Arc<Self>,
         include_file_content: bool,
+        reservation: MemoryReservation,
     ) -> DataFusionResult<impl Stream<Item = DataFusionResult<RecordBatch>> + use<>> {
         let mut resp_stream = Arc::clone(&self.client)
             .stream_drive_items(self.limit)
@@ -156,6 +161,8 @@ impl SharepointListExec {
 
         Ok(stream! {
             while let Some(s) = resp_stream.next().await {
+                // Anything charged for a page that failed is released before the next one.
+                reservation.free();
                 let response = match s {
                     Ok(r) => r,
                     Err(e) => {
@@ -171,7 +178,7 @@ impl SharepointListExec {
                 match drive_items {
                     Ok(drive_items) => {
                         let content = if include_file_content {
-                            match client.get_file_content(&drive_items, formatter.clone()).await.boxed() {
+                            match client.get_file_content(&drive_items, formatter.clone(), &reservation).await.boxed() {
                                 Ok(c) => Some(c),
                                 Err(e) => {
                                     yield Err(DataFusionError::External(e));
@@ -181,17 +188,18 @@ impl SharepointListExec {
                         } else {
                             None
                         };
-                        match drive_items_to_record_batch(&drive_items, content) {
-                            Ok(record_batch) => {
-                                // Ensure that the record batch is projected to the required columns (since `select` on OData from Microsoft Graph isn't used).
-                                if let Some(projection) = &projection {
-                                    yield record_batch.project(projection).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-                                } else {
-                                    yield Ok(record_batch)
-                                }
-                            },
-                            Err(e) => yield Err(DataFusionError::ArrowError(Box::new(e), None)),
-                        }
+                        let batch = drive_items_to_record_batch(&drive_items, content).and_then(|record_batch| {
+                            // Ensure that the record batch is projected to the required columns (since `select` on OData from Microsoft Graph isn't used).
+                            match &projection {
+                                Some(projection) => record_batch.project(projection),
+                                None => Ok(record_batch),
+                            }
+                        });
+                        // The batch is handed on, and an operator that keeps it charges it
+                        // itself, as with any other source. Holding this charge too would
+                        // count it twice.
+                        reservation.free();
+                        yield batch.map_err(|e| DataFusionError::ArrowError(Box::new(e), None));
                     },
                     Err(e) => {
                         tracing::debug!("Error fetching drive items. {:#?}", e);
@@ -241,7 +249,7 @@ impl ExecutionPlan for SharepointListExec {
     fn execute(
         &self,
         _partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         // Only retrieve file content if it is in projected schema.
 
@@ -252,7 +260,10 @@ impl ExecutionPlan for SharepointListExec {
             .is_ok();
         let stream_adapter = RecordBatchStreamAdapter::new(
             self.schema(),
-            sharepoint_exec.create_record_stream(include_file_content)?,
+            sharepoint_exec.create_record_stream(
+                include_file_content,
+                MemoryConsumer::new("SharePoint file content").register(context.memory_pool()),
+            )?,
         );
 
         Ok(Box::pin(stream_adapter))

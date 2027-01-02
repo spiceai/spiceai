@@ -22,7 +22,8 @@ use std::sync::Arc;
 
 use arrow::array::{Array, RecordBatch};
 use arrow::row::{RowConverter, SortField};
-use data_components::update::{key_collision_message, null_key_message};
+use data_components::update::{key_collision_message, null_key_message, update_memory_refusal};
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SessionState, TaskContext};
 use datafusion::physical_plan::execute_stream;
 use datafusion_common::{DataFusionError, Result};
@@ -91,7 +92,12 @@ impl data_components::update::UpdateValidator for UpdateKeyCheck {
                 .collect(),
         )?;
 
-        // The updated rows by new key, and the rows whose new key is NULL.
+        // The updated rows by new key, and the rows whose new key is NULL. The
+        // copied keys grow with the rows the statement rewrites, so they are
+        // charged to the query memory pool as the rows themselves are.
+        let pool = context.memory_pool();
+        let reservation =
+            MemoryConsumer::new(format!("UpdateKeyCheck:{}", self.dataset)).register(pool);
         let mut copies: HashMap<Vec<u8>, u64> = HashMap::new();
         let mut null = 0_u64;
         for batch in rows {
@@ -100,6 +106,15 @@ impl data_components::update::UpdateValidator for UpdateKeyCheck {
                 .map(|&index| Arc::clone(batch.column(index)))
                 .collect();
             let encoded = converter.convert_columns(&keys)?;
+            let size = encoded.size();
+            if reservation.try_grow(size).is_err() {
+                return Err(update_memory_refusal(
+                    Some(self.dataset.as_str()),
+                    reservation.size().saturating_add(size),
+                    pool,
+                    reservation.size(),
+                ));
+            }
             for row in 0..batch.num_rows() {
                 if keys.iter().any(|key| key.is_null(row)) {
                     null += 1;

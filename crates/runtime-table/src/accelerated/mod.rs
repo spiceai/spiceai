@@ -638,6 +638,16 @@ fn replica_refresh_message(writer: Option<&str>, own_instance: &str) -> String {
     }
 }
 
+/// Why an executor refuses a scan of a caching-mode dataset that another cluster node
+/// sent without a caller the executor trusts
+/// ([`runtime_request_context::UnknownClusterCaller`]): the scheduler did not forward its
+/// caller's cache namespace, or another executor read the dataset for a join.
+fn caching_scan_without_caller_message(dataset: &TableReference) -> String {
+    format!(
+        "Failed to read dataset '{dataset}' on this executor: the cluster request named no caller, so its cached responses could be another caller's. Run the scheduler and executors on the same Spice version; a join that reads a `refresh_mode: caching` dataset through another executor is not supported. See: https://spiceai.org/docs/features/distributed-query"
+    )
+}
+
 /// Abort the refresh of a shared acceleration this instance writes as soon as
 /// it may no longer write it, so its change stream (a `PostgreSQL` replication
 /// slot, say) is released for the new writer at once. The dataset reloads as a
@@ -3091,6 +3101,21 @@ impl AcceleratedTable {
             )));
         }
 
+        // A request an executor received from another cluster node without a
+        // caller it trusts runs in a namespace every such request shares, so
+        // serving or storing an entry for it could hand one caller another
+        // caller's response. Refuse it instead.
+        if is_caching_mode
+            && state
+                .config()
+                .get_extension::<runtime_request_context::RequestContext>()
+                .is_some_and(|ctx| ctx.cache_namespace_names_no_caller())
+        {
+            return Err(DataFusionError::Execution(
+                caching_scan_without_caller_message(&self.dataset_name),
+            ));
+        }
+
         // A GET lookup must not match the POST entries cached for the same
         // path. Without filters the scan lists the whole cache and makes no
         // request, so nothing is pinned.
@@ -4356,6 +4381,20 @@ mod replica_refresh_message_tests {
         assert_eq!(
             replica_refresh_message(None, "spice-0"),
             "This instance does not write the dataset; it only serves what the instance that writes it commits. Refresh the dataset on the instance that writes it. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+}
+
+#[cfg(test)]
+mod caching_scan_without_caller_message_tests {
+    use super::caching_scan_without_caller_message;
+    use datafusion::common::TableReference;
+
+    #[test]
+    fn names_the_dataset_and_the_fix() {
+        assert_eq!(
+            caching_scan_without_caller_message(&TableReference::bare("q")),
+            "Failed to read dataset 'q' on this executor: the cluster request named no caller, so its cached responses could be another caller's. Run the scheduler and executors on the same Spice version; a join that reads a `refresh_mode: caching` dataset through another executor is not supported. See: https://spiceai.org/docs/features/distributed-query"
         );
     }
 }

@@ -24,6 +24,9 @@ limitations under the License.
 //! Table functions, and scalar functions with dynamic table arguments, use a
 //! single-call request body of `{"args": {...}, "tables": {"<name>": [...]}}`.
 //! The `tables` field is omitted when no table arguments are declared.
+//! Input tables are streamed into the request body, which is charged to the
+//! query memory pool; a call whose input does not fit in
+//! `runtime.query.memory_limit` fails before any request is sent.
 //!
 //! Inputs are grouped into `batch_size` chunks; up to `batch_concurrency`
 //! chunks are issued in parallel, while results are appended in input order.
@@ -59,6 +62,7 @@ use std::time::Duration;
 use arrow::array::{Array, ArrayRef, new_empty_array};
 use arrow::compute::concat;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use arrow_json::{ReaderBuilder, StructMode, writer::JsonArray, writer::WriterBuilder};
 use datafusion::catalog::{
@@ -68,6 +72,7 @@ use datafusion::common::TableReference;
 use datafusion::common::{Column, DataFusionError, Result as DataFusionResult, Spans};
 use datafusion::datasource::TableType;
 use datafusion::execution::SessionState;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::logical_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
 use datafusion::logical_expr::{
     ColumnarValue, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery,
@@ -485,17 +490,29 @@ impl TableProvider for RemoteTableProvider {
 
         let args = encode_single_args_row(Arc::clone(&self.arg_schema), &self.args, &self.name)?;
         let ctx = context_from_state(state)?;
-        let tables = encode_dynamic_tables(&ctx, &self.table_args, &self.name).await?;
         let request_limit = match self.response_kind {
             RemoteResponseKind::Rows => limit,
             RemoteResponseKind::ScalarValues => None,
         };
-        let mut rows = match self.response_kind {
-            RemoteResponseKind::Rows => self.post_table(args, tables, request_limit).await?,
-            RemoteResponseKind::ScalarValues => {
-                self.post_scalar(args, tables, request_limit).await?
-            }
+        // The request body holds every row of every input table, so it is charged to the
+        // query memory pool while it is built and until the request has been sent.
+        let reservation = MemoryConsumer::new(format!("RemoteFunctionRequest[{}]", self.name))
+            .register(&state.runtime_env().memory_pool);
+        let body = encode_request_body(
+            &ctx,
+            &args,
+            &self.table_args,
+            request_limit,
+            &reservation,
+            &self.name,
+        )
+        .await?;
+        let rows = match self.response_kind {
+            RemoteResponseKind::Rows => self.post_table(body).await,
+            RemoteResponseKind::ScalarValues => self.post_scalar(body).await,
         };
+        drop(reservation);
+        let mut rows = rows?;
         if matches!(self.response_kind, RemoteResponseKind::Rows)
             && let Some(limit) = limit
         {
@@ -524,17 +541,11 @@ impl TableProvider for RemoteTableProvider {
 }
 
 impl RemoteTableProvider {
-    async fn post_table(
-        &self,
-        args: Value,
-        tables: Map<String, Value>,
-        limit: Option<usize>,
-    ) -> std::result::Result<Vec<Value>, DataFusionError> {
-        let body = table_request_body(args, tables, limit);
+    async fn post_table(&self, body: Vec<u8>) -> std::result::Result<Vec<Value>, DataFusionError> {
         let resp = self
             .client
             .post(self.endpoint.0.clone())
-            .json(&body)
+            .body(body)
             .send()
             .await
             .map_err(|e| {
@@ -555,17 +566,11 @@ impl RemoteTableProvider {
         Ok(parsed.rows)
     }
 
-    async fn post_scalar(
-        &self,
-        args: Value,
-        tables: Map<String, Value>,
-        limit: Option<usize>,
-    ) -> std::result::Result<Vec<Value>, DataFusionError> {
-        let body = table_request_body(args, tables, limit);
+    async fn post_scalar(&self, body: Vec<u8>) -> std::result::Result<Vec<Value>, DataFusionError> {
         let resp = self
             .client
             .post(self.endpoint.0.clone())
-            .json(&body)
+            .body(body)
             .send()
             .await
             .map_err(|e| {
@@ -589,18 +594,6 @@ impl RemoteTableProvider {
             })
             .collect())
     }
-}
-
-fn table_request_body(args: Value, tables: Map<String, Value>, limit: Option<usize>) -> Value {
-    let mut body = Map::with_capacity(3);
-    body.insert("args".to_string(), args);
-    if !tables.is_empty() {
-        body.insert("tables".to_string(), Value::Object(tables));
-    }
-    if let Some(limit) = limit {
-        body.insert("limit".to_string(), serde_json::json!(limit));
-    }
-    Value::Object(body)
 }
 
 #[derive(Debug)]
@@ -1830,35 +1823,147 @@ fn context_from_state(state: &dyn Session) -> DataFusionResult<SessionContext> {
     ))
 }
 
-async fn encode_dynamic_tables(
+/// Builds the request body of a call with table arguments,
+/// `{"args": {...}, "tables": {"<name>": [<row>, ...]}, "limit": N}`, as JSON bytes.
+///
+/// Each input table is streamed batch by batch and written straight into the body, so no
+/// table is collected in full and no row is held as a `serde_json` value. The body is charged
+/// to `reservation` as it grows; input that does not fit in the query memory pool fails the
+/// call before any request is sent.
+async fn encode_request_body(
     ctx: &SessionContext,
+    args: &Value,
     table_args: &[TableArgValue],
+    limit: Option<usize>,
+    reservation: &MemoryReservation,
     function_name: &str,
-) -> DataFusionResult<Map<String, Value>> {
-    let mut tables = Map::with_capacity(table_args.len());
-    for table_arg in table_args {
-        let (schema, batches) = execute_table_source(ctx, &table_arg.source).await?;
-        validate_input_schema(function_name, &schema, table_arg.schema.as_ref())?;
-        let mut rows = Vec::new();
-        for batch in batches {
-            rows.extend(record_batch_to_json_rows(&batch, function_name)?);
+) -> DataFusionResult<Vec<u8>> {
+    let mut body = ChargedBody {
+        bytes: Vec::new(),
+        reservation,
+        function_name,
+    };
+    body.append(b"{\"args\":", 0)?;
+    body.append(&encode_json(args, function_name)?, 0)?;
+    if !table_args.is_empty() {
+        body.append(b",\"tables\":{", 0)?;
+        for (index, table_arg) in table_args.iter().enumerate() {
+            if index > 0 {
+                body.append(b",", 0)?;
+            }
+            body.append(&encode_json(&table_arg.name, function_name)?, 0)?;
+            body.append(b":", 0)?;
+            append_table_rows(ctx, table_arg, &mut body, function_name).await?;
         }
-        tables.insert(table_arg.name.clone(), Value::Array(rows));
+        body.append(b"}", 0)?;
     }
-    Ok(tables)
+    if let Some(limit) = limit {
+        body.append(b",\"limit\":", 0)?;
+        body.append(limit.to_string().as_bytes(), 0)?;
+    }
+    body.append(b"}", 0)?;
+    Ok(body.bytes)
 }
 
-async fn execute_table_source(
+/// Writes the rows of one input table into `body` as a JSON array.
+async fn append_table_rows(
     ctx: &SessionContext,
-    source: &DynamicTableSource,
-) -> DataFusionResult<(SchemaRef, Vec<RecordBatch>)> {
-    let df = match source {
+    table_arg: &TableArgValue,
+    body: &mut ChargedBody<'_>,
+    function_name: &str,
+) -> DataFusionResult<()> {
+    let df = match &table_arg.source {
         DynamicTableSource::Table(table) => ctx.table(table.clone()).await?,
         DynamicTableSource::Plan(plan) => ctx.execute_logical_plan((**plan).clone()).await?,
     };
-    let schema = Arc::new(df.schema().as_arrow().clone());
-    let batches = df.collect().await?;
-    Ok((schema, batches))
+    validate_input_schema(
+        function_name,
+        df.schema().as_arrow(),
+        table_arg.schema.as_ref(),
+    )?;
+    let mut stream = df.execute_stream().await?;
+    let mut writer = WriterBuilder::new()
+        .with_explicit_nulls(true)
+        .with_struct_mode(StructMode::ObjectOnly)
+        .build::<_, JsonArray>(Vec::new());
+    while let Some(batch) = stream.next().await {
+        writer
+            .write(&batch?)
+            .map_err(|e| request_encoding_error(function_name, &e))?;
+        body.append_from(writer.get_mut())?;
+    }
+    writer
+        .finish()
+        .map_err(|e| request_encoding_error(function_name, &e))?;
+    body.append_from(writer.get_mut())
+}
+
+/// A request body under construction, whose allocation is charged to the query memory pool.
+struct ChargedBody<'a> {
+    bytes: Vec<u8>,
+    reservation: &'a MemoryReservation,
+    function_name: &'a str,
+}
+
+impl ChargedBody<'_> {
+    /// Moves the JSON one input batch was encoded to into the body, leaving `scratch` empty
+    /// with its capacity kept for the next batch. The scratch buffer is charged with the body.
+    fn append_from(&mut self, scratch: &mut Vec<u8>) -> DataFusionResult<()> {
+        let scratch_capacity = scratch.capacity();
+        self.charge(self.bytes.capacity().saturating_add(scratch_capacity))?;
+        self.append(scratch.as_slice(), scratch_capacity)?;
+        scratch.clear();
+        Ok(())
+    }
+
+    /// Appends `chunk`, charging the grown buffer (plus `also_held` bytes held elsewhere)
+    /// before it is allocated.
+    fn append(&mut self, chunk: &[u8], also_held: usize) -> DataFusionResult<()> {
+        let needed = self.bytes.len().saturating_add(chunk.len());
+        if needed > self.bytes.capacity() {
+            let capacity = needed.max(self.bytes.capacity().saturating_mul(2));
+            self.charge(capacity.saturating_add(also_held))?;
+            self.bytes
+                .reserve_exact(capacity.saturating_sub(self.bytes.len()));
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn charge(&self, bytes: usize) -> DataFusionResult<()> {
+        self.reservation.try_resize(bytes).map_err(|source| {
+            DataFusionError::ResourcesExhausted(request_memory_limit_message(
+                self.function_name,
+                &source,
+            ))
+        })
+    }
+}
+
+/// The error for a call whose input tables do not fit in the query memory pool.
+fn request_memory_limit_message(function_name: &str, source: &DataFusionError) -> String {
+    format!(
+        "Failed to call remote function '{function_name}': its input tables do not fit in the query memory limit, so no request was sent. \
+        Pass fewer rows or columns to the function, or raise `runtime.query.memory_limit`. \
+        See: https://spiceai.org/docs/reference/memory. Cause: {source}"
+    )
+}
+
+fn encode_json<T: serde::Serialize + ?Sized>(
+    value: &T,
+    function_name: &str,
+) -> DataFusionResult<Vec<u8>> {
+    serde_json::to_vec(value).map_err(|e| {
+        DataFusionError::Execution(format!(
+            "remote function '{function_name}' failed to encode request arguments as JSON: {e}"
+        ))
+    })
+}
+
+fn request_encoding_error(function_name: &str, error: &ArrowError) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "remote function '{function_name}' failed to encode request rows as JSON: {error}"
+    ))
 }
 
 fn validate_input_schema(
@@ -2934,6 +3039,169 @@ mod tests {
         assert_eq!(values.values(), &[12_i64, 13]);
         assert_eq!(labels.value(0), "row-2");
         assert_eq!(labels.value(1), "row-3");
+    }
+
+    /// Serves `/rows` with an empty result and records the body of every request.
+    async fn serve_recording_rows() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::{Router, extract::Json as AxJson, routing::post};
+        use tokio::net::TcpListener;
+
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&bodies);
+        let app = Router::new().route(
+            "/rows",
+            post(move |body: String| {
+                let recorded = Arc::clone(&recorded);
+                async move {
+                    recorded.lock().expect("request log lock").push(body);
+                    AxJson(serde_json::json!({ "rows": [] }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        (addr, bodies)
+    }
+
+    /// Calls the table function `decl` with the table named `table` and `x = 10`.
+    async fn call_with_table(
+        ctx: &SessionContext,
+        decl: &Function,
+        table: &str,
+    ) -> DataFusionResult<Vec<RecordBatch>> {
+        use datafusion::prelude::lit;
+
+        let udtf = build_table_udtf(decl).expect("builds");
+        let provider = udtf.call(&[lit(table), lit(10_i64)])?;
+        ctx.read_table(provider)?.collect().await
+    }
+
+    /// The request carries input rows exactly as the module's wire contract describes:
+    /// column order, explicit nulls, and decimals with every digit.
+    #[tokio::test]
+    async fn remote_table_udtf_request_body_follows_wire_contract() {
+        use arrow::array::Decimal128Array;
+
+        let (addr, bodies) = serve_recording_rows().await;
+        let mut decl =
+            with_loopback_range_allowed(sample_dynamic_table_decl(&format!("http://{addr}/rows")));
+        decl.signature.tables[0].columns.push(FunctionArg {
+            name: "amount".into(),
+            arrow_type: "decimal(38, 0)".into(),
+        });
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Int64, true),
+            Field::new("amount", DataType::Decimal128(38, 0), true),
+        ]));
+        let amounts = Decimal128Array::from(vec![Some(12_345_678_901_234_567_890_123_i128), None])
+            .with_precision_and_scale(38, 0)
+            .expect("decimal(38, 0)");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![2_i64, 3])) as ArrayRef,
+                Arc::new(amounts) as ArrayRef,
+            ],
+        )
+        .expect("record batch");
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "wide",
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("mem table")),
+        )
+        .expect("register table");
+
+        let results = call_with_table(&ctx, &decl, "wide")
+            .await
+            .expect("query runs");
+
+        assert_eq!(results.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        assert_eq!(
+            *bodies.lock().expect("request log lock"),
+            vec![
+                r#"{"args":{"x":10},"tables":{"input":[{"value":2,"amount":12345678901234567890123},{"value":3,"amount":null}]}}"#
+                    .to_string()
+            ]
+        );
+    }
+
+    /// Input rows are charged to the query memory pool while the request is built, so input
+    /// that does not fit fails the query without sending anything, and the charge is released
+    /// once a request that fits has been sent.
+    #[tokio::test]
+    async fn remote_function_input_over_query_memory_limit_sends_no_request() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::SessionConfig;
+
+        let (addr, bodies) = serve_recording_rows().await;
+        let decl =
+            with_loopback_range_allowed(sample_dynamic_table_decl(&format!("http://{addr}/rows")));
+        // About 150 KiB of request JSON: `{"value":N}` for 10,000 rows.
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..10_000_i64)) as ArrayRef],
+        )
+        .expect("record batch");
+        let table = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("mem table"));
+        let session = |pool: &Arc<dyn MemoryPool>| {
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(pool))
+                .build_arc()
+                .expect("runtime");
+            let ctx = SessionContext::new_with_config_rt(
+                SessionConfig::new().with_target_partitions(1),
+                runtime,
+            );
+            ctx.register_table("big", Arc::clone(&table) as Arc<dyn TableProvider>)
+                .expect("register table");
+            ctx
+        };
+
+        let small: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+        let err = call_with_table(&session(&small), &decl, "big")
+            .await
+            .expect_err("input larger than the memory pool is refused");
+        assert!(
+            matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
+            "unexpected error: {err}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "Failed to call remote function 'remote_rows': its input tables do not fit in the query memory limit, so no request was sent. \
+                Pass fewer rows or columns to the function, or raise `runtime.query.memory_limit`. \
+                See: https://spiceai.org/docs/reference/memory. Cause: "
+            ),
+            "unexpected message: {message}"
+        );
+        assert!(
+            bodies.lock().expect("request log lock").is_empty(),
+            "no request is sent"
+        );
+        assert_eq!(small.reserved(), 0, "the refused call releases its charge");
+
+        let large: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        call_with_table(&session(&large), &decl, "big")
+            .await
+            .expect("input that fits is sent");
+        let bodies = bodies.lock().expect("request log lock");
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0]
+                .starts_with(r#"{"args":{"x":10},"tables":{"input":[{"value":0},{"value":1},"#)
+                && bodies[0].ends_with(r#"{"value":9999}]}}"#),
+            "unexpected body"
+        );
+        assert_eq!(large.reserved(), 0, "the sent call releases its charge");
     }
 
     #[tokio::test]

@@ -35,6 +35,10 @@ impl AppContextExtension {
 }
 
 impl Extension for AppContextExtension {
+    fn results_cache_scope(&self) -> Option<&str> {
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

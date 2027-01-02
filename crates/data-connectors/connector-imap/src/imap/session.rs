@@ -25,7 +25,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{ExamineMailboxSnafu, FailedToConnectSnafu};
+use super::{ExamineMailboxSnafu, StartTlsNotOfferedSnafu};
 
 #[derive(Debug, Copy, Clone, Default)]
 pub enum ImapSSLMode {
@@ -173,9 +173,17 @@ impl ImapSession {
         &self,
         tcp: TcpStream,
     ) -> Result<Session<Box<dyn ImapConnection>>, super::Error> {
-        let client = self
-            .open(tcp, TlsConnector::new)
-            .context(FailedToConnectSnafu)?;
+        let client = match self.open(tcp, TlsConnector::new) {
+            Ok(client) => client,
+            Err(imap::Error::StartTlsNotAvailable) => {
+                return StartTlsNotOfferedSnafu {
+                    host: Arc::clone(&self.host),
+                    port: self.port,
+                }
+                .fail();
+            }
+            Err(source) => return Err(super::Error::FailedToConnect { source }),
+        };
 
         let mut session = match &self.auth_mode {
             ImapAuthMode::OAuth2 { .. } => client.authenticate("XOAUTH2", &self.auth_mode),
@@ -222,10 +230,11 @@ impl ImapSession {
             let mut tcp = client.into_inner()?;
             start_tls(&mut tcp)?;
             Box::new(tls()?.connect(&self.host, tcp)?)
-        } else if matches!(self.ssl_mode, ImapSSLMode::StartTls) {
-            return Err(imap::Error::StartTlsNotAvailable);
         } else {
-            Box::new(client.into_inner()?)
+            // `auto` does not fall back to an unencrypted connection off port 993: the
+            // credentials sent next would cross the network in the clear. An unencrypted
+            // connection is only made when the dataset asks for it with `disabled`.
+            return Err(imap::Error::StartTlsNotAvailable);
         };
         let mut client = Client::new(stream);
         client.greeting_read = true;
@@ -374,13 +383,16 @@ mod tests {
                 "{mode:?} accepted a certificate nothing vouches for"
             );
         }
-        for mode in [ImapSSLMode::Auto, ImapSSLMode::Disabled] {
-            open(mode, "plain", false).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        open(ImapSSLMode::Disabled, "plain", false).unwrap_or_else(|e| panic!("disabled: {e}"));
+        for mode in [ImapSSLMode::StartTls, ImapSSLMode::Auto] {
+            assert!(
+                matches!(
+                    open(mode, "plain", true),
+                    Err(imap::Error::StartTlsNotAvailable)
+                ),
+                "{mode:?} connected without TLS"
+            );
         }
-        assert!(matches!(
-            open(ImapSSLMode::StartTls, "plain", true),
-            Err(imap::Error::StartTlsNotAvailable)
-        ));
     }
 
     #[tokio::test]

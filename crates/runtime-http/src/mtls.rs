@@ -50,7 +50,26 @@ use runtime_auth::{
 };
 use rustls::pki_types::CertificateDer;
 
-use runtime_tls::ClientAuthEnforcement;
+use runtime_tls::{ClientAuthEnforcement, ClientTrustAnchors};
+
+/// How a listener turns a verified client certificate into an identity,
+/// fixed for the listener's lifetime.
+#[derive(Clone)]
+pub(crate) struct ClientCertPolicy {
+    /// Whether the certificate is the request's auth principal.
+    pub identity_source: IdentitySource,
+    /// Whether requests without a verified client cert are rejected.
+    pub client_auth: ClientAuthEnforcement,
+    /// The CA certificates the listener trusts. The principal's stable id
+    /// is bound to whichever of them (or of the client's intermediates)
+    /// signed its certificate. `None` when no client CA is configured.
+    pub trust_anchors: Option<ClientTrustAnchors>,
+}
+
+/// The DER bytes of `cert`.
+fn der<'a>(cert: &'a CertificateDer<'_>) -> &'a [u8] {
+    cert.as_ref()
+}
 
 /// Per-connection mTLS context, populated once by the accept loop and
 /// inherited by every HTTP request served on that connection.
@@ -84,9 +103,8 @@ pub(crate) struct PerConnTls {
 
 impl PerConnTls {
     /// Build a `PerConnTls` from the verified peer cert chain (the
-    /// `peer_certificates()` snapshot off the rustls connection), the
-    /// configured [`IdentitySource`], and the configured
-    /// [`ClientAuthEnforcement`]. Pre-computes the audit
+    /// `peer_certificates()` snapshot off the rustls connection) and the
+    /// listener's [`ClientCertPolicy`]. Pre-computes the audit
     /// `ChannelIdentity` always; pre-computes the auth principal
     /// only when in `Channel` mode.
     ///
@@ -97,17 +115,22 @@ impl PerConnTls {
     /// cert).
     pub fn build(
         peer_chain: Option<&[CertificateDer<'_>]>,
-        identity_source: IdentitySource,
-        client_auth: ClientAuthEnforcement,
+        policy: &ClientCertPolicy,
     ) -> Option<Self> {
-        let leaf = peer_chain.and_then(<[CertificateDer<'_>]>::first);
+        let client_auth = policy.client_auth;
+        let leaf = peer_chain.and_then(<[CertificateDer<'_>]>::split_first);
         let (channel_identity, principal) = match leaf {
-            Some(leaf) => {
+            Some((leaf, intermediates)) => {
                 let leaf_der: &[u8] = leaf.as_ref();
                 let channel = channel_identity_from_cert(leaf_der).map(Arc::new);
                 let principal: Option<Arc<dyn AuthPrincipal + Send + Sync>> =
-                    if matches!(identity_source, IdentitySource::Channel) {
-                        principal_from_cert(leaf_der).map(|p| Arc::new(p) as _)
+                    if matches!(policy.identity_source, IdentitySource::Channel) {
+                        let anchors = policy.trust_anchors.as_ref().map(ClientTrustAnchors::load);
+                        let issuers = intermediates
+                            .iter()
+                            .map(der)
+                            .chain(anchors.iter().flat_map(|set| set.iter().map(der)));
+                        principal_from_cert(leaf_der, issuers).map(|p| Arc::new(p) as _)
                     } else {
                         None
                     };
@@ -216,8 +239,11 @@ mod tests {
         assert!(
             PerConnTls::build(
                 None,
-                IdentitySource::Anonymous,
-                ClientAuthEnforcement::Disabled
+                &ClientCertPolicy {
+                    identity_source: IdentitySource::Anonymous,
+                    client_auth: ClientAuthEnforcement::Disabled,
+                    trust_anchors: None,
+                }
             )
             .is_none()
         );
@@ -225,8 +251,11 @@ mod tests {
         assert!(
             PerConnTls::build(
                 Some(&[]),
-                IdentitySource::Channel,
-                ClientAuthEnforcement::Disabled
+                &ClientCertPolicy {
+                    identity_source: IdentitySource::Channel,
+                    client_auth: ClientAuthEnforcement::Disabled,
+                    trust_anchors: None,
+                }
             )
             .is_none()
         );
@@ -240,8 +269,11 @@ mod tests {
         // non-probe requests.
         let per_conn = PerConnTls::build(
             None,
-            IdentitySource::Anonymous,
-            ClientAuthEnforcement::Required,
+            &ClientCertPolicy {
+                identity_source: IdentitySource::Anonymous,
+                client_auth: ClientAuthEnforcement::Required,
+                trust_anchors: None,
+            },
         )
         .expect("per-conn context installed under Required");
         assert!(per_conn.channel_identity.is_none());

@@ -33,16 +33,16 @@ use chrono::DateTime;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::{
-    Attributes, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
 };
 use ssh2::{
     CheckResult, HashType, HostKeyType, KnownHostFileKind, KnownHosts, MethodType, Session,
 };
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, generic_error, process_directory_entries,
-    process_directory_entries_shallow, resolve_range,
+    DirEntry, Opened, STREAM_CHUNK_BYTES, build_byte_range, build_object_meta, generic_error,
+    get_blocking, list_recursive_blocking, process_directory_entries_shallow, resolve_range,
 };
 
 const STORE_NAME: &str = "SFTP";
@@ -414,34 +414,6 @@ impl SFTPObjectStore {
         Ok(result)
     }
 
-    /// List all files recursively starting from a given path.
-    async fn list_all_files(
-        &self,
-        prefix: Option<String>,
-    ) -> object_store::Result<Vec<ObjectMeta>> {
-        let known_hosts = self.read_known_hosts().await?;
-        let endpoint = self.config.resolve().await?;
-        let config = Arc::clone(&self.config);
-        let prefix = prefix.unwrap_or_else(|| "/".to_string());
-
-        tokio::task::spawn_blocking(move || {
-            let session = config.connect(&endpoint, &known_hosts)?;
-            let mut results = Vec::new();
-            let mut queue = vec![prefix];
-
-            while let Some(current_path) = queue.pop() {
-                let entries = Self::list_directory_blocking(&session, &current_path)?;
-                let (files, dirs) = process_directory_entries(&current_path, entries);
-                results.extend(files);
-                queue.extend(dirs);
-            }
-
-            Ok(results)
-        })
-        .await
-        .map_err(|e| generic_error(STORE_NAME, e))?
-    }
-
     /// List a single directory level (for `list_with_delimiter`).
     async fn list_directory_shallow(
         &self,
@@ -675,9 +647,11 @@ impl ObjectStore for SFTPObjectStore {
         let endpoint = self.config.resolve().await?;
         let config = Arc::clone(&self.config);
         let location = location.clone();
+        let head = options.head;
 
-        // Perform all blocking operations in spawn_blocking, including reading the data
-        let (object_meta, start, end, data) = tokio::task::spawn_blocking(move || {
+        // The file is read on the blocking pool a chunk at a time and streamed, so a read holds
+        // a few chunks however large the file is, and stops when its consumer does.
+        get_blocking(STORE_NAME, head, move |get| {
             let session = config.connect(&endpoint, &known_hosts)?;
             let location_string = format!("/{location}");
             let mut file = session
@@ -707,44 +681,47 @@ impl ObjectStore for SFTPObjectStore {
                 source: "Failed to construct DateTime".into(),
             })?;
 
-            let object_meta = build_object_meta(location.clone(), size, last_modified);
-
-            if options.head {
-                return Ok((object_meta, 0, 0, Vec::new()));
+            let meta = build_object_meta(location, size, last_modified);
+            if head {
+                get.opened(Opened { meta, range: 0..0 });
+                return Ok(());
             }
 
             let (start, end, data_to_read) = resolve_range(options.range.as_ref(), size);
-
-            // Seek to start position
             file.seek(SeekFrom::Start(start)).map_err(handle_error)?;
+            get.opened(Opened {
+                meta,
+                range: build_byte_range(start, end),
+            });
 
-            // Read all requested data
-            #[expect(clippy::cast_possible_truncation)]
-            let mut buffer = vec![0u8; data_to_read as usize];
-            let mut total_read = 0;
-            while total_read < buffer.len() {
-                let n = file.read(&mut buffer[total_read..]).map_err(handle_error)?;
-                if n == 0 {
+            let mut remaining = data_to_read;
+            while remaining > 0 && !get.is_closed() {
+                let want = usize::try_from(remaining)
+                    .unwrap_or(usize::MAX)
+                    .min(STREAM_CHUNK_BYTES);
+                let mut chunk = vec![0u8; want];
+                let mut filled = 0;
+                while filled < want {
+                    let n = file.read(&mut chunk[filled..]).map_err(handle_error)?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled == 0 {
+                    // The file ended early; the stream reports the shortfall.
                     break;
                 }
-                total_read += n;
+                chunk.truncate(filled);
+                remaining = remaining.saturating_sub(u64::try_from(filled).unwrap_or(u64::MAX));
+                if !get.send(Bytes::from(chunk)) {
+                    break;
+                }
             }
-            buffer.truncate(total_read);
 
-            Ok::<_, object_store::Error>((object_meta, start, end, buffer))
+            Ok(())
         })
         .await
-        .map_err(|e| generic_error(STORE_NAME, e))??;
-
-        let stream = futures::stream::once(async move { Ok(Bytes::from(data)) });
-
-        Ok(GetResult {
-            payload: GetResultPayload::Stream(Box::pin(stream)),
-            meta: object_meta,
-            range: build_byte_range(start, end),
-            attributes: Attributes::default(),
-            extensions: object_store::Extensions::default(),
-        })
     }
 
     fn delete_stream(
@@ -761,23 +738,39 @@ impl ObjectStore for SFTPObjectStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let store = self.clone();
-        let prefix_str = prefix.map(|p| {
-            let s = p.to_string();
-            if s.is_empty() {
-                "/".to_string()
-            } else {
-                format!("/{s}")
-            }
-        });
+        let root = prefix.map_or_else(
+            || "/".to_string(),
+            |p| {
+                let s = p.to_string();
+                if s.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{s}")
+                }
+            },
+        );
 
-        let fut = async move {
-            match store.list_all_files(prefix_str).await {
-                Ok(files) => futures::stream::iter(files.into_iter().map(Ok)).boxed(),
+        let start = async move {
+            let connection = async {
+                let known_hosts = store.read_known_hosts().await?;
+                let endpoint = store.config.resolve().await?;
+                Ok::<_, object_store::Error>((known_hosts, endpoint))
+            };
+            match connection.await {
+                Ok((known_hosts, endpoint)) => {
+                    let config = Arc::clone(&store.config);
+                    list_recursive_blocking(
+                        STORE_NAME,
+                        root,
+                        move || config.connect(&endpoint, &known_hosts),
+                        Self::list_directory_blocking,
+                    )
+                }
                 Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
             }
         };
 
-        futures::stream::once(fut).flatten().boxed()
+        futures::stream::once(start).flatten().boxed()
     }
 
     fn list_with_offset(

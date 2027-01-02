@@ -59,7 +59,7 @@ use super::wrapper::defaults::{RequestDefaults, ToolOffer};
 use super::{tool_use::ToolUsingChat, wrapper::ChatWrapper};
 use crate::token_providers::databricks::{
     DatabricksM2MTokenProvider, DatabricksU2MTokenProvider, get_workload_identity_token_provider,
-    model_error,
+    m2m_token_provider_key, model_error, u2m_token_provider_key,
 };
 use crate::{
     Runtime,
@@ -1294,7 +1294,7 @@ async fn databricks(
         ) as Arc<dyn Chat>),
         (None, Some(client_id), Some(client_secret)) => {
             let token_provider = token_provider_registry
-                .get_or_create_provider(format!("databricks_m2m_{endpoint}_{client_id}"), || async {
+                .get_or_create_provider(m2m_token_provider_key(endpoint, client_id, client_secret), || async {
                     DatabricksM2MTokenProvider::try_new(
                         endpoint.to_string(),
                         client_id.to_string(),
@@ -1321,7 +1321,7 @@ async fn databricks(
         }
         (None, Some(client_id), None) => {
             let token_provider = token_provider_registry
-                .get_or_create_provider::<DatabricksU2MTokenProvider, std::convert::Infallible, _, _>(format!("databricks_u2m_{endpoint}_{client_id}"), || async {
+                .get_or_create_provider::<DatabricksU2MTokenProvider, std::convert::Infallible, _, _>(u2m_token_provider_key(endpoint, client_id), || async {
                     Ok(DatabricksU2MTokenProvider::new(
                         endpoint.to_string(),
                         client_id.to_string(),

@@ -14,36 +14,61 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{net::TcpStream, sync::Arc};
+use std::{collections::HashMap, net::TcpStream, sync::Arc};
 
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::{
+    array::RecordBatch,
+    datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
+};
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset};
 use datafusion::{
-    catalog::{Session, TableProvider},
+    catalog::{Session, TableProvider, streaming::StreamingTable},
     datasource::TableType,
     error::{DataFusionError, Result as DataFusionResult},
+    execution::{SendableRecordBatchStream, TaskContext},
     logical_expr::{Expr, TableProviderFilterPushDown},
-    physical_plan::ExecutionPlan,
+    physical_plan::{ExecutionPlan, stream::RecordBatchReceiverStream, streaming::PartitionStream},
 };
 use imap_proto::Address;
-use mailparse::{ParsedMail, dateparse, parse_mail};
+use mailparse::{MailHeaderMap, dateparse, parse_content_type, parse_headers, parse_mail};
 use snafu::prelude::*;
 
-use data_components::arrow::write::MemTable;
-
 use super::{
-    EmailMessage, Error, FailedToLogoutSnafu, FetchMessagesSnafu, GetMailboxStatusSnafu,
-    ImapTableProvider, SearchMessagesSnafu, search, session::ImapSession,
+    EmailMessage, Error, FailedToLogoutSnafu, FetchMessagesSnafu, ImapTableProvider,
+    SearchMessagesSnafu, search,
 };
 
-/// Longest identifier set to send in a single fetch.
+/// An authenticated IMAP session with the dataset's mailbox selected.
+type MailboxSession = ::imap::Session<Box<dyn ::imap::ImapConnection>>;
+
+/// Most messages one `UID FETCH` asks for.
 ///
-/// A match set that alternates rather than running contiguously can compact into
-/// an identifier set past a server's command-line limit. Fetching the whole
-/// mailbox instead is slower but always valid, and the filters are re-applied
-/// above the scan either way.
-const MAX_ID_SET_LEN: usize = 8 * 1024;
+/// A scan fetches, decodes and hands on one page at a time, so what it holds in
+/// memory tracks the page rather than the mailbox.
+const MAX_PAGE_MESSAGES: usize = 256;
+
+/// Most raw message bytes, by `RFC822.SIZE`, that one `BODY.PEEK[]` fetch asks
+/// for.
+///
+/// The server sends the whole raw message, attachments included, and the client
+/// buffers a command's complete response before returning it, so the page's
+/// message count alone does not bound the bytes held. A message larger than
+/// this is fetched on a page of its own.
+const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Most UIDs one `RFC822.SIZE` request asks for.
+///
+/// Even when no two UIDs are contiguous, 512 ten-digit UIDs and their separators
+/// keep the identifier set under 6 KB, within the 8 KB command line RFC 7162
+/// recommends servers accept. Pages are smaller still.
+const MAX_SIZE_REQUEST_UIDS: usize = 512;
+
+// A page's identifier set must fit in a size request's.
+const _: () = assert!(MAX_PAGE_MESSAGES <= MAX_SIZE_REQUEST_UIDS);
+
+/// Batches a scan may have fetched ahead of the consumer.
+const PREFETCH_PAGES: usize = 2;
 
 /// The message attributes a scan asks the server for, given whether the table
 /// has a `content` column.
@@ -69,37 +94,49 @@ fn fetch_query(fetch_content: bool) -> &'static str {
     }
 }
 
-/// Which messages a scan asks the server for.
-#[derive(Debug, PartialEq, Eq)]
-enum FetchSet {
-    /// UIDs, used whenever a subset was resolved by `UID SEARCH`.
-    Uid(String),
-    /// Sequence numbers, used for the unnarrowed `1:N` fetch of the mailbox.
-    Sequence(String),
-}
-
-/// The identifier set covering the messages `UID SEARCH` matched, or `None` when
-/// it matched nothing — there is then nothing to ask the server for, and an empty
-/// identifier set is not valid syntax.
+/// Split ascending `uids` into the pages a content scan fetches, in order.
 ///
-/// `uids` must be ascending. A set too long to send falls back to the whole
-/// mailbox, which is slower but always valid.
-fn narrowed_fetch_set(uids: &[u32]) -> Option<FetchSet> {
-    search::id_set(uids).map(|set| {
-        if set.len() > MAX_ID_SET_LEN {
-            FetchSet::Uid(search::ALL_MESSAGES.to_string())
-        } else {
-            FetchSet::Uid(set)
+/// A page holds at most `max_messages` messages whose `RFC822.SIZE`s sum to at
+/// most `max_bytes`. A message larger than `max_bytes` gets a page of its own,
+/// and so does a message the server reported no size for, so that it is still
+/// read (or found expunged) without being grouped with others on a size the scan
+/// never learned. Every UID appears on exactly one page.
+fn content_pages(
+    uids: &[u32],
+    sizes: &HashMap<u32, u32>,
+    max_messages: usize,
+    max_bytes: u64,
+) -> Vec<Vec<u32>> {
+    let mut pages = Vec::new();
+    let mut page: Vec<u32> = Vec::new();
+    let mut page_bytes: u64 = 0;
+
+    for &uid in uids {
+        let Some(size) = sizes.get(&uid).map(|size| u64::from(*size)) else {
+            if !page.is_empty() {
+                pages.push(std::mem::take(&mut page));
+                page_bytes = 0;
+            }
+            pages.push(vec![uid]);
+            continue;
+        };
+
+        if !page.is_empty()
+            && (page.len() >= max_messages || page_bytes.saturating_add(size) > max_bytes)
+        {
+            pages.push(std::mem::take(&mut page));
+            page_bytes = 0;
         }
-    })
-}
 
-/// The sequence set covering the whole mailbox, capped at `limit` when the query
-/// set one, or `None` for an empty mailbox — `1:0` is not a valid identifier set.
-fn full_fetch_set(exists: usize, limit: Option<usize>) -> Option<FetchSet> {
-    let message_count = limit.map_or(exists, |limit| limit.min(exists));
+        page.push(uid);
+        page_bytes = page_bytes.saturating_add(size);
+    }
 
-    (message_count > 0).then(|| FetchSet::Sequence(format!("1:{message_count}")))
+    if !page.is_empty() {
+        pages.push(page);
+    }
+
+    pages
 }
 
 fn decode(value: &[u8]) -> String {
@@ -109,25 +146,172 @@ fn decode(value: &[u8]) -> String {
     }
 }
 
-/// Recursively find the first MIME part matching `mimetype` and return its
-/// decoded body.
+/// Deepest multipart nesting a message's text body is looked for in.
 ///
-/// `ParsedMail::get_body` applies the part's `Content-Transfer-Encoding`
-/// (base64 / quoted-printable) and charset, so the returned text is
-/// human-readable rather than the raw wire bytes. Attachment parts (any other
-/// MIME type) are never descended into for their content — only their nested
-/// text parts, if any, are considered.
-fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
-    if part.subparts.is_empty() {
-        if part.ctype.mimetype.eq_ignore_ascii_case(mimetype) {
-            return part.get_body().ok();
+/// Matches Postfix's default `mime_nesting_limit`. Splitting a multipart part
+/// scans its bytes for its boundary, so the work to walk a message grows with
+/// its size times its depth; the cap bounds that work. A deeper message's
+/// content is its raw decoded bytes, as for a message that cannot be parsed.
+const MAX_MIME_DEPTH: usize = 100;
+
+/// Most MIME parts a message's text body is looked for in, the message itself
+/// included. A message with more parts is handled as one too deep.
+const MAX_MIME_PARTS: usize = 10_000;
+
+/// A MIME part found while walking a message: its bytes, headers included, are
+/// `raw[start..end]`.
+struct MimePart {
+    start: usize,
+    end: usize,
+    depth: usize,
+    /// Whether the part is a direct child of a `multipart/digest`, whose parts
+    /// default to `message/rfc822` rather than `text/plain`.
+    in_digest: bool,
+}
+
+/// The parts of a message that can hold its text body, as byte ranges of the
+/// raw message.
+struct TextParts {
+    /// `text/plain` parts without subparts, in depth-first order.
+    plain: Vec<(usize, usize)>,
+    /// `text/html` parts without subparts, in depth-first order.
+    html: Vec<(usize, usize)>,
+    /// The end of the top-level part's own body: before its first boundary
+    /// when it is multipart, else the end of the message.
+    root_body_end: usize,
+}
+
+/// The first index at or after `start` where a line of `data` starts with
+/// `key`, counting `start` itself as the start of a line.
+///
+/// `mailparse` splits multipart bodies at the same positions.
+fn find_line_prefix(data: &[u8], start: usize, key: &[u8]) -> Option<usize> {
+    let mut ix = start;
+    loop {
+        if data.get(ix..)?.starts_with(key) {
+            return Some(ix);
         }
-        return None;
+        let newline = data.get(ix..)?.iter().position(|&b| b == b'\n')?;
+        ix += newline + 1;
+    }
+}
+
+/// `ix`, moved back over one LF or CRLF that ends `data[start..ix]`, so the
+/// line break before a boundary belongs to the boundary.
+fn strip_trailing_crlf(data: &[u8], start: usize, mut ix: usize) -> usize {
+    if ix > start && data.get(ix - 1) == Some(&b'\n') {
+        ix -= 1;
+        if ix > start && data.get(ix - 1) == Some(&b'\r') {
+            ix -= 1;
+        }
+    }
+    ix
+}
+
+/// Walk a raw message's MIME tree without recursion and find the parts that can
+/// hold its text body.
+///
+/// The parts are split as `mailparse::parse_mail` splits them, but the tree is
+/// walked with an explicit stack, so a deeply nested message cannot exhaust the
+/// thread's stack. Returns `None` when `mailparse` could not parse the message,
+/// or when it is nested deeper than [`MAX_MIME_DEPTH`] or has more than
+/// [`MAX_MIME_PARTS`] parts.
+fn find_text_parts(raw: &[u8]) -> Option<TextParts> {
+    let mut found = TextParts {
+        plain: Vec::new(),
+        html: Vec::new(),
+        root_body_end: raw.len(),
+    };
+    let mut stack = vec![MimePart {
+        start: 0,
+        end: raw.len(),
+        depth: 0,
+        in_digest: false,
+    }];
+    let mut parts_seen = 1;
+    let mut children = Vec::new();
+
+    while let Some(part) = stack.pop() {
+        let data = raw.get(part.start..part.end)?;
+        let (headers, ix_body) = parse_headers(data).ok()?;
+        let ctype = headers
+            .get_first_value("Content-Type")
+            .map(|value| parse_content_type(&value));
+        let mimetype = match &ctype {
+            Some(ctype) => ctype.mimetype.as_str(),
+            None if part.in_digest => "message/rfc822",
+            None => "text/plain",
+        };
+        let boundary = ctype
+            .as_ref()
+            .and_then(|ctype| ctype.params.get("boundary"))
+            .filter(|_| mimetype.starts_with("multipart/") && data.len() > ix_body)
+            .map(|boundary| format!("--{boundary}"));
+
+        children.clear();
+        if let Some(boundary) = boundary {
+            let boundary = boundary.as_bytes();
+            let in_digest = mimetype == "multipart/digest";
+            if let Some(ix_boundary_start) = find_line_prefix(data, ix_body, boundary) {
+                if part.depth == 0 {
+                    found.root_body_end = strip_trailing_crlf(data, ix_body, ix_boundary_start);
+                }
+                let mut ix_boundary_end = ix_boundary_start + boundary.len();
+                while let Some(newline) = data
+                    .get(ix_boundary_end..)
+                    .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
+                {
+                    let ix_part_start = ix_boundary_end + newline + 1;
+                    let ix_part_boundary_start = find_line_prefix(data, ix_part_start, boundary);
+                    let ix_part_end = ix_part_boundary_start.map_or(data.len(), |ix| {
+                        strip_trailing_crlf(data, ix_part_start, ix)
+                    });
+
+                    parts_seen += 1;
+                    if part.depth >= MAX_MIME_DEPTH || parts_seen > MAX_MIME_PARTS {
+                        return None;
+                    }
+                    children.push(MimePart {
+                        start: part.start + ix_part_start,
+                        end: part.start + ix_part_end,
+                        depth: part.depth + 1,
+                        in_digest,
+                    });
+
+                    ix_boundary_end =
+                        ix_part_boundary_start.map_or(data.len(), |ix| ix + boundary.len());
+                    if ix_boundary_end + 2 > data.len()
+                        || data.get(ix_boundary_end..ix_boundary_end + 2) == Some(b"--".as_slice())
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if children.is_empty() {
+            if mimetype.eq_ignore_ascii_case("text/plain") {
+                found.plain.push((part.start, part.end));
+            } else if mimetype.eq_ignore_ascii_case("text/html") {
+                found.html.push((part.start, part.end));
+            }
+        } else {
+            // Popped last-in first-out, so the first child is walked next.
+            stack.extend(children.drain(..).rev());
+        }
     }
 
-    part.subparts
+    Some(found)
+}
+
+/// The decoded body of the first part in `parts` whose body decodes.
+///
+/// Each part is a `text/*` part without subparts, so parsing it on its own
+/// does not descend any further.
+fn first_decoded_body(raw: &[u8], parts: &[(usize, usize)]) -> Option<String> {
+    parts
         .iter()
-        .find_map(|sub| find_part_body(sub, mimetype))
+        .find_map(|&(start, end)| parse_mail(raw.get(start..end)?).ok()?.get_body().ok())
 }
 
 /// Extract the human-readable text body from a raw RFC822 message.
@@ -140,18 +324,29 @@ fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
 /// than the message body (see #11549).
 ///
 /// This walks the MIME tree preferring the decoded `text/plain` part, falls
-/// back to the `text/html` part, then to the top-level decoded body for
-/// non-multipart messages, and finally to the raw decoded bytes if `mailparse`
-/// cannot parse the message at all — so content is never silently dropped.
-/// Attachment part bytes are never returned.
+/// back to the `text/html` part, then to the top-level decoded body, and
+/// finally to the raw decoded bytes if the message cannot be parsed or is too
+/// deeply nested or has too many parts to walk — so content is never silently
+/// dropped. Attachment part bytes are never returned.
+///
+/// `ParsedMail::get_body` applies a part's `Content-Transfer-Encoding` and
+/// charset. The message is never parsed whole with `mailparse::parse_mail`,
+/// which recurses once per nesting level: only single parts that cannot nest
+/// are.
 fn extract_text_body(raw: &[u8]) -> String {
-    if let Ok(parsed) = parse_mail(raw) {
+    if let Some(parts) = find_text_parts(raw) {
         if let Some(text) =
-            find_part_body(&parsed, "text/plain").or_else(|| find_part_body(&parsed, "text/html"))
+            first_decoded_body(raw, &parts.plain).or_else(|| first_decoded_body(raw, &parts.html))
         {
             return text;
         }
-        if let Ok(body) = parsed.get_body() {
+        // The top-level part cut before its first boundary: its headers and
+        // its own body, without the parts that could nest.
+        if let Some(body) = raw
+            .get(..parts.root_body_end)
+            .and_then(|top| parse_mail(top).ok())
+            .and_then(|top| top.get_body().ok())
+        {
             return body;
         }
     }
@@ -240,59 +435,15 @@ fn addresses(list: &[Address<'_>]) -> Vec<Option<String>> {
         .collect()
 }
 
-/// Fetch the messages a scan needs over `tcp`, blocking the calling thread until the server has answered.
-fn fetch_messages(
-    connection: &ImapSession,
-    tcp: TcpStream,
-    criteria: Option<String>,
-    limit: Option<usize>,
-    fetch_content: bool,
-) -> Result<Vec<EmailMessage>, Error> {
-    let mut session = connection.login(tcp)?;
+impl ImapTableProvider {
+    /// Decode one `FETCH` response into rows.
+    fn decode_messages(
+        &self,
+        fetches: &::imap::types::Fetches,
+    ) -> Result<Vec<EmailMessage>, Error> {
+        let mut messages = Vec::with_capacity(fetches.len());
 
-    // Let the server pick the candidate messages where the filters allow it,
-    // so refresh cost tracks new mail rather than mailbox size (#11548).
-    //
-    // The narrowed path addresses messages by UID: a concurrent `EXPUNGE`
-    // renumbers sequence numbers, so a set resolved by `SEARCH` could name
-    // different messages by the time the fetch runs. UIDs never change.
-    let fetch = if let Some(criteria) = criteria {
-        // `limit` is deliberately ignored here. Reporting the filters as
-        // `Inexact` leaves a filter above this scan, so some of the messages
-        // fetched will be discarded — capping the fetch at `limit` could then
-        // yield fewer rows than the query asked for while matching messages
-        // were left in the mailbox. Returning more rows than `limit` is
-        // always allowed; returning fewer than are available is not.
-        let mut uids: Vec<u32> = session
-            .uid_search(&criteria)
-            .context(SearchMessagesSnafu { criteria })?
-            .into_iter()
-            .collect();
-        uids.sort_unstable();
-
-        narrowed_fetch_set(&uids)
-    } else {
-        let status = session
-            .status(connection.mailbox(), "(MESSAGES)")
-            .context(GetMailboxStatusSnafu)?;
-
-        full_fetch_set(status.exists as usize, limit)
-    };
-
-    let mut messages = vec![];
-
-    // An empty mailbox, or no message matching the filters, means there is
-    // nothing to ask for — and `1:0` is not a valid identifier set.
-    if let Some(fetch) = fetch {
-        let query = fetch_query(fetch_content);
-        let fetch_messages = match fetch {
-            FetchSet::Uid(uids) => session.uid_fetch(uids, query),
-            FetchSet::Sequence(sequence_set) => session.fetch(sequence_set, query),
-        }
-        .context(FetchMessagesSnafu)?;
-
-        for i in 0..fetch_messages.len() {
-            let message = fetch_messages.get(i).ok_or(Error::MessageNotFound {})?;
+        for message in fetches.iter() {
             let envelope = message.envelope().ok_or(Error::EnvelopeNotFound {
                 segment: "envelope".to_string(),
             })?;
@@ -308,8 +459,8 @@ fn fetch_messages(
             let message_ccs = envelope.cc.as_deref().map(addresses);
             let message_blind_ccs = envelope.bcc.as_deref().map(addresses);
             let message_reply_tos = envelope.reply_to.as_deref().map(addresses);
-            let body = if fetch_content {
-                message.body().as_ref().map(|v| extract_text_body(v))
+            let body = if self.fetch_content {
+                message.body().map(extract_text_body)
             } else {
                 None
             };
@@ -327,12 +478,173 @@ fn fetch_messages(
                 body,
             });
         }
+
+        Ok(messages)
+    }
+}
+
+/// One scan of the mailbox, run on a blocking thread and handed on a page at a
+/// time.
+#[derive(Debug, Clone)]
+struct MailboxScan {
+    provider: ImapTableProvider,
+    schema: SchemaRef,
+    /// `SEARCH` criteria from the pushed-down filters, or `None` to scan the
+    /// whole mailbox.
+    criteria: Option<String>,
+    limit: Option<usize>,
+}
+
+impl MailboxScan {
+    /// Log in over `tcp` and fetch pages until the consumer closes or the scan has returned its
+    /// row limit. Blocks the calling thread.
+    fn run(
+        &self,
+        tcp: TcpStream,
+        is_closed: impl Fn() -> bool,
+        mut emit: impl FnMut(RecordBatch) -> bool,
+    ) -> DataFusionResult<()> {
+        let mut remaining = self.limit;
+        if remaining == Some(0) || is_closed() {
+            return Ok(());
+        }
+        let mut session = self.provider.session.login(tcp)?;
+        let uids = self.candidate_uids(&mut session)?;
+
+        let chunk_len = if self.provider.fetch_content {
+            MAX_SIZE_REQUEST_UIDS
+        } else {
+            MAX_PAGE_MESSAGES
+        };
+
+        'chunks: for chunk in uids.chunks(chunk_len) {
+            if remaining == Some(0) || is_closed() {
+                break;
+            }
+            let pages = if self.provider.fetch_content {
+                let sizes = message_sizes(&mut session, chunk)?;
+                content_pages(chunk, &sizes, MAX_PAGE_MESSAGES, MAX_PAGE_BYTES)
+            } else {
+                vec![chunk.to_vec()]
+            };
+
+            for page in pages {
+                let mut unread = page.as_slice();
+                while !unread.is_empty() {
+                    if remaining == Some(0) || is_closed() {
+                        break 'chunks;
+                    }
+                    let count = unread.len().min(remaining.unwrap_or(usize::MAX));
+                    let (requested, rest) = unread.split_at(count);
+                    unread = rest;
+                    // Messages can disappear after UID SEARCH. Count only the rows
+                    // returned so the next request can replace any missing rows.
+                    let Some(batch) = self.fetch_page(&mut session, requested)? else {
+                        continue;
+                    };
+                    remaining = remaining.map(|limit| limit.saturating_sub(batch.num_rows()));
+                    if !emit(batch) {
+                        break 'chunks;
+                    }
+                }
+            }
+        }
+
+        session.logout().context(FailedToLogoutSnafu)?; // good IMAP etiquette to not leave the session open
+        // logging out will drop the session, which also drops the client, which drops the stream/connection
+        Ok(())
     }
 
-    session.logout().context(FailedToLogoutSnafu)?; // good IMAP etiquette to not leave the session open
-    // logging out will drop the session, which also drops the client, which drops the stream/connection
+    /// The UIDs of the messages to read, ascending.
+    ///
+    /// Messages are addressed by UID: a concurrent `EXPUNGE` renumbers sequence
+    /// numbers, so a set resolved up front could name different messages by the
+    /// time a later page is fetched. UIDs never change. Ascending UID order is
+    /// also mailbox order.
+    fn candidate_uids(&self, session: &mut MailboxSession) -> Result<Vec<u32>, Error> {
+        let criteria = self.criteria.as_deref().unwrap_or(search::ALL_MESSAGES);
+        let mut uids: Vec<u32> = session
+            .uid_search(criteria)
+            .context(SearchMessagesSnafu { criteria })?
+            .into_iter()
+            .collect();
+        uids.sort_unstable();
 
-    Ok(messages)
+        Ok(uids)
+    }
+
+    /// Fetch one page of messages and build its rows, or `None` when none of
+    /// them is still in the mailbox.
+    fn fetch_page(
+        &self,
+        session: &mut MailboxSession,
+        page: &[u32],
+    ) -> DataFusionResult<Option<RecordBatch>> {
+        let Some(uid_set) = search::id_set(page) else {
+            return Ok(None);
+        };
+
+        let fetches = session
+            .uid_fetch(uid_set, fetch_query(self.provider.fetch_content))
+            .context(FetchMessagesSnafu)?;
+        let messages = self.provider.decode_messages(&fetches)?;
+        // Release the raw response before building the page's Arrow arrays.
+        drop(fetches);
+
+        if messages.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(self.provider.build_recordbatch(messages)?))
+    }
+}
+
+/// The `RFC822.SIZE` of each message in `uids` that is still in the mailbox.
+fn message_sizes(session: &mut MailboxSession, uids: &[u32]) -> Result<HashMap<u32, u32>, Error> {
+    let Some(uid_set) = search::id_set(uids) else {
+        return Ok(HashMap::new());
+    };
+
+    let fetches = session
+        .uid_fetch(uid_set, "(RFC822.SIZE)")
+        .context(FetchMessagesSnafu)?;
+
+    Ok(fetches
+        .iter()
+        .filter_map(|fetch| Some((fetch.uid?, fetch.size?)))
+        .collect())
+}
+
+impl PartitionStream for MailboxScan {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let mut builder =
+            RecordBatchReceiverStream::builder(Arc::clone(&self.schema), PREFETCH_PAGES);
+        let tx = builder.tx();
+        let scan = self.clone();
+
+        // The `imap` client blocks on its socket, so the scan runs on a blocking thread. A
+        // blocking thread outlives a dropped stream, but this task does not: dropping `_close`
+        // with it ends the connection the thread waits on. A failed send means the stream was
+        // dropped, so the scan stops.
+        builder.spawn(async move {
+            let (tcp, _close) = scan.provider.session.connect().await?;
+            tokio::task::spawn_blocking(move || {
+                scan.run(
+                    tcp,
+                    || tx.is_closed(),
+                    |batch| tx.blocking_send(Ok(batch)).is_ok(),
+                )
+            })
+            .await
+            .map_err(|source| DataFusionError::External(Box::new(source)))?
+        });
+
+        builder.build()
+    }
 }
 
 #[async_trait]
@@ -406,6 +718,12 @@ impl TableProvider for ImapTableProvider {
             .collect())
     }
 
+    /// Plan a scan that reads the mailbox when executed, a page at a time.
+    ///
+    /// Where the filters allow it, the server picks the candidate messages, so
+    /// refresh cost tracks new mail rather than mailbox size (#11548). Rows are
+    /// streamed: the scan never holds more than a few pages of fetched messages,
+    /// however large the mailbox or its attachments.
     async fn scan(
         &self,
         state: &dyn Session,
@@ -413,22 +731,21 @@ impl TableProvider for ImapTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let criteria = search::search_criteria(filters);
-        let session = self.session.clone();
-        let fetch_content = self.fetch_content;
+        let schema = self.schema();
+        // Inexact filters run again above the scan. A limit here could drop
+        // messages that those filters would keep.
+        let limit = if filters.is_empty() { limit } else { None };
+        let mailbox_scan = MailboxScan {
+            provider: self.clone(),
+            schema: Arc::clone(&schema),
+            criteria: search::search_criteria(filters),
+            limit,
+        };
 
-        // The IMAP client blocks on its socket. On a query thread, a server that stops
-        // answering would stop every other query too. A blocking task outlives a cancelled
-        // query, so dropping `_close` ends the connection the task waits on.
-        let (tcp, _close) = self.session.connect().await?;
-        let messages = tokio::task::spawn_blocking(move || {
-            fetch_messages(&session, tcp, criteria, limit, fetch_content)
-        })
-        .await
-        .map_err(|source| DataFusionError::External(Box::new(source)))??;
-
-        let record_batch = self.build_recordbatch(messages)?;
-        let table = MemTable::try_new(self.schema(), vec![vec![record_batch]])?;
+        let table = StreamingTable::try_new(
+            schema,
+            vec![Arc::new(mailbox_scan) as Arc<dyn PartitionStream>],
+        )?;
         table.scan(state, projection, filters, limit).await
     }
 }
@@ -439,6 +756,7 @@ mod tests {
     use crate::imap::session::{ImapAuthMode, ImapSession};
     use arrow::array::{Array, TimestampMillisecondArray};
     use secrecy::SecretString;
+    use std::fmt::Write as _;
 
     fn test_provider(fetch_content: bool) -> ImapTableProvider {
         let session = ImapSession::new(
@@ -656,86 +974,294 @@ mod tests {
         assert_eq!(extract_text_body(raw).trim(), "just some text");
     }
 
-    #[test]
-    fn narrowed_fetch_set_addresses_matches_by_uid() {
-        // The messages `SEARCH` matched are fetched by UID — a concurrent
-        // `EXPUNGE` renumbers sequence numbers but never UIDs — and contiguous
-        // runs collapse so the command stays short.
-        assert_eq!(
-            narrowed_fetch_set(&[4, 5, 6, 9]),
-            Some(FetchSet::Uid("4:6,9".to_string()))
-        );
+    /// The text body as `mailparse` finds it when it parses the whole message
+    /// recursively: the reference the iterative walk must agree with.
+    fn reference_text_body(raw: &[u8]) -> String {
+        fn find(part: &mailparse::ParsedMail, mimetype: &str) -> Option<String> {
+            if part.subparts.is_empty() {
+                if part.ctype.mimetype.eq_ignore_ascii_case(mimetype) {
+                    return part.get_body().ok();
+                }
+                return None;
+            }
+            part.subparts.iter().find_map(|sub| find(sub, mimetype))
+        }
+
+        if let Ok(parsed) = parse_mail(raw) {
+            if let Some(text) = find(&parsed, "text/plain").or_else(|| find(&parsed, "text/html")) {
+                return text;
+            }
+            if let Ok(body) = parsed.get_body() {
+                return body;
+            }
+        }
+        decode(raw)
+    }
+
+    /// A message nested `levels` multipart levels deep around one `text/plain`
+    /// part, each level with its own fixed-width boundary.
+    fn nested_message(levels: usize) -> Vec<u8> {
+        let mut raw = String::from("Subject: nested\r\n");
+        for level in 0..levels {
+            write!(
+                raw,
+                "Content-Type: multipart/mixed; boundary=b{level:06}\r\n\r\n--b{level:06}\r\n"
+            )
+            .expect("write to a String");
+        }
+        raw.push_str("Content-Type: text/plain\r\n\r\ndeepest\r\n");
+        raw.into_bytes()
     }
 
     #[test]
-    fn narrowed_fetch_set_of_no_matches_is_nothing_to_fetch() {
-        // Regression for #11548: a filter matching nothing must fetch nothing
-        // rather than falling back to the whole mailbox. An empty identifier set
-        // is also not valid syntax, so there is no set to send either.
-        assert_eq!(narrowed_fetch_set(&[]), None);
+    fn extract_text_body_matches_mailparse_on_edge_cases() {
+        let corpus: &[&[u8]] = &[
+            // Preamble and epilogue around the parts.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\npreamble\r\n--b\r\n\
+              Content-Type: text/plain\r\n\r\nbody\r\n--b--\r\nepilogue\r\n",
+            // LF line endings and no closing boundary.
+            b"Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/html\n\n<b>x</b>\n--b\n\
+              Content-Type: text/plain\n\nplain",
+            // A line that only starts with the delimiter (`--bb` for boundary
+            // `b`) still splits the part, as mailparse matches by line prefix.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n\
+              one\r\n--bb\r\ntwo\r\n--b--\r\n",
+            // Nested alternative inside mixed, with an attachment first.
+            b"Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\n\
+              Content-Type: application/pdf\r\n\r\n%PDF\r\n--o\r\n\
+              Content-Type: multipart/alternative; boundary=i\r\n\r\n--i\r\n\
+              Content-Type: text/html\r\n\r\n<p>h</p>\r\n--i\r\nContent-Type: text/plain\r\n\r\np\r\n\
+              --i--\r\n--o--\r\n",
+            // Digest parts without a Content-Type default to message/rfc822.
+            b"Content-Type: multipart/digest; boundary=d\r\n\r\n--d\r\n\r\nSubject: inner\r\n\r\n\
+              inner body\r\n--d\r\nContent-Type: text/html\r\n\r\n<i>h</i>\r\n--d--\r\n",
+            // A part without a Content-Type outside a digest is text/plain.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nimplicit plain\r\n--b--\r\n",
+            // No text part: the top-level body (the quoted-printable preamble).
+            b"Content-Type: multipart/mixed; boundary=b\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+              Caf=C3=A9 preamble\r\n--b\r\nContent-Type: image/png\r\n\r\nPNG\r\n--b--\r\n",
+            // Multipart without a boundary parameter, and one whose boundary never appears.
+            b"Content-Type: multipart/mixed\r\n\r\nno boundary\r\n",
+            b"Content-Type: multipart/mixed; boundary=zz\r\n\r\n--b\r\nnot a part\r\n",
+            // A first text/plain part that does not decode falls through to the next.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\
+              Content-Transfer-Encoding: base64\r\n\r\n@@@\r\n--b\r\nContent-Type: text/plain\r\n\r\n\
+              second\r\n--b--\r\n",
+            // A lone CR ends the headers of a part: mailparse cannot parse it.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\r\n\r\n\
+              x\r\n--b--\r\n",
+            // A boundary line at the very end, with nothing after it.
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b",
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n",
+            b"",
+            b"no headers at all",
+        ];
+        for (ix, raw) in corpus.iter().enumerate() {
+            assert_eq!(
+                extract_text_body(raw),
+                reference_text_body(raw),
+                "message {ix}: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 
     #[test]
-    fn narrowed_fetch_set_falls_back_to_the_mailbox_when_the_set_is_too_long() {
-        // An alternating match set collapses into no runs, so its identifier set
-        // grows past what a server will accept on one command line. Fetching the
-        // whole mailbox is slower but valid, and the filters are re-applied above
-        // the scan, so the rows are the same either way.
-        let alternating: Vec<u32> = (1..=5_000).map(|id| id * 2).collect();
+    fn extract_text_body_matches_mailparse_on_generated_trees() {
+        // A small seeded linear congruential generator, so every run builds the
+        // same messages and a failure names the seed that reproduces it.
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self, bound: u64) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (self.0 >> 33) % bound
+            }
+        }
+
+        fn part(rng: &mut Lcg, depth: usize, next_boundary: &mut usize, out: &mut String) {
+            let eol = if rng.next(4) == 0 { "\n" } else { "\r\n" };
+            if depth < 4 && rng.next(3) == 0 {
+                let kind = match rng.next(4) {
+                    0 => "mixed",
+                    1 => "alternative",
+                    2 => "digest",
+                    _ => "related",
+                };
+                let boundary = format!("q{next_boundary:04}");
+                *next_boundary += 1;
+                write!(
+                    out,
+                    "Content-Type: multipart/{kind}; boundary=\"{boundary}\"{eol}{eol}"
+                )
+                .expect("write to a String");
+                if rng.next(2) == 0 {
+                    write!(out, "preamble{eol}").expect("write to a String");
+                }
+                for _ in 0..=rng.next(3) {
+                    write!(out, "--{boundary}{eol}").expect("write to a String");
+                    part(rng, depth + 1, next_boundary, out);
+                    out.push_str(eol);
+                }
+                if rng.next(4) != 0 {
+                    write!(out, "--{boundary}--{eol}").expect("write to a String");
+                }
+            } else {
+                let headers: &[&str] = match rng.next(5) {
+                    0 => &["Content-Type: text/plain"],
+                    1 => &["Content-Type: text/html"],
+                    2 => &["Content-Type: application/octet-stream"],
+                    3 => &[
+                        "Content-Type: text/plain",
+                        "Content-Transfer-Encoding: base64",
+                    ],
+                    _ => &[],
+                };
+                for header in headers {
+                    out.push_str(header);
+                    out.push_str(eol);
+                }
+                out.push_str(eol);
+                write!(out, "leaf {}", rng.next(1000)).expect("write to a String");
+            }
+        }
+
+        let mut compared_multipart = 0;
+        for seed in 0..500_u64 {
+            let mut rng = Lcg(seed);
+            let mut raw = String::new();
+            part(&mut rng, 0, &mut 0, &mut raw);
+            compared_multipart += usize::from(raw.contains("multipart/"));
+            assert_eq!(
+                extract_text_body(raw.as_bytes()),
+                reference_text_body(raw.as_bytes()),
+                "seed {seed}: {raw:?}"
+            );
+        }
         assert!(
-            search::id_set(&alternating).is_some_and(|set| set.len() > MAX_ID_SET_LEN),
-            "the alternating set should exceed the fetch limit"
-        );
-
-        assert_eq!(
-            narrowed_fetch_set(&alternating),
-            Some(FetchSet::Uid(search::ALL_MESSAGES.to_string()))
+            compared_multipart > 50,
+            "only {compared_multipart} of 500 generated messages were multipart"
         );
     }
 
     #[test]
-    fn narrowed_fetch_set_keeps_a_long_run_that_compacts_short() {
-        // The fallback keys on the length of the identifier *set*, not the number
-        // of messages: a contiguous run of far more UIDs than the limit still
-        // compacts to one short range and is fetched as the narrowed set.
-        let limit = u32::try_from(MAX_ID_SET_LEN).expect("the fetch limit fits in a u32");
-        let ids: Vec<u32> = (1..=limit).collect();
+    fn extract_text_body_walks_a_message_at_the_depth_limit() {
+        let raw = nested_message(MAX_MIME_DEPTH);
+        assert_eq!(extract_text_body(&raw).trim(), "deepest");
+    }
 
+    #[test]
+    fn content_pages_keep_every_uid_once_and_in_order() {
+        // Paging must neither drop nor repeat a message: concatenated, the pages
+        // are exactly the input UIDs. Seeded sizes span tiny to over-budget.
+        let mut state: u64 = 0x5eed_1ace;
+        let uids: Vec<u32> = (1..=2_000).map(|id| id * 3).collect();
+        let sizes: HashMap<u32, u32> = uids
+            .iter()
+            .filter(|uid| *uid % 7 != 0)
+            .map(|&uid| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let size = u32::try_from((state >> 33) % 5_000).expect("size fits in a u32");
+                (uid, size)
+            })
+            .collect();
+
+        let pages = content_pages(&uids, &sizes, 16, 10_000);
+        let flattened: Vec<u32> = pages.iter().flatten().copied().collect();
+        assert_eq!(flattened, uids, "seed 0x5eed_1ace");
+
+        for page in &pages {
+            assert!(!page.is_empty(), "empty page in {pages:?}");
+            assert!(page.len() <= 16, "page over the message cap: {page:?}");
+            if page.len() > 1 {
+                let bytes: u64 = page
+                    .iter()
+                    .map(|uid| u64::from(*sizes.get(uid).expect("grouped messages have sizes")))
+                    .sum();
+                assert!(
+                    bytes <= 10_000,
+                    "page of {bytes} bytes over the cap: {page:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn content_pages_split_at_the_byte_budget() {
+        // Three 40-byte messages under a 100-byte budget: two fit exactly at
+        // 80, the third would reach 120 and starts the next page.
+        let sizes = HashMap::from([(1, 40), (2, 40), (3, 40)]);
         assert_eq!(
-            narrowed_fetch_set(&ids),
-            Some(FetchSet::Uid(format!("1:{limit}")))
+            content_pages(&[1, 2, 3], &sizes, 256, 100),
+            vec![vec![1, 2], vec![3]]
+        );
+
+        // A page that lands exactly on the budget is kept whole.
+        let sizes = HashMap::from([(1, 60), (2, 40), (3, 1)]);
+        assert_eq!(
+            content_pages(&[1, 2, 3], &sizes, 256, 100),
+            vec![vec![1, 2], vec![3]]
         );
     }
 
     #[test]
-    fn full_fetch_set_covers_the_whole_mailbox() {
+    fn content_pages_split_at_the_message_cap() {
+        let sizes: HashMap<u32, u32> = (1..=5).map(|uid| (uid, 1)).collect();
         assert_eq!(
-            full_fetch_set(42, None),
-            Some(FetchSet::Sequence("1:42".to_string()))
+            content_pages(&[1, 2, 3, 4, 5], &sizes, 2, 1_000),
+            vec![vec![1, 2], vec![3, 4], vec![5]]
         );
     }
 
     #[test]
-    fn full_fetch_set_of_an_empty_mailbox_is_nothing_to_fetch() {
-        // `1:0` is not a valid identifier set, so an empty mailbox must fetch
-        // nothing at all.
-        assert_eq!(full_fetch_set(0, None), None);
-        assert_eq!(full_fetch_set(0, Some(10)), None);
+    fn content_pages_fetch_an_oversized_message_alone() {
+        // A message larger than the whole budget is still read, on a page of
+        // its own, without dragging its neighbours onto the same fetch.
+        let sizes = HashMap::from([(1, 10), (2, 5_000), (3, 10)]);
+        assert_eq!(
+            content_pages(&[1, 2, 3], &sizes, 256, 100),
+            vec![vec![1], vec![2], vec![3]]
+        );
     }
 
     #[test]
-    fn full_fetch_set_caps_at_the_limit() {
-        // Without filters no row is discarded above the scan, so a `LIMIT` can
-        // cap the fetch — but never above what the mailbox holds.
+    fn content_pages_fetch_a_message_without_a_size_alone() {
+        // No `RFC822.SIZE` for UID 2 (expunged meanwhile, or a server that left
+        // it out): it is still asked for, but alone, since its size is unknown.
+        let sizes = HashMap::from([(1, 10), (3, 10), (4, 10)]);
         assert_eq!(
-            full_fetch_set(42, Some(10)),
-            Some(FetchSet::Sequence("1:10".to_string()))
+            content_pages(&[1, 2, 3, 4], &sizes, 256, 100),
+            vec![vec![1], vec![2], vec![3, 4]]
         );
+    }
+
+    #[test]
+    fn content_pages_of_no_uids_is_nothing_to_fetch() {
         assert_eq!(
-            full_fetch_set(5, Some(10)),
-            Some(FetchSet::Sequence("1:5".to_string()))
+            content_pages(&[], &HashMap::new(), 256, 100),
+            Vec::<Vec<u32>>::new()
         );
-        assert_eq!(full_fetch_set(42, Some(0)), None);
+    }
+
+    #[test]
+    fn page_identifier_sets_stay_within_the_command_line_limit() {
+        // The widest identifier set a scan sends: a full size request of
+        // non-contiguous ten-digit UIDs. It must stay within the 8 KB command
+        // line RFC 7162 recommends servers accept.
+        let uids: Vec<u32> = (0..u32::try_from(MAX_SIZE_REQUEST_UIDS).expect("fits in a u32"))
+            .map(|i| u32::MAX - i * 2)
+            .rev()
+            .collect();
+        let set = search::id_set(&uids).expect("a non-empty set");
+        assert!(
+            set.len() < 8 * 1024,
+            "identifier set of {} bytes",
+            set.len()
+        );
     }
 
     #[test]

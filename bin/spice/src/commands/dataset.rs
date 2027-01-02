@@ -18,8 +18,9 @@ limitations under the License.
 
 use crate::Result;
 use crate::commands::component::{self, ComponentSection};
-use crate::error::{ConfigIoSnafu, CreateDirectorySnafu, InvalidArgumentSnafu};
+use crate::error::{ConfigIoSnafu, InvalidArgumentSnafu, LinkedDatasetPathSnafu};
 use crate::manifest;
+use crate::registry::install_dir::{ChildDirFailure, Entry, InstallDir, child_dir};
 use ansi_colors::Color;
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,7 @@ use spice_cloud_client::endpoints::{
     DEFAULT_REGION as DEFAULT_CLOUD_REGION, is_spice_cloud_flight_endpoint, is_valid_region,
 };
 use std::collections::HashMap;
-use std::fs;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -290,26 +291,8 @@ fn configure_dataset() -> Result<()> {
         message: format!("Failed to serialize dataset to YAML: {e}"),
     })?;
 
-    // Create dataset directory with secure permissions (0700)
-    let dir_path = PathBuf::from("datasets").join(&dataset_name);
-    fs::create_dir_all(&dir_path).context(CreateDirectorySnafu {
-        path: dir_path.clone(),
-    })?;
-
-    // Set directory permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = fs::Permissions::from_mode(0o700);
-        fs::set_permissions(&dir_path, permissions).context(ConfigIoSnafu {
-            operation: "set permissions on",
-            path: dir_path.clone(),
-        })?;
-    }
-
-    // Write dataset.yaml
-    let file_path = dir_path.join("dataset.yaml");
-    manifest::write_secure_file(&file_path, dataset_yaml.as_bytes())?;
+    let (dir_path, file_path) =
+        save_dataset_file(&dataset_name, dataset_yaml.as_bytes(), &spicepod_path)?;
 
     // Update the Spicepod manifest to reference the dataset.
     update_spicepod_with_dataset(&spicepod_path, &dir_path)?;
@@ -320,6 +303,150 @@ fn configure_dataset() -> Result<()> {
     );
 
     Ok(())
+}
+
+const DATASETS_DIR: &str = "datasets";
+const DATASET_FILE: &str = "dataset.yaml";
+
+/// Save `contents` as `datasets/<dataset>/dataset.yaml` in the current
+/// directory, readable only by its owner, returning the dataset directory and
+/// the file. `manifest` is the Spicepod manifest the dataset is registered in
+/// afterwards.
+///
+/// The project may be a checkout someone else controls, so no symbolic link in
+/// it is followed. A link at the manifest is refused before anything is saved,
+/// because registering the dataset rewrites the manifest by its path.
+/// `datasets` and the dataset's directory are opened without following a link
+/// and created when missing, and the dataset's directory is made owner-only
+/// through its descriptor. The file is written in full to a new owner-only file
+/// beside it and renamed over `dataset.yaml`, so an existing file, and any other
+/// name for it, is replaced rather than written through. A link at any of these
+/// names saves nothing.
+fn save_dataset_file(
+    dataset: &str,
+    contents: &[u8],
+    manifest: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    let datasets_path = PathBuf::from(DATASETS_DIR);
+    let dir_path = datasets_path.join(dataset);
+    let file_path = dir_path.join(DATASET_FILE);
+
+    let project = InstallDir::open(Path::new(".")).context(ConfigIoSnafu {
+        operation: "open",
+        path: PathBuf::from("."),
+    })?;
+    if let Some(manifest_name) = manifest.file_name() {
+        let manifest_path = PathBuf::from(manifest_name);
+        if matches!(
+            project.entry(manifest_name).context(ConfigIoSnafu {
+                operation: "inspect",
+                path: manifest_path.clone(),
+            })?,
+            Entry::Link
+        ) {
+            return LinkedDatasetPathSnafu {
+                dataset,
+                path: manifest_path,
+            }
+            .fail();
+        }
+    }
+    let datasets = open_dataset_dir(
+        &project,
+        OsStr::new(DATASETS_DIR),
+        false,
+        dataset,
+        &datasets_path,
+    )?;
+    let dir = open_dataset_dir(&datasets, OsStr::new(dataset), true, dataset, &dir_path)?;
+    #[cfg(unix)]
+    dir.set_owner_only().context(ConfigIoSnafu {
+        operation: "set permissions on",
+        path: dir_path.clone(),
+    })?;
+
+    let leaf = OsStr::new(DATASET_FILE);
+    match dir.entry(leaf).context(ConfigIoSnafu {
+        operation: "inspect",
+        path: file_path.clone(),
+    })? {
+        Entry::Link => {
+            return LinkedDatasetPathSnafu {
+                dataset,
+                path: file_path,
+            }
+            .fail();
+        }
+        Entry::Directory(_) => {
+            return Err(crate::error::Error::ConfigIo {
+                operation: "write",
+                path: file_path,
+                source: io::Error::from(io::ErrorKind::IsADirectory),
+            });
+        }
+        Entry::Missing | Entry::Other => {}
+    }
+
+    let temp_name = OsString::from(format!(
+        ".{DATASET_FILE}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let temp_path = dir_path.join(&temp_name);
+    let written = write_new_private_file(&dir, &temp_name, contents, &temp_path).and_then(|()| {
+        dir.rename(&temp_name, &dir, leaf).context(ConfigIoSnafu {
+            operation: "write",
+            path: file_path.clone(),
+        })
+    });
+    if written.is_err() {
+        // Best effort: the error being returned is the one the user acts on.
+        let _ = dir.remove_file(&temp_name);
+    }
+    written?;
+
+    Ok((dir_path, file_path))
+}
+
+/// Open the directory `name` in `parent`, creating it (owner-only when
+/// `private`) when it is missing, and refusing a symbolic link.
+fn open_dataset_dir(
+    parent: &InstallDir,
+    name: &OsStr,
+    private: bool,
+    dataset: &str,
+    path: &Path,
+) -> Result<InstallDir> {
+    child_dir(parent, name, private).map_err(|failure| match failure {
+        ChildDirFailure::Link => crate::error::Error::LinkedDatasetPath {
+            dataset: dataset.to_string(),
+            path: path.to_path_buf(),
+        },
+        ChildDirFailure::Io(source) => crate::error::Error::CreateDirectory {
+            path: path.to_path_buf(),
+            source,
+        },
+    })
+}
+
+/// Write `contents` to the new owner-only file `name` in `dir`, durably.
+fn write_new_private_file(
+    dir: &InstallDir,
+    name: &OsStr,
+    contents: &[u8],
+    path: &Path,
+) -> Result<()> {
+    let mut file = dir.create_new_private_file(name).context(ConfigIoSnafu {
+        operation: "create",
+        path: path.to_path_buf(),
+    })?;
+    file.write_all(contents).context(ConfigIoSnafu {
+        operation: "write",
+        path: path.to_path_buf(),
+    })?;
+    file.sync_all().context(ConfigIoSnafu {
+        operation: "write",
+        path: path.to_path_buf(),
+    })
 }
 
 /// Prompt the user for input.

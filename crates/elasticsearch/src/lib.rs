@@ -22,6 +22,7 @@ limitations under the License.
 //! index mappings, search (query DSL, kNN, full-text), and bulk operations.
 
 use bytes::Bytes;
+pub use http_body_limit::Limit as BodyLimit;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use snafu::prelude::*;
@@ -47,6 +48,14 @@ pub enum Error {
 
     #[snafu(display("Failed to serialize JSON: {source}"))]
     JsonSerialize { source: serde_json::Error },
+
+    /// A search response was refused or could not be read whole: it would pass the query
+    /// memory limit or its size cap, or the connection failed while it was read.
+    #[snafu(display("Failed to read the Elasticsearch search response: {source}"))]
+    SearchResponseBody { source: http_body_limit::Error },
+
+    #[snafu(display("Failed to parse the Elasticsearch search response: {source}"))]
+    SearchResponseParse { source: serde_json::Error },
 }
 
 impl Error {
@@ -404,8 +413,16 @@ impl Client {
 
     // ── Search ─────────────────────────────────────────────────────────
 
-    /// Execute a search request against `index`.
-    pub async fn search(&self, index: &str, body: &SearchRequest) -> Result<SearchResponse> {
+    /// Execute a search request against `index`, holding its response to `limit`.
+    ///
+    /// The body is read under `limit` and refused once it would pass it; with
+    /// [`BodyLimit::Reserve`] its size stays charged to the reservation on success.
+    pub async fn search(
+        &self,
+        index: &str,
+        body: &SearchRequest,
+        limit: BodyLimit<'_>,
+    ) -> Result<SearchResponse> {
         let url = format!("{}/{}/_search", self.base_url, index);
         let resp = self
             .auth(self.http.post(&url))
@@ -414,10 +431,13 @@ impl Client {
             .await
             .context(HttpRequestSnafu)?;
         let resp = check_status(resp).await?;
-        resp.json().await.context(JsonParseSnafu)
+        read_search_response(resp, limit).await
     }
 
     /// Execute a raw JSON search against `index`.
+    ///
+    /// The response is capped at [`BodyLimit::METADATA`]: this entry point has no query to
+    /// charge it to.
     pub async fn search_raw(
         &self,
         index: &str,
@@ -431,7 +451,7 @@ impl Client {
             .await
             .context(HttpRequestSnafu)?;
         let resp = check_status(resp).await?;
-        resp.json().await.context(JsonParseSnafu)
+        read_search_response(resp, BodyLimit::METADATA).await
     }
 
     /// Open an Elasticsearch point-in-time reader for `index`.
@@ -448,8 +468,16 @@ impl Client {
         Ok(body.id)
     }
 
-    /// Execute a raw JSON search using a point-in-time reader.
-    pub async fn search_point_in_time(&self, body: &serde_json::Value) -> Result<SearchResponse> {
+    /// Execute a raw JSON search using a point-in-time reader, holding its response to
+    /// `limit`.
+    ///
+    /// The body is read under `limit` and refused once it would pass it; with
+    /// [`BodyLimit::Reserve`] its size stays charged to the reservation on success.
+    pub async fn search_point_in_time(
+        &self,
+        body: &serde_json::Value,
+        limit: BodyLimit<'_>,
+    ) -> Result<SearchResponse> {
         let url = format!("{}/_search", self.base_url);
         let resp = self
             .auth(self.http.post(&url))
@@ -458,7 +486,7 @@ impl Client {
             .await
             .context(HttpRequestSnafu)?;
         let resp = check_status(resp).await?;
-        resp.json().await.context(JsonParseSnafu)
+        read_search_response(resp, limit).await
     }
 
     /// Close an Elasticsearch point-in-time reader.
@@ -724,6 +752,24 @@ impl Client {
     }
 }
 
+/// Read a search response body under `limit`, then parse it.
+///
+/// A search returns whole documents, so its size follows the caller's `size` and the
+/// documents' size (stored embeddings included), not anything this client chooses. The
+/// body is read under `limit` and refused once it would pass it, instead of being buffered
+/// whole first. With [`BodyLimit::Reserve`], the body's size stays charged to the
+/// reservation on success, standing in for the parsed response the caller now holds; the
+/// caller releases it once it has converted the hits.
+async fn read_search_response(
+    resp: reqwest::Response,
+    limit: BodyLimit<'_>,
+) -> Result<SearchResponse> {
+    let body = http_body_limit::read_bytes(resp, limit)
+        .await
+        .context(SearchResponseBodySnafu)?;
+    serde_json::from_slice(&body).context(SearchResponseParseSnafu)
+}
+
 async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response> {
     if resp.status().is_client_error() || resp.status().is_server_error() {
         let status = resp.status();
@@ -851,10 +897,23 @@ pub fn knn_query(field: &str, vector: Vec<f32>, k: usize, num_candidates: usize)
 #[async_trait::async_trait]
 pub trait Elasticsearch: std::fmt::Debug + Send + Sync {
     async fn get_mapping(&self, index: &str) -> Result<MappingResponse>;
-    async fn search(&self, index: &str, body: &SearchRequest) -> Result<SearchResponse>;
+    /// Search `index`, holding the response to `limit`: a reservation on the query's
+    /// memory pool for a search that returns data, or a fixed cap otherwise.
+    async fn search(
+        &self,
+        index: &str,
+        body: &SearchRequest,
+        limit: BodyLimit<'_>,
+    ) -> Result<SearchResponse>;
     async fn search_raw(&self, index: &str, body: &serde_json::Value) -> Result<SearchResponse>;
     async fn open_point_in_time(&self, index: &str, keep_alive: &str) -> Result<String>;
-    async fn search_point_in_time(&self, body: &serde_json::Value) -> Result<SearchResponse>;
+    /// Search through a point-in-time reader, holding the response to `limit`, as
+    /// [`Elasticsearch::search`] does.
+    async fn search_point_in_time(
+        &self,
+        body: &serde_json::Value,
+        limit: BodyLimit<'_>,
+    ) -> Result<SearchResponse>;
     async fn close_point_in_time(&self, pit_id: &str) -> Result<()>;
     async fn index_exists(&self, index: &str) -> Result<bool>;
     async fn create_index(
@@ -898,8 +957,13 @@ impl Elasticsearch for Client {
         self.get_mapping(index).await
     }
 
-    async fn search(&self, index: &str, body: &SearchRequest) -> Result<SearchResponse> {
-        self.search(index, body).await
+    async fn search(
+        &self,
+        index: &str,
+        body: &SearchRequest,
+        limit: BodyLimit<'_>,
+    ) -> Result<SearchResponse> {
+        Client::search(self, index, body, limit).await
     }
 
     async fn search_raw(&self, index: &str, body: &serde_json::Value) -> Result<SearchResponse> {
@@ -910,8 +974,12 @@ impl Elasticsearch for Client {
         Client::open_point_in_time(self, index, keep_alive).await
     }
 
-    async fn search_point_in_time(&self, body: &serde_json::Value) -> Result<SearchResponse> {
-        Client::search_point_in_time(self, body).await
+    async fn search_point_in_time(
+        &self,
+        body: &serde_json::Value,
+        limit: BodyLimit<'_>,
+    ) -> Result<SearchResponse> {
+        Client::search_point_in_time(self, body, limit).await
     }
 
     async fn close_point_in_time(&self, pit_id: &str) -> Result<()> {
@@ -994,8 +1062,8 @@ impl Elasticsearch for Client {
 #[cfg(test)]
 mod tests {
     use super::{
-        Client, ClientOptions, Error, RetryConfig, UNREPORTED_BODY, error_class_from_body,
-        is_error_class_token,
+        BodyLimit, Client, ClientOptions, Error, RetryConfig, SearchRequest, UNREPORTED_BODY,
+        error_class_from_body, is_error_class_token,
     };
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -1274,5 +1342,43 @@ mod tests {
             rendered.contains(detail),
             "the metadata diagnostic was lost: {rendered}"
         );
+    }
+
+    // ── Search response limits ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn search_reads_a_response_at_its_limit_and_refuses_one_byte_past_it() {
+        let body = r#"{"hits":{"hits":[{"_id":"doc-1","_score":1.5,"_source":{"embedding":[0.5,0.25]}}]}}"#
+            .to_string();
+        let len = body.len();
+        let (url, hits) = spawn_stub("200 OK", body, 2);
+        let client = stub_client(&url, 0);
+        let req = SearchRequest::default();
+
+        let resp = client
+            .search("idx", &req, BodyLimit::Size(len))
+            .await
+            .expect("a response exactly at the limit must be read");
+        let ids: Vec<&str> = resp.hits.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec!["doc-1"]);
+
+        let err = client
+            .search("idx", &req, BodyLimit::Size(len - 1))
+            .await
+            .expect_err("a response one byte past the limit must be refused");
+        assert!(
+            matches!(
+                &err,
+                Error::SearchResponseBody {
+                    source: http_body_limit::Error::TooLarge { limit },
+                } if *limit == len - 1
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            !err.is_transient(),
+            "a refused response must not be retried"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

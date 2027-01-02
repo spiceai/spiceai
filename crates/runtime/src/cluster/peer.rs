@@ -38,7 +38,10 @@ use runtime_cluster::{
     ExecutorRegistry,
     peer::{PeerCertificate, PeerIdentity, SchedulerIdentities, address_host},
 };
-use runtime_request_context::{Extension, RequestContext};
+use runtime_request_context::{
+    CLUSTER_CACHE_NAMESPACE_HEADER, CacheNamespace, Extension, ForwardedCacheNamespace,
+    RequestContext, UnknownClusterCaller,
+};
 use rustls::pki_types::CertificateDer;
 use tonic::{
     Status,
@@ -137,6 +140,10 @@ impl ClusterPeer {
 }
 
 impl Extension for ClusterPeer {
+    fn results_cache_scope(&self) -> Option<&str> {
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -210,6 +217,7 @@ impl<S, ReqBody, ResBody> Service<http::Request<ReqBody>> for ClusterPeerMiddlew
 where
     S: Service<http::Request<ReqBody>, Response = http::Response<ResBody>> + Clone + Send + 'static,
     S::Future: Send + 'static,
+    ResBody: Default + Send + 'static,
     ReqBody: Send + 'static,
 {
     type Response = S::Response;
@@ -224,7 +232,7 @@ where
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         if let Some(context) = req.extensions().get::<Arc<RequestContext>>() {
-            context.insert_extension(ClusterPeer {
+            let peer = ClusterPeer {
                 peer_certs: req
                     .extensions()
                     .get::<TlsConnectInfo<TcpConnectInfo>>()
@@ -232,10 +240,70 @@ where
                 schedulers: self.schedulers.clone(),
                 identities: Arc::clone(&self.identities),
                 role: Arc::new(OnceLock::new()),
-            });
+            };
+            let forwarded =
+                forwarded_cache_namespace(req.headers().get(CLUSTER_CACHE_NAMESPACE_HEADER), &peer);
+            context.insert_extension(peer);
+            match forwarded {
+                Ok(Some(namespace)) => context.insert_extension(namespace),
+                // No caller this server trusts: the request's cache namespace is the
+                // connection's, shared by every such request, so data cached per caller
+                // refuses it rather than serving or storing another caller's entries.
+                Ok(None) => context.insert_extension(UnknownClusterCaller),
+                Err(status) => return Box::pin(async move { Ok(status_response(&status)) }),
+            }
         }
         Box::pin(async move { inner.call(req).await })
     }
+}
+
+/// The cache namespace the scheduler forwarded in [`CLUSTER_CACHE_NAMESPACE_HEADER`]
+/// with a request to an executor's Flight server, which scopes the request's
+/// caching-mode acceleration and results cache entries to the scheduler's caller.
+///
+/// Honored only from the node that may write through this server: the scheduler,
+/// or any node of a cluster running without mTLS. Another executor (a broadcast-join
+/// scan) may send one; it is ignored there. `None` (ignored or absent) leaves the
+/// request without a caller, which the caller marks [`UnknownClusterCaller`] so that
+/// caching-mode acceleration refuses it. A value that does not decode refuses the
+/// request rather than running it in a namespace other callers share.
+fn forwarded_cache_namespace(
+    header: Option<&http::HeaderValue>,
+    peer: &ClusterPeer,
+) -> Result<Option<ForwardedCacheNamespace>, Status> {
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    if peer.role() == ClusterPeerRole::Executor {
+        tracing::debug!(
+            "Ignoring the `{CLUSTER_CACHE_NAMESPACE_HEADER}` header from a peer executor; only the scheduler forwards its caller's cache namespace"
+        );
+        return Ok(None);
+    }
+    header
+        .to_str()
+        .ok()
+        .and_then(CacheNamespace::from_forwarded_header_value)
+        .map(|namespace| Some(ForwardedCacheNamespace(namespace)))
+        .ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "Failed to run a cluster scan on this executor: the `{CLUSTER_CACHE_NAMESPACE_HEADER}` header the scheduler sent is not a valid cache namespace. Run the scheduler and executors on the same Spice version. See: {DISTRIBUTED_QUERY_DOCS}"
+            ))
+        })
+}
+
+/// A gRPC response carrying only `status`, for a request refused before it reaches
+/// the Flight service.
+fn status_response<ResBody: Default>(status: &Status) -> http::Response<ResBody> {
+    let mut response = http::Response::new(ResBody::default());
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/grpc"),
+    );
+    // Only fails for a message that cannot be a header value; the code alone still
+    // reaches the client.
+    let _ = status.add_header(response.headers_mut());
+    response
 }
 
 /// An address an executor advertises, where other nodes connect to it.
@@ -436,6 +504,55 @@ mod tests {
         request_on(&open, &schedulers, &identities).role();
         assert_eq!(identities.len(), 1);
         assert!(identities.contains_key(&(Arc::as_ptr(&open) as usize)));
+    }
+
+    #[test]
+    fn only_a_node_that_may_write_forwards_a_cache_namespace() {
+        let schedulers = Arc::new(SchedulerIdentities::new());
+        let identities = Arc::new(PeerIdentityCache::new());
+        let address = vec!["https://scheduler:50052".to_string()];
+        let scheduler_der = certificate_der("scheduler", &["scheduler"]);
+        let scheduler_identity = PeerIdentity::from_certificate(&scheduler_der).expect("identity");
+        schedulers.record(&address, vec![(address[0].clone(), scheduler_identity)]);
+        let scheduler = request_on(&Arc::new(vec![scheduler_der]), &schedulers, &identities);
+        let executor = request_on(
+            &Arc::new(vec![certificate_der("executor", &["executor"])]),
+            &schedulers,
+            &identities,
+        );
+        let insecure = ClusterPeer {
+            peer_certs: None,
+            schedulers: None,
+            identities: Arc::clone(&identities),
+            role: Arc::new(OnceLock::new()),
+        };
+        let principal = CacheNamespace::Principal(Arc::from("apikey:0123456789abcdef"));
+        let header = http::HeaderValue::from_str(&principal.to_forwarded_header_value())
+            .expect("header value");
+
+        for peer in [&scheduler, &insecure] {
+            assert_eq!(
+                forwarded_cache_namespace(Some(&header), peer).expect("accepted"),
+                Some(ForwardedCacheNamespace(principal.clone())),
+            );
+            assert_eq!(
+                forwarded_cache_namespace(None, peer).expect("accepted"),
+                None
+            );
+            let refused = forwarded_cache_namespace(
+                Some(&http::HeaderValue::from_static("principal:zz")),
+                peer,
+            )
+            .expect_err("a malformed namespace is refused");
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        }
+
+        // A peer executor cannot choose the namespace its reads run in.
+        assert_eq!(executor.role(), ClusterPeerRole::Executor);
+        assert_eq!(
+            forwarded_cache_namespace(Some(&header), &executor).expect("ignored"),
+            None
+        );
     }
 
     fn identity(common_name: &str) -> PeerIdentity {

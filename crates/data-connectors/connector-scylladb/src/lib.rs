@@ -85,6 +85,16 @@ pub enum Error {
         "Authentication failed. Ensure that the username and password are correctly configured."
     ))]
     AuthenticationError,
+
+    #[snafu(display(
+        "`scylladb_ssl` is 'true', but the ScyllaDB connector does not support TLS, so it refuses to connect instead of sending credentials and data in plaintext. Remove `scylladb_ssl` only if the network path to ScyllaDB is already protected (for example, by a TLS tunnel or a private network). For details, visit: https://spiceai.org/docs/components/data-connectors/scylladb#configuration"
+    ))]
+    TlsNotSupported,
+
+    #[snafu(display(
+        "Invalid `scylladb_ssl` value '{value}'. Specify 'false', or remove the parameter; the ScyllaDB connector does not support TLS. For details, visit: https://spiceai.org/docs/components/data-connectors/scylladb#configuration"
+    ))]
+    InvalidSslValue { value: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -137,7 +147,7 @@ const PARAMETERS: &[ParameterSpec] = &[
         .description("The datacenter to use for local connection preferences."),
     // scylladb_ssl
     ParameterSpec::component("ssl")
-        .description("Whether to use SSL/TLS for the connection. Defaults to false."),
+        .description("TLS is not supported: 'true' is rejected rather than connecting in plaintext. Defaults to false."),
     // connection_timeout
     ParameterSpec::runtime("connection_timeout")
         .description("The connection timeout in milliseconds."),
@@ -247,6 +257,13 @@ impl DataConnectorFactory for ScyllaDbFactory {
                             host: host.clone(),
                             port: port.clone(),
                         },
+                        Error::TlsNotSupported | Error::InvalidSslValue { .. } => {
+                            DataConnectorError::InvalidConfigurationNoSource {
+                                dataconnector: "scylladb".to_string(),
+                                connector_component: params.component,
+                                message: e.to_string(),
+                            }
+                        }
                         _ => DataConnectorError::UnableToConnectInternal {
                             dataconnector: "scylladb".to_string(),
                             connector_component: params.component,
@@ -332,7 +349,25 @@ impl DataConnector for ScyllaDb {
 const DEFAULT_PORT: u16 = 9042;
 const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Rejects a request for TLS before any connection is opened.
+///
+/// The session is built without a TLS context, so connecting anyway when
+/// `scylladb_ssl` is `true` would send the credentials and every row in
+/// plaintext. Only an absent value or `false` selects the plaintext transport.
+fn ensure_tls_not_requested(ssl: Option<&str>) -> Result<()> {
+    let Some(value) = ssl.map(str::trim) else {
+        return Ok(());
+    };
+    if value.eq_ignore_ascii_case("false") {
+        return Ok(());
+    }
+    ensure!(!value.eq_ignore_ascii_case("true"), TlsNotSupportedSnafu);
+    InvalidSslValueSnafu { value }.fail()
+}
+
 async fn create_scylladb_connector(params: Parameters) -> Result<(Arc<Session>, Arc<str>, String)> {
+    ensure_tls_not_requested(params.get("ssl").expose().ok())?;
+
     // Get hosts - can be from 'host' or 'hosts' parameter
     let hosts_str = params
         .get("hosts")
@@ -600,10 +635,30 @@ mod tests {
                 "user [Component]: The username to use to authenticate with ScyllaDB.",
                 "pass [Component, secret]: The password to use to authenticate with ScyllaDB.",
                 "datacenter [Component]: The datacenter to use for local connection preferences.",
-                "ssl [Component]: Whether to use SSL/TLS for the connection. Defaults to false.",
+                "ssl [Component]: TLS is not supported: 'true' is rejected rather than connecting in plaintext. Defaults to false.",
                 "connection_timeout [Runtime]: The connection timeout in milliseconds.",
             ]
         );
+    }
+
+    #[test]
+    fn test_tls_request_is_rejected_not_downgraded() {
+        for allowed in [None, Some("false"), Some("FALSE"), Some(" false ")] {
+            ensure_tls_not_requested(allowed).expect("plaintext should be allowed");
+        }
+        for requested in ["true", "True", " TRUE "] {
+            let err = ensure_tls_not_requested(Some(requested))
+                .expect_err("a TLS request must not connect in plaintext");
+            assert!(matches!(err, Error::TlsNotSupported), "{requested}: {err}");
+        }
+        for invalid in ["", "yes", "1", "require"] {
+            let err = ensure_tls_not_requested(Some(invalid))
+                .expect_err("an unrecognised value must not connect in plaintext");
+            assert!(
+                matches!(&err, Error::InvalidSslValue { value } if value == invalid),
+                "{invalid}: {err}"
+            );
+        }
     }
 
     #[test]

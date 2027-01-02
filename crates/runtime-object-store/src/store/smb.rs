@@ -39,7 +39,7 @@ use smb::{ShareSession, SmbConfig, SmbPool, WalWriter};
 use tokio::sync::{Mutex as TokioMutex, OnceCell};
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, generic_error, process_directory_entries,
+    DirEntry, build_byte_range, build_object_meta, generic_error, list_recursive,
     process_directory_entries_shallow, resolve_range,
 };
 
@@ -362,28 +362,6 @@ impl SMBObjectStore {
         }
     }
 
-    async fn list_all_files(
-        &self,
-        prefix: Option<String>,
-    ) -> object_store::Result<Vec<ObjectMeta>> {
-        let config = self.config();
-        let prefix_str = prefix.unwrap_or_default();
-        let ShareLocation { share, path } = config.locate(&prefix_str);
-        let session = self.get_share(share).await?;
-
-        let mut results = Vec::new();
-        let mut queue = vec![path.to_string()];
-
-        while let Some(dir_path) = queue.pop() {
-            let entries = Self::list_dir_entries(&session, config, share, &dir_path).await?;
-            let (files, dirs) = process_directory_entries(&dir_path, entries);
-            results.extend(files.into_iter().map(|meta| reroot_meta(share, meta)));
-            queue.extend(dirs);
-        }
-
-        Ok(results)
-    }
-
     async fn list_directory_shallow(
         &self,
         prefix: Option<&Path>,
@@ -607,16 +585,31 @@ impl ObjectStore for SMBObjectStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let store = self.clone();
-        let prefix_str = prefix.map(ToString::to_string);
+        let prefix = prefix.map_or_else(String::new, Path::to_string);
 
-        let fut = async move {
-            match store.list_all_files(prefix_str).await {
-                Ok(files) => futures::stream::iter(files.into_iter().map(Ok)).boxed(),
-                Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
-            }
+        let start = async move {
+            let (share, root) = {
+                let ShareLocation { share, path } = store.config().locate(&prefix);
+                (share.to_string(), path.to_string())
+            };
+            let session = match store.get_share(&share).await {
+                Ok(session) => session,
+                Err(e) => return futures::stream::once(async move { Err(e) }).boxed(),
+            };
+            let listed_share = share.clone();
+            list_recursive(root, move |directory| {
+                let store = store.clone();
+                let session = Arc::clone(&session);
+                let share = share.clone();
+                async move {
+                    Self::list_dir_entries(&session, store.config(), &share, &directory).await
+                }
+            })
+            .map(move |meta| meta.map(|meta| reroot_meta(&listed_share, meta)))
+            .boxed()
         };
 
-        futures::stream::once(fut).flatten().boxed()
+        futures::stream::once(start).flatten().boxed()
     }
 
     fn list_with_offset(

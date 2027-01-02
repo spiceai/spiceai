@@ -26,17 +26,16 @@ use crate::{
     dataconnector::parameters::ConnectorParams,
 };
 use async_trait::async_trait;
-use base64::Engine;
 use data_components::RefreshableCatalogProvider;
 use data_components::oracle::connection::{
     OracleConnectionParams, OracleDirectConnectionParamsBuilder,
 };
 use data_components::oracle::provider::OracleCatalogProvider;
+use data_components::oracle::wallet;
 use runtime_parameters::Parameters;
+use snafu::IntoError;
 use snafu::prelude::*;
 use std::any::Any;
-use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 
 pub const PREFIX: &str = "oracle";
@@ -145,28 +144,30 @@ impl OracleCatalog {
         Ok(builder.build())
     }
 
+    /// Writes the decoded `cwallet.sso` certificate to the wallet path. Every
+    /// catalog writes its own: one component's invalid certificate never fails
+    /// another, and a corrected certificate is written on the next load.
     fn save_wallet_cert(
         cert_base64_str: &str,
         wallet_path: &str,
     ) -> std::result::Result<(), Error> {
-        let wallet_dir = Path::new(wallet_path);
+        wallet::write_wallet_certificate(cert_base64_str, wallet_path).map_err(Error::from)
+    }
+}
 
-        if !wallet_dir.exists() {
-            fs::create_dir_all(wallet_dir).context(FailedToCreateWalletDirectorySnafu {
-                path: wallet_path.to_string(),
-            })?;
+impl From<wallet::Error> for Error {
+    fn from(error: wallet::Error) -> Self {
+        match error {
+            wallet::Error::DecodeCertificate { source } => {
+                FailedToDecodeWalletCertSnafu.into_error(source)
+            }
+            wallet::Error::CreateDirectory { path, source } => {
+                FailedToCreateWalletDirectorySnafu { path }.into_error(source)
+            }
+            wallet::Error::WriteFile { path, source } => {
+                FailedToWriteWalletFileSnafu { path }.into_error(source)
+            }
         }
-
-        let cert_bytes = base64::engine::general_purpose::STANDARD
-            .decode(cert_base64_str)
-            .context(FailedToDecodeWalletCertSnafu)?;
-
-        let wallet_file = wallet_dir.join("cwallet.sso");
-        fs::write(&wallet_file, cert_bytes).context(FailedToWriteWalletFileSnafu {
-            path: wallet_file.display().to_string(),
-        })?;
-
-        Ok(())
     }
 }
 

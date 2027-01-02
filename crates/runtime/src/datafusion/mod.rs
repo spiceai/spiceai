@@ -37,6 +37,7 @@ use crate::accelerated::{
     refresh::{Refresh, VersionsByTime},
 };
 use crate::catalogconnector::deferred::DeferredCatalogProvider;
+use crate::catalogconnector::user_scoped::UserScopedCatalogProvider;
 use crate::component::dataset::acceleration::{
     Acceleration, Engine, Mode, RefreshMode, ZeroResultsAction,
 };
@@ -3604,10 +3605,15 @@ impl DataFusion {
         }
     }
 
-    /// Loads a deferred catalog. It stays deferred until a load succeeds, so a later
-    /// request loads a catalog whose load failed, for example on an expired token. A
-    /// configuration error ends it instead. One load of a catalog runs at a time, and a
-    /// load whose catalog a Spicepod reload replaced or removed registers nothing.
+    /// Loads the view of a deferred catalog that the user token of the request this runs in
+    /// lists. The catalog lists its schemas and tables with each request's user token, so
+    /// each token loads a view of its own, and a request sees only the view of its token: the
+    /// catalog is registered once, the first time a token loads a view, and every view is
+    /// kept under it. A request without a user token for the catalog loads nothing.
+    ///
+    /// A token whose load failed, for example an expired one, loads again on its next
+    /// request. A configuration error ends the catalog instead. One load per token runs at a
+    /// time, and a load whose catalog a Spicepod reload replaced or removed keeps nothing.
     pub async fn load_deferred_catalog(&self, name: &str) -> Result<()> {
         let Some(catalog) = self
             .deferred_catalogs
@@ -3618,18 +3624,31 @@ impl DataFusion {
         else {
             return Ok(());
         };
-        let ended_loads = catalog.ended_loads();
-        let _loading = catalog.lock_load().await;
+        let Some(user_views) = catalog.user_views().map(Arc::clone) else {
+            return Ok(());
+        };
+        let request_context = runtime_request_context::RequestContext::current(
+            runtime_request_context::AsyncMarker::new().await,
+        );
+        let Some(user) = request_context
+            .extension::<crate::request::DatabricksAuthExtension>()
+            .and_then(|auth| user_views.user_of(&auth))
+        else {
+            return Ok(());
+        };
+        if user_views.has_view(&user) {
+            return Ok(());
+        }
+
+        let load_lock = user_views.load_lock(&user);
+        let _loading = load_lock.lock().await;
         let is_current = |deferred_catalogs: &HashMap<String, Arc<DeferredCatalogProvider>>| {
             deferred_catalogs
                 .get(name)
                 .is_some_and(|current| Arc::ptr_eq(current, &catalog))
         };
-        // Another request's load ended while this one waited: it loaded the catalog, or it
-        // failed and a later request tries again.
-        if catalog.ended_loads() != ended_loads
-            || !is_current(&*self.deferred_catalogs.read().await)
-        {
+        // Another request with the same token loaded the view while this one waited.
+        if user_views.has_view(&user) || !is_current(&*self.deferred_catalogs.read().await) {
             return Ok(());
         }
 
@@ -3657,11 +3676,22 @@ impl DataFusion {
             }
         };
 
-        let mut deferred_catalogs = self.deferred_catalogs.write().await;
-        if is_current(&deferred_catalogs) {
-            self.ctx.register_catalog(name, provider);
+        // Held until the view is kept, so a reload that replaces or removes the catalog
+        // waits for it, and a view is only kept in the catalog that is still current.
+        let deferred_catalogs = self.deferred_catalogs.read().await;
+        if !is_current(&deferred_catalogs) {
+            return Ok(());
+        }
+        user_views.insert_view(user, provider);
+        let registered = self.ctx.catalog(name).is_some_and(|current| {
+            current
+                .downcast_ref::<UserScopedCatalogProvider>()
+                .is_some_and(|current| std::ptr::eq(current, Arc::as_ptr(&user_views)))
+        });
+        if !registered {
+            self.ctx
+                .register_catalog(name, Arc::clone(&user_views) as Arc<dyn CatalogProvider>);
             self.set_catalog_access(name, catalog.access())?;
-            deferred_catalogs.remove(name);
         }
         Ok(())
     }
@@ -8949,6 +8979,7 @@ impl DataFusion {
             ddl_extension_store: Arc::clone(&self.ddl_extension_store),
             executor_registry: self.executor_registry().cloned(),
             ddl_handler: self.cayenne_ddl_handler.clone(),
+            ddl_enabled_catalogs: Arc::downgrade(&self.ddl_enabled_catalogs),
             io_runtime: self.io_runtime.clone(),
         };
 

@@ -44,8 +44,8 @@ use datafusion::physical_plan::{
 };
 
 use data_components::flightsql::{
-    EndpointLocationGuard, FlightSqlClient, FlightSqlExec, auth::FlightSqlAuth, query_to_stream,
-    trace_parent_from_task_context,
+    EndpointLocationGuard, FlightSqlClient, FlightSqlExec, auth::FlightSqlAuth, client_for_query,
+    query_to_stream,
 };
 use data_components::sql_expr::{
     numeric_literal_to_spice_sql, to_spice_sql, to_sql_preserving_precedence,
@@ -170,9 +170,8 @@ pub struct PartialAggregationFlightSqlExec {
     /// Cached plan properties.
     properties: Arc<PlanProperties>,
     /// Optional W3C `traceparent` value inherited from the source
-    /// `FlightSqlExec`. Forwarded as a gRPC metadata header on each
-    /// outgoing call so executor-side spans chain back to the originating
-    /// request.
+    /// `FlightSqlExec`, sent with the request's other headers by
+    /// [`client_for_query`].
     trace_parent: Option<String>,
     /// Output statistics, derived from the source scan's statistics at
     /// construction time (see [`PartialAggregationFlightSqlExec::new`]).
@@ -342,14 +341,12 @@ impl ExecutionPlan for PartialAggregationFlightSqlExec {
         let target_schema = self.schema();
         let column_mapping = query.column_mapping;
 
-        let mut client = self.client.clone();
-        let trace_parent = self
-            .trace_parent
-            .clone()
-            .or_else(|| trace_parent_from_task_context(&context));
-        if let Some(value) = trace_parent {
-            client.set_header("traceparent", value);
-        }
+        let client = client_for_query(
+            &self.client,
+            self.trace_parent.as_deref(),
+            self.spice_sql,
+            &context,
+        );
 
         let stream = query_to_stream(
             client,

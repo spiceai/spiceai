@@ -105,6 +105,7 @@ use super::{
 };
 
 use super::managed_runtime;
+use crate::catalogconnector::user_scoped::with_request_user_views;
 use crate::datafusion::{
     DataFusion,
     query::cache::RequestCacheManager,
@@ -747,13 +748,16 @@ impl Query {
     ///
     /// For Flight SQL sessions, returns the session-specific context to preserve
     /// prepared statements. Otherwise, returns the default local context.
+    ///
+    /// Catalogs that list per user token are resolved to the views of the request's tokens.
     fn get_session_state(&self, request_context: &Arc<RequestContext>) -> SessionState {
-        if let Some(flight_session) = owned_flight_session(request_context) {
-            return flight_session.session_context().state();
-        }
-
-        // Always use local execution for synchronous APIs (/v1/sql, FlightSQL)
-        self.df.ctx.state()
+        let state = if let Some(flight_session) = owned_flight_session(request_context) {
+            flight_session.session_context().state()
+        } else {
+            // Always use local execution for synchronous APIs (/v1/sql, FlightSQL)
+            self.df.ctx.state()
+        };
+        with_request_user_views(state, request_context)
     }
 
     /// Run a query and return the result.
@@ -1551,11 +1555,8 @@ impl Query {
                     } => {
                         let raw_cache_key = CacheKey::Query(sql.as_ref(), parameters.as_ref())
                             .as_raw_key(Query::plan_hasher(&ctx.df));
-                        let cached_plan_key = if owned_flight_session(&request_context).is_some() {
-                            None
-                        } else {
-                            Some(Query::cached_plan_key(&ctx.df, sql.as_ref(), None))
-                        };
+                        let cached_plan_key =
+                            Query::shared_plans_cache_key(&ctx.df, sql.as_ref(), &request_context);
                         let plan = if let Some(plan) = pre_parsed_plan {
                             plan
                         } else {
@@ -1823,7 +1824,10 @@ impl Query {
                         tracing::debug!(
                             "Statement plan using ad-hoc session (no Flight session, or the session is not owned by this principal)"
                         );
-                        Arc::new(SessionContext::new_with_state(ctx.df.ctx.state()))
+                        Arc::new(SessionContext::new_with_state(with_request_user_views(
+                            ctx.df.ctx.state(),
+                            &request_context,
+                        )))
                     };
 
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
@@ -1844,6 +1848,46 @@ impl Query {
                             )
                         }
                     };
+
+                    let is_execute = matches!(
+                        &*plan,
+                        LogicalPlan::Statement(datafusion::logical_expr::Statement::Execute(_))
+                    );
+
+                    // `EXECUTE` runs the plan stored at `PREPARE`, which was
+                    // checked against the catalog and dataset access in force
+                    // then. The validators above saw only the `EXECUTE` node,
+                    // so the stored plan is checked again here, as a new
+                    // query's plan is: access withdrawn since `PREPARE` (a
+                    // catalog or dataset reloaded as read-only) applies.
+                    if is_execute
+                        && let Err(e) = validate_sql_query_operations(
+                            dataframe.logical_plan(),
+                            &ctx.df,
+                        )
+                        .and_then(|()| {
+                            if ctx.read_only {
+                                validate_sql_query_read_only(
+                                    dataframe.logical_plan(),
+                                    Self::read_only_caller(
+                                        ctx.read_only_for_every_caller,
+                                        &request_context,
+                                    ),
+                                )
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    {
+                        let e = find_datafusion_root(e);
+                        handle_error!(
+                            tracker,
+                            &request_context,
+                            ErrorCode::QueryPlanningError,
+                            e,
+                            UnableToExecuteQuery
+                        )
+                    }
 
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
                     if matches!(
@@ -4184,6 +4228,28 @@ fn is_dml_extension(plan: &LogicalPlan) -> bool {
                 .downcast_ref::<datafusion_dml::DmlExtensionNode>()
                 .is_some()
     )
+}
+
+/// The session state for a read a request makes outside [`Query`], such as a
+/// Flight `DoExchange` snapshot.
+///
+/// The request context is attached as a `SessionConfig` extension because
+/// `DataFusion` does not carry Tokio task-locals into `TableProvider::scan`:
+/// a scan that finds no request context there reads as internal traffic, and
+/// a caching acceleration then serves the system cache namespace, which user
+/// requests must never see.
+pub(crate) fn request_session_state(
+    df: &DataFusion,
+    request_context: &Arc<RequestContext>,
+) -> SessionState {
+    let mut session = match owned_flight_session(request_context) {
+        Some(flight_session) => flight_session.session_context().state(),
+        None => df.ctx.state(),
+    };
+    session
+        .config_mut()
+        .set_extension(Arc::clone(request_context));
+    session
 }
 
 /// The Flight SQL session on this request, when the current principal

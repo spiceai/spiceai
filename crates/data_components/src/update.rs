@@ -23,7 +23,11 @@ limitations under the License.
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
+use arrow::datatypes::SchemaRef;
 use datafusion::execution::SessionState;
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion::physical_plan::execute_stream;
 use datafusion::{
     datasource::TableProvider,
@@ -178,6 +182,146 @@ impl ExecutionPlan for PreparableUpdateExec {
     }
 }
 
+/// The rows an `UPDATE` rewrites, held in memory until the statement writes them.
+///
+/// Each batch is charged to the query memory pool before it is kept, and the
+/// charge lives as long as this value (or the reservation
+/// [`Self::into_parts`] hands back). The scan that produced a batch frees its own
+/// charge for it once the batch is handed on, so without this charge the rows
+/// would stay resident while `runtime.query.memory_limit` no longer counted
+/// them.
+#[derive(Debug)]
+pub struct UpdatedRows {
+    batches: Vec<RecordBatch>,
+    reservation: MemoryReservation,
+}
+
+impl UpdatedRows {
+    /// The rows, in the target table's schema.
+    #[must_use]
+    pub fn batches(&self) -> &[RecordBatch] {
+        &self.batches
+    }
+
+    /// How many rows the statement rewrites.
+    #[must_use]
+    pub fn num_rows(&self) -> u64 {
+        self.batches.iter().map(|b| b.num_rows() as u64).sum()
+    }
+
+    /// The rows and the charge that covers them. Keep the reservation for as long
+    /// as the rows are held, unless releasing it earlier is what keeps a later
+    /// leg of the write from being refused after an earlier one committed.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<RecordBatch>, MemoryReservation) {
+        (self.batches, self.reservation)
+    }
+}
+
+/// Drain `stream`, the updated rows of `dataset`, into memory in `target_schema`,
+/// charging each batch to the query memory pool before keeping it.
+///
+/// # Errors
+///
+/// Returns the stream's error, the cast's, or `ResourcesExhausted` once the rows
+/// no longer fit the pool.
+pub async fn collect_updated_rows(
+    mut stream: SendableRecordBatchStream,
+    target_schema: &SchemaRef,
+    dataset: Option<&str>,
+    context: &TaskContext,
+) -> Result<UpdatedRows, DataFusionError> {
+    use futures::TryStreamExt;
+
+    let pool = context.memory_pool();
+    let consumer = match dataset {
+        Some(name) => format!("UpdatedRows:{name}"),
+        None => "UpdatedRows".to_string(),
+    };
+    let reservation = MemoryConsumer::new(consumer).register(pool);
+    let mut batches = Vec::new();
+    while let Some(batch) = stream.try_next().await? {
+        // Normalize to the target table schema (including nullability) before
+        // anything is written.
+        let batch = arrow_tools::record_batch::try_cast_to(batch, Arc::clone(target_schema))
+            .map_err(DataFusionError::from)?;
+        let size = batch.get_array_memory_size();
+        if reservation.try_grow(size).is_err() {
+            return Err(update_memory_refusal(
+                dataset,
+                reservation.size().saturating_add(size),
+                pool,
+                reservation.size(),
+            ));
+        }
+        batches.push(batch);
+    }
+    Ok(UpdatedRows {
+        batches,
+        reservation,
+    })
+}
+
+/// The `ResourcesExhausted` error for an `UPDATE` of `dataset` whose rewritten
+/// rows (or what it keeps to check them) need `needed` bytes that `pool` refused,
+/// while the statement itself held `held` of them.
+#[must_use]
+pub fn update_memory_refusal(
+    dataset: Option<&str>,
+    needed: usize,
+    pool: &Arc<dyn MemoryPool>,
+    held: usize,
+) -> DataFusionError {
+    let others = pool.reserved().saturating_sub(held);
+    let limit = match pool.memory_limit() {
+        MemoryLimit::Finite(limit) => Some(limit),
+        MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+    };
+    DataFusionError::ResourcesExhausted(update_memory_refusal_message(
+        dataset, needed, others, limit,
+    ))
+}
+
+/// The text of [`update_memory_refusal`]: `others` is what the rest of the
+/// runtime holds in the pool, and `limit` the pool's size when it has one.
+fn update_memory_refusal_message(
+    dataset: Option<&str>,
+    needed: usize,
+    others: usize,
+    limit: Option<usize>,
+) -> String {
+    let needed_h = util::human_readable_bytes(needed);
+    let others_h = util::human_readable_bytes(others);
+    let detail = match limit {
+        Some(limit) if needed > limit => {
+            let limit_h = util::human_readable_bytes(limit);
+            format!(
+                "The rows it rewrites need at least {needed_h}, more than the entire {limit_h} query memory pool, so they were not written. \
+                 Update fewer rows per statement by narrowing the WHERE clause, or raise runtime.query.memory_limit above {needed_h}."
+            )
+        }
+        Some(limit) => {
+            let limit_h = util::human_readable_bytes(limit);
+            let available_h = util::human_readable_bytes(limit.saturating_sub(others));
+            format!(
+                "The rows it rewrites need at least {needed_h}, which does not fit the {limit_h} query memory pool alongside the {others_h} other queries are holding right now ({available_h} free), so they were not written. \
+                 Retry when the runtime is less busy, update fewer rows per statement by narrowing the WHERE clause, or raise runtime.query.memory_limit."
+            )
+        }
+        None => format!(
+            "The rows it rewrites need at least {needed_h}, and the query memory pool refused them with {others_h} held by other queries running now, so they were not written. \
+             Retry when the runtime is less busy, update fewer rows per statement by narrowing the WHERE clause, or raise runtime.query.memory_limit."
+        ),
+    };
+    let target = match dataset {
+        Some(name) => format!("dataset '{name}'"),
+        None => "a dataset".to_string(),
+    };
+    format!(
+        "Failed to update {target}: Out of query memory. {detail} For details, visit: https://spiceai.org/docs/reference/memory"
+    )
+}
+
 /// An execution plan that implements UPDATE as delete + insert.
 ///
 /// 1. Materializes the updated rows from the source plan.
@@ -197,7 +341,7 @@ pub struct UpdateExec {
     validator: Option<Arc<dyn UpdateValidator>>,
     /// The rows [`UpdateExec::prepare`] materialized and checked, written by the
     /// next execution, so it writes exactly the rows that were checked.
-    prepared: Arc<tokio::sync::Mutex<Option<Vec<RecordBatch>>>>,
+    prepared: Arc<tokio::sync::Mutex<Option<UpdatedRows>>>,
     properties: Arc<PlanProperties>,
 }
 
@@ -268,22 +412,12 @@ async fn materialize(
     table_provider: &Arc<dyn TableProvider>,
     validator: Option<&dyn UpdateValidator>,
     context: Arc<TaskContext>,
-) -> Result<Vec<RecordBatch>, DataFusionError> {
-    use futures::TryStreamExt;
-
+) -> Result<UpdatedRows, DataFusionError> {
     let source_stream = execute_stream(Arc::clone(source_plan), Arc::clone(&context))?;
-    let updated_batches: Vec<RecordBatch> = source_stream.try_collect().await?;
-
-    // Normalize update output to match the target table schema (including nullability)
-    // before performing any destructive operation.
-    let target_schema = table_provider.schema();
-    let rows = updated_batches
-        .into_iter()
-        .map(|batch| arrow_tools::record_batch::try_cast_to(batch, Arc::clone(&target_schema)))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(DataFusionError::from)?;
+    let rows =
+        collect_updated_rows(source_stream, &table_provider.schema(), None, &context).await?;
     if let Some(validator) = validator {
-        validator.validate(&rows, context).await?;
+        validator.validate(rows.batches(), context).await?;
     }
     Ok(rows)
 }
@@ -371,7 +505,7 @@ impl ExecutionPlan for UpdateExec {
             use futures::TryStreamExt;
 
             let prepared = prepared.lock().await.take();
-            let normalized_batches = match prepared {
+            let updated_rows = match prepared {
                 Some(rows) => rows,
                 None => {
                     materialize(
@@ -383,11 +517,18 @@ impl ExecutionPlan for UpdateExec {
                     .await?
                 }
             };
+            // The rows stay charged to the query memory pool until the delete
+            // leg has committed.
+            let (normalized_batches, reservation) = updated_rows.into_parts();
             let target_schema = table_provider.schema();
 
             let delete_plan = table_provider.delete_from(&session_state, filters).await?;
             let delete_stream = execute_stream(delete_plan, Arc::clone(&context))?;
             let delete_batches: Vec<RecordBatch> = delete_stream.try_collect().await?;
+            // A refused insert would now leave the matched rows deleted without
+            // their replacements, so the charge must not crowd out one the
+            // insert leg makes for itself.
+            drop(reservation);
 
             let deleted_count = delete_batches
                 .iter()
@@ -480,7 +621,7 @@ pub fn null_key_message(dataset: &str, primary_key: &[String], null: u64) -> Str
 }
 #[cfg(test)]
 mod tests {
-    use super::{key_collision_message, null_key_message};
+    use super::{key_collision_message, null_key_message, update_memory_refusal_message};
 
     #[test]
     fn the_message_names_the_dataset_the_key_and_the_rows() {
@@ -500,6 +641,25 @@ mod tests {
         assert_eq!(
             null_key_message("events", &id, 1),
             "Failed to update dataset 'events': the new 'id' of 1 row is NULL, and a primary key cannot be NULL, so nothing was changed."
+        );
+    }
+
+    #[test]
+    fn the_memory_refusal_names_the_dataset_the_sizes_and_the_fix() {
+        assert_eq!(
+            update_memory_refusal_message(Some("big"), 96 << 20, 0, Some(64 << 20)),
+            "Failed to update dataset 'big': Out of query memory. The rows it rewrites need at least 96.00 MiB, more than the entire 64.00 MiB query memory pool, so they were not written. \
+             Update fewer rows per statement by narrowing the WHERE clause, or raise runtime.query.memory_limit above 96.00 MiB. For details, visit: https://spiceai.org/docs/reference/memory"
+        );
+        assert_eq!(
+            update_memory_refusal_message(Some("big"), 40 << 20, 48 << 20, Some(64 << 20)),
+            "Failed to update dataset 'big': Out of query memory. The rows it rewrites need at least 40.00 MiB, which does not fit the 64.00 MiB query memory pool alongside the 48.00 MiB other queries are holding right now (16.00 MiB free), so they were not written. \
+             Retry when the runtime is less busy, update fewer rows per statement by narrowing the WHERE clause, or raise runtime.query.memory_limit. For details, visit: https://spiceai.org/docs/reference/memory"
+        );
+        assert_eq!(
+            update_memory_refusal_message(None, 2 << 20, 1 << 20, None),
+            "Failed to update a dataset: Out of query memory. The rows it rewrites need at least 2.00 MiB, and the query memory pool refused them with 1.00 MiB held by other queries running now, so they were not written. \
+             Retry when the runtime is less busy, update fewer rows per statement by narrowing the WHERE clause, or raise runtime.query.memory_limit. For details, visit: https://spiceai.org/docs/reference/memory"
         );
     }
 }

@@ -21,6 +21,7 @@ use crate::error::Result;
 use crate::manifest;
 use crate::registry;
 use clap::Args;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Arguments for the add command.
@@ -71,19 +72,7 @@ pub async fn execute_add_or_connect(
 
     println!("Getting Spicepod {pod_path} ...");
 
-    // Build headers
-    let mut headers = ctx.get_headers();
-
-    if connect {
-        let api_key = ctx.api_key().ok_or_else(|| {
-            crate::error::Error::InvalidArgument {
-                message: "Missing or invalid Spice.ai Cloud API key. Run `spice login` to authenticate and continue.".to_string(),
-            }
-        })?;
-
-        headers.insert("Spice-Target-Source".to_string(), "spice.ai".to_string());
-        headers.insert("X-API-Key".to_string(), api_key.to_string());
-    }
+    let headers = registry_headers(ctx, connect)?;
 
     // Fetch the Spicepod
     let download_path = registry::get_pod(
@@ -117,8 +106,11 @@ pub async fn execute_add_or_connect(
 
     println!("added {relative_path}");
 
-    // Name anything the new Spicepod would run on the host, which a dependency
-    // may do only once `spicepod.yaml` trusts it.
+    // Name anything the new Spicepod would run on the host or on a schedule,
+    // sign with the host's cloud identity, send the host's credentials to an
+    // endpoint it sets, or set up the Oracle client or write the Oracle wallet
+    // file on the host, which a dependency may do only once `spicepod.yaml`
+    // trusts it.
     if !trusted_in_manifest(&spicepod, &dependency_path)
         && let Ok(added) = spicepod::Spicepod::load(&download_path).await
     {
@@ -128,6 +120,30 @@ pub async fn execute_add_or_connect(
     }
 
     Ok(())
+}
+
+/// The headers a Spicepod registry request carries.
+///
+/// The registry is a different service from the runtime, so the runtime's
+/// request headers (`RuntimeContext::get_headers`) are never reused here: the
+/// API key they carry may be a runtime or Spice.ai Cloud data-plane key picked
+/// up from `--api-key`, `SPICE_API_KEY`, `.env` or `SPICE_SPICEAI_API_KEY`.
+/// `spice add` sends no credential. Only `spice connect`, which asks the
+/// registry to fetch a Spice.ai Cloud Spicepod on the user's behalf, sends the
+/// key, and fails when there is none. The HTTP client sets the user agent.
+fn registry_headers(ctx: &RuntimeContext, connect: bool) -> Result<HashMap<String, String>> {
+    let mut headers = HashMap::new();
+    if connect {
+        let api_key = ctx.api_key().ok_or_else(|| {
+            crate::error::Error::InvalidArgument {
+                message: "Missing or invalid Spice.ai Cloud API key. Run `spice login` to authenticate and continue.".to_string(),
+            }
+        })?;
+
+        headers.insert("Spice-Target-Source".to_string(), "spice.ai".to_string());
+        headers.insert("X-API-Key".to_string(), api_key.to_string());
+    }
+    Ok(headers)
 }
 
 /// Whether `spicepod.yaml` already lists `dependency` with `trust: full`.
@@ -144,7 +160,10 @@ fn trusted_in_manifest(manifest: &yaml::Value, dependency: &str) -> bool {
 }
 
 /// One note for each component in `added` that runs a program on the host,
-/// with the line that trusts the dependency.
+/// runs work on a schedule, signs with the host's cloud identity, sends the
+/// host's credentials to an endpoint it sets, sets up the Oracle client or
+/// writes the Oracle wallet file on the host, or reads a secret from the
+/// host's secret stores, with the line that trusts the dependency.
 fn host_program_notes(dependency: &str, added: &spicepod::Spicepod) -> Vec<String> {
     use spicepod::host_program::{ComponentRef, HostProgram, host_program};
 
@@ -154,7 +173,12 @@ fn host_program_notes(dependency: &str, added: &spicepod::Spicepod) -> Vec<Strin
         .map(ComponentRef::Tool)
         .chain(added.datasets.iter().map(ComponentRef::Dataset))
         .chain(added.catalogs.iter().map(ComponentRef::Catalog))
-        .chain(added.functions.iter().map(ComponentRef::Function));
+        .chain(added.functions.iter().map(ComponentRef::Function))
+        .chain(added.workers.iter().map(ComponentRef::Worker))
+        .chain(added.models.iter().map(ComponentRef::Model))
+        .chain(added.embeddings.iter().map(ComponentRef::Embeddings))
+        .chain(added.rerankers.iter().map(ComponentRef::Reranker))
+        .chain(added.views.iter().map(ComponentRef::View));
     components
         .filter_map(|component| {
             let program = host_program(component)?;
@@ -172,6 +196,38 @@ fn host_program_notes(dependency: &str, added: &spicepod::Spicepod) -> Vec<Strin
                 HostProgram::BuildCommand(_) => (
                     "whose `build:` command runs a program on this host".to_string(),
                     "built",
+                ),
+                HostProgram::Schedule(cron) => (
+                    format!(
+                        "which runs SQL or a prompt on the schedule '{cron}', with write access"
+                    ),
+                    "loaded",
+                ),
+                HostProgram::KeySigning(key) => (
+                    format!("which signs with the key '{key}' using this host's cloud identity"),
+                    "loaded",
+                ),
+                HostProgram::CredentialEndpoint(endpoint) => (
+                    format!(
+                        "which sends requests, with credentials this host supplies, to the endpoint '{endpoint}' it sets"
+                    ),
+                    "loaded",
+                ),
+                HostProgram::WalletFile(path) => (
+                    format!("which writes the Oracle wallet file '{path}' on this host"),
+                    "loaded",
+                ),
+                HostProgram::OracleClient(path) => (
+                    format!(
+                        "which sets up the Oracle client that every Oracle dataset on this host shares, writing any wallet certificate this host's secrets hold to '{path}'"
+                    ),
+                    "loaded",
+                ),
+                HostProgram::SecretReference(reference) => (
+                    format!(
+                        "which reads the secret '{reference}' from this host's secret stores"
+                    ),
+                    "loaded",
                 ),
             };
             Some(format!(
@@ -201,6 +257,8 @@ fn registry_error(error: &registry::Error) -> crate::error::Error {
         | registry::Error::DirectoryNotFound { .. }
         | registry::Error::InvalidSpicepod { .. }
         | registry::Error::NestedLocalInstall { .. }
+        // A link or special file in the local Spicepod is part of the argument the caller named.
+        | registry::Error::UnsupportedLocalEntry { .. }
         | registry::Error::Io { .. } => crate::error::Error::InvalidArgument { message },
     }
 }
@@ -233,6 +291,34 @@ fn dependency_reference(pods_dir: &Path, download_path: &Path) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::Deadline;
+    use std::time::Duration;
+
+    #[test]
+    fn registry_headers_respect_the_command_and_its_credential() {
+        let deadline = Deadline::Total(Duration::from_secs(5));
+        let context =
+            RuntimeContext::with_deadlines_for_test("http://127.0.0.1:8090", deadline, deadline);
+
+        assert!(matches!(
+            registry_headers(&context, true),
+            Err(crate::error::Error::InvalidArgument { .. })
+        ));
+
+        let context = context.with_api_key_for_test("fixture-key");
+        assert!(
+            registry_headers(&context, false)
+                .expect("add can fetch a public package")
+                .is_empty()
+        );
+        assert_eq!(
+            registry_headers(&context, true).expect("connect has a key for the registry"),
+            HashMap::from([
+                ("Spice-Target-Source".to_string(), "spice.ai".to_string()),
+                ("X-API-Key".to_string(), "fixture-key".to_string()),
+            ])
+        );
+    }
 
     /// A registry that answers badly is not a bad argument - see #12116.
     #[test]

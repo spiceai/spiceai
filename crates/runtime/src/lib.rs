@@ -114,6 +114,7 @@ pub mod executor_table;
 pub mod extension;
 pub use runtime_table::federated;
 pub mod flight;
+pub mod http_request_body;
 pub mod http_server;
 pub mod otlp_receiver;
 
@@ -3084,9 +3085,11 @@ impl From<runtime_acceleration::AccelerationParseError> for Error {
 }
 
 /// Log each component a Spicepod dependency declared but may not load because
-/// `spicepod.yaml` does not trust it to run programs on the host. Each is
-/// logged once: `previous` is the app already loaded, whose refusals were
-/// logged when it loaded.
+/// `spicepod.yaml` does not trust it to run programs on the host, run work on
+/// a schedule, sign with the host's cloud identity, send the host's
+/// credentials to an endpoint it sets, or set up the Oracle client or write
+/// the Oracle wallet file on the host. Each is logged once: `previous` is the
+/// app already loaded, whose refusals were logged when it loaded.
 pub(crate) fn log_refused_components(app: &App, previous: Option<&App>) {
     for refused in &app.refused_components {
         if previous.is_some_and(|previous| previous.refused_components.contains(refused)) {

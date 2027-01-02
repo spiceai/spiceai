@@ -27,6 +27,7 @@ arrow-json.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 percent-encoding.workspace = true
+redact = { path = "../redact" }
 redis = { version = "1.5.0", default-features = false, features = [
   "aio",
   "connection-manager",
@@ -51,7 +52,7 @@ test-util = []
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 
 [lints]
 workspace = true

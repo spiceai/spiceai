@@ -15,7 +15,10 @@ limitations under the License.
 */
 #![allow(clippy::missing_errors_doc)]
 
-use super::{CacheControl, CacheKeyType, CacheNamespace, Protocol, UserAgent};
+use super::{
+    CacheControl, CacheKeyType, CacheNamespace, ForwardedCacheNamespace, Protocol,
+    UnknownClusterCaller, UserAgent,
+};
 use crate::TraceParent;
 use app::App;
 use futures::{Stream, StreamExt};
@@ -108,6 +111,16 @@ pub trait Extension: std::any::Any + Send + Sync {
     async fn load(&self) {
         // no-op
     }
+
+    /// The part of this extension that decides which rows the request may read, as an opaque,
+    /// non-reversible fingerprint, or `None` when the extension does not change what the request
+    /// reads.
+    ///
+    /// An extension that carries the caller's own credentials for a source, such as Databricks
+    /// user tokens, returns their fingerprint, and [`RequestContext::cache_namespace`] folds it
+    /// in: requests with different credentials then never share cached results, even under one
+    /// Spice principal. Required, not defaulted, so every extension decides.
+    fn results_cache_scope(&self) -> Option<&str>;
 
     fn as_any(&self) -> &dyn std::any::Any;
 }
@@ -303,6 +316,8 @@ impl RequestContext {
     /// request's namespace).
     ///
     /// Mapping:
+    /// - A [`ForwardedCacheNamespace`] extension (a scan a cluster scheduler ran on
+    ///   this executor for one of its callers) → that namespace.
     /// - `Protocol::Internal` → [`CacheNamespace::System`].
     /// - A principal that shares the results cache of callers without credentials
     ///   (`AuthPrincipal::results_cache_is_shared`, the local operator) →
@@ -311,6 +326,11 @@ impl RequestContext {
     ///   [`CacheNamespace::Principal(id)`].
     /// - Anything else (no principal, anonymous principal) →
     ///   [`CacheNamespace::Public`].
+    ///
+    /// When an extension carries credentials that decide what the request reads
+    /// ([`Extension::results_cache_scope`]), the namespace above and those
+    /// fingerprints together name a [`CacheNamespace::Principal`] of their own,
+    /// so requests with other credentials, or none, never share its entries.
     ///
     /// What a caller owns (its async query jobs and active queries) and the model caches it
     /// reuses follow [`Self::caller_namespace`] instead.
@@ -322,19 +342,71 @@ impl RequestContext {
     /// The scope of the caller this request runs for: the async query jobs and active queries it
     /// owns, and the model caches it may reuse. The same as [`Self::cache_namespace`], except
     /// that a principal sharing the results cache of callers without credentials keeps its own
-    /// scope here, so what it owns is not theirs.
+    /// scope here, so what it owns is not theirs, and that the credentials an extension carries
+    /// for a source ([`Extension::results_cache_scope`]) do not change it. A
+    /// [`ForwardedCacheNamespace`] does not change it either: the scheduler forwards the
+    /// results-cache form, which is not a caller's scope.
     #[must_use]
     pub fn caller_namespace(&self) -> CacheNamespace {
         self.namespace(false)
+    }
+
+    /// Whether this request reached an executor's cluster Flight server without a caller
+    /// namespace the executor trusts ([`UnknownClusterCaller`]). Its
+    /// [`Self::cache_namespace`] then comes from the cluster connection and is shared by
+    /// every caller that reaches the executor that way, so data cached per caller
+    /// (caching-mode acceleration) must not be read or stored for it.
+    #[must_use]
+    pub fn cache_namespace_names_no_caller(&self) -> bool {
+        self.cache_namespace_override.is_none()
+            && self.extension::<ForwardedCacheNamespace>().is_none()
+            && self.extension::<UnknownClusterCaller>().is_some()
     }
 
     fn namespace(&self, for_results_cache: bool) -> CacheNamespace {
         if let Some(ns) = &self.cache_namespace_override {
             return ns.clone();
         }
+        // The scheduler forwards its request's `cache_namespace`, the results-cache form, so
+        // it stands only for that form: what a caller owns keeps the scope of this request.
+        if for_results_cache
+            && let Some(ForwardedCacheNamespace(ns)) = self.extension::<ForwardedCacheNamespace>()
+        {
+            return ns;
+        }
         if matches!(self.protocol(), Protocol::Internal) {
             return CacheNamespace::System;
         }
+        let namespace = self.principal_namespace(for_results_cache);
+        if !for_results_cache {
+            return namespace;
+        }
+        let mut scopes = self.extension_results_cache_scopes();
+        if scopes.is_empty() {
+            return namespace;
+        }
+        scopes.sort_unstable();
+        CacheNamespace::Principal(Arc::from(credential_scoped_namespace_id(
+            &namespace, &scopes,
+        )))
+    }
+
+    /// The fingerprints of the credentials this request's extensions carry, in no order.
+    fn extension_results_cache_scopes(&self) -> Vec<String> {
+        // A poisoned lock still holds every extension inserted before the panic, and reading
+        // them keeps the request in its own scope rather than the scope of callers without
+        // those credentials.
+        let extensions = self
+            .extensions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        extensions
+            .values()
+            .filter_map(|extension| extension.results_cache_scope().map(str::to_owned))
+            .collect()
+    }
+
+    fn principal_namespace(&self, for_results_cache: bool) -> CacheNamespace {
         let Some(principal) = self.auth_principal.get() else {
             return CacheNamespace::Public;
         };
@@ -851,6 +923,33 @@ fn authorization_scope_fingerprint(authorization_header: &str) -> String {
     fingerprint
 }
 
+/// The id of the [`CacheNamespace::Principal`] a request with these credential fingerprints
+/// caches under, inside `namespace`, the scope it would have without them.
+///
+/// Each input is length-prefixed, so no other namespace and fingerprints spell the same digest,
+/// and the `scoped:` prefix is none that a principal's `stable_id` uses (`apikey:`, `mtls:`,
+/// `local:`, `system:` and `oidc:`), so the id never equals one of theirs.
+fn credential_scoped_namespace_id(namespace: &CacheNamespace, scopes: &[String]) -> String {
+    let (tag, id) = namespace.hash_inputs();
+    let mut hasher = Sha256::new();
+    hasher.update([tag]);
+    hasher.update(id.len().to_le_bytes());
+    hasher.update(id);
+    for scope in scopes {
+        hasher.update(scope.len().to_le_bytes());
+        hasher.update(scope.as_bytes());
+    }
+    let digest = hasher.finalize();
+
+    let mut namespace_id =
+        String::with_capacity("scoped:".len() + (AUTHORIZATION_SCOPE_FINGERPRINT_BYTES * 2));
+    namespace_id.push_str("scoped:");
+    for byte in &digest[..AUTHORIZATION_SCOPE_FINGERPRINT_BYTES] {
+        push_hex_byte(&mut namespace_id, *byte);
+    }
+    namespace_id
+}
+
 fn push_hex_byte(buf: &mut String, byte: u8) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -946,6 +1045,73 @@ mod tests {
         assert_eq!(
             namespaces(Protocol::Internal, Some(Arc::new(LocalPrincipal))),
             (CacheNamespace::System, CacheNamespace::System)
+        );
+    }
+
+    /// An extension carrying a caller's own credentials for a source.
+    struct SourceCredentials(&'static str);
+
+    impl crate::Extension for SourceCredentials {
+        fn results_cache_scope(&self) -> Option<&str> {
+            Some(self.0)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Requests with different source credentials never share a results cache namespace, under
+    /// no principal or under one principal, and none shares one with a request without them;
+    /// the same credentials under the same principal do. What the caller owns does not follow
+    /// the credentials.
+    #[test]
+    fn source_credentials_scope_the_results_cache() {
+        use crate::{CacheNamespace, RequestContext};
+        use runtime_auth::{AuthPrincipalRef, AuthRequestContext, LocalPrincipal};
+        use std::sync::Arc;
+
+        let namespaces = |principal: Option<AuthPrincipalRef>,
+                          credentials: Option<&'static str>| {
+            let context = RequestContext::builder(Protocol::Http).build();
+            if let Some(principal) = principal {
+                context
+                    .set_auth_principal(principal)
+                    .expect("an empty context takes a principal");
+            }
+            if let Some(credentials) = credentials {
+                context.insert_extension(SourceCredentials(credentials));
+            }
+            (context.cache_namespace(), context.caller_namespace())
+        };
+
+        let (public_a, public_a_owner) = namespaces(None, Some("user-a"));
+        let (public_b, _) = namespaces(None, Some("user-b"));
+        let (public, public_owner) = namespaces(None, None);
+        assert!(
+            matches!(&public_a, CacheNamespace::Principal(id) if id.starts_with("scoped:")),
+            "got {public_a:?}"
+        );
+        assert_ne!(public_a, public_b);
+        assert_ne!(public_a, public);
+        assert_eq!(public_a, namespaces(None, Some("user-a")).0);
+        assert_eq!(public, CacheNamespace::Public);
+        assert_eq!(public_a_owner, public_owner);
+
+        // The local operator shares the public results cache, and its credentials still scope it.
+        let operator = || Some(Arc::new(LocalPrincipal) as AuthPrincipalRef);
+        assert_eq!(namespaces(operator(), Some("user-a")).0, public_a);
+        assert_ne!(namespaces(operator(), Some("user-b")).0, public_a);
+
+        // Under a principal of its own, the same credentials are another scope.
+        let key = || Some(Arc::new(KeyHolder) as AuthPrincipalRef);
+        let (key_a, key_a_owner) = namespaces(key(), Some("user-a"));
+        assert_ne!(key_a, public_a);
+        assert_ne!(key_a, namespaces(key(), Some("user-b")).0);
+        assert_ne!(key_a, namespaces(key(), None).0);
+        assert_eq!(
+            key_a_owner,
+            CacheNamespace::Principal(Arc::from("apikey:0123456789abcdef"))
         );
     }
 
@@ -1205,6 +1371,37 @@ mod tests {
             ctx.scoped_client_supplied_cache_key().as_deref(),
             Some("anonymous:shared-key")
         );
+    }
+
+    /// A cluster request names a caller only through a forwarded namespace (or an explicit
+    /// override); the forwarded one scopes the results cache but not what the caller owns.
+    #[test]
+    fn cluster_request_names_a_caller_only_through_a_forwarded_namespace() {
+        use crate::{CacheNamespace, ForwardedCacheNamespace, UnknownClusterCaller};
+        use std::sync::Arc;
+
+        let plain = RequestContextBuilder::new(Protocol::FlightSQL).build();
+        assert!(!plain.cache_namespace_names_no_caller());
+
+        let unknown = RequestContextBuilder::new(Protocol::FlightSQL).build();
+        unknown.insert_extension(UnknownClusterCaller);
+        assert!(unknown.cache_namespace_names_no_caller());
+        assert_eq!(unknown.cache_namespace(), CacheNamespace::Public);
+
+        let principal = CacheNamespace::Principal(Arc::from("apikey:0123456789abcdef"));
+        let forwarded = RequestContextBuilder::new(Protocol::FlightSQL).build();
+        forwarded.insert_extension(UnknownClusterCaller);
+        forwarded.insert_extension(ForwardedCacheNamespace(principal.clone()));
+        assert!(!forwarded.cache_namespace_names_no_caller());
+        assert_eq!(forwarded.cache_namespace(), principal);
+        assert_eq!(forwarded.caller_namespace(), CacheNamespace::Public);
+
+        let overridden = RequestContextBuilder::new(Protocol::FlightSQL)
+            .with_cache_namespace(principal.clone())
+            .build();
+        overridden.insert_extension(UnknownClusterCaller);
+        assert!(!overridden.cache_namespace_names_no_caller());
+        assert_eq!(overridden.cache_namespace(), principal);
     }
 
     #[test]

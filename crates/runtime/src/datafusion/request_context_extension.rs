@@ -62,6 +62,10 @@ pub fn attach_results_cache_headers(
 }
 
 impl Extension for DataFusionContextExtension {
+    fn results_cache_scope(&self) -> Option<&str> {
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

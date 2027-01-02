@@ -229,6 +229,16 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// `spice dataset configure` found a symbolic link where it saves the
+    /// dataset or at the Spicepod manifest it registers the dataset in. The
+    /// project may be a checkout someone else controls, so the link is never
+    /// followed, wherever it points.
+    #[snafu(display(
+        "Failed to save dataset '{dataset}': '{}' is a symbolic link, which `spice dataset configure` does not follow, so nothing was saved. Replace the link with the regular directory or file it points to, or remove it, and run `spice dataset configure` again. See: https://spiceai.org/docs/cli/reference/dataset",
+        path.display()
+    ))]
+    LinkedDatasetPath { dataset: String, path: PathBuf },
+
     /// Failed to execute runtime command
     #[snafu(display("Failed to execute runtime: {source}"))]
     RuntimeExecution { source: std::io::Error },

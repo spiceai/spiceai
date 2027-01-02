@@ -22,8 +22,11 @@ limitations under the License.
 //! stream runs for as long as data keeps arriving. A response is read whole, up to
 //! [`Limits::max_response_bytes`] once decoded, unless it is the successful answer to a request
 //! that asked for a stream; then each of its server-sent events is held to that size instead,
-//! and a stream the endpoint closes before its answer is whole ends with an error
-//! ([`AnswerProgress`]).
+//! and all of its events together to [`Limits::max_stream_bytes`]. Without that bound on the
+//! whole stream, an endpoint that kept sending events would grow every copy of the answer that
+//! is kept as it streams (the text gathered for task history and for a caller that asked for
+//! the whole answer) until the runtime ran out of memory. A stream the endpoint closes before
+//! its answer is whole ends with an error ([`AnswerProgress`]).
 //!
 //! A request is sent again only when the endpoint never received it, as [`http_retry`]
 //! describes.
@@ -57,18 +60,27 @@ const READ_TIMEOUT: Duration = Duration::from_mins(10);
 /// server-sent event of a stream.
 const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 
+/// The most bytes all the server-sent events of one streamed answer may hold together.
+///
+/// A model's longest answers are a few hundred thousand tokens, which their events carry in
+/// tens of megabytes, so this is several times what any answer needs.
+const MAX_STREAM_BYTES: usize = 256 * 1024 * 1024;
+
 /// The most choices of one streamed answer that are followed to their finish reason, so an endpoint
 /// cannot grow that record without end. `OpenAI` accepts at most 128 choices in a request.
 const MAX_FOLLOWED_CHOICES: usize = 1024;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The timeouts and the size bound a model endpoint is held to.
+/// The timeouts and the size bounds a model endpoint is held to.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
     pub(crate) connect_timeout: Duration,
     pub(crate) read_timeout: Duration,
+    /// The most of a non-streamed body once decoded, or of one server-sent event of a stream.
     pub(crate) max_response_bytes: usize,
+    /// The most of all the server-sent events of one streamed answer together.
+    pub(crate) max_stream_bytes: usize,
 }
 
 impl Default for Limits {
@@ -77,6 +89,7 @@ impl Default for Limits {
             connect_timeout: CONNECT_TIMEOUT,
             read_timeout: READ_TIMEOUT,
             max_response_bytes: MAX_RESPONSE_BYTES,
+            max_stream_bytes: MAX_STREAM_BYTES,
         }
     }
 }
@@ -104,11 +117,12 @@ pub(crate) fn client<C: Config>(config: C, limits: Limits) -> Client<C> {
 }
 
 /// Sends each request to the endpoint once, as `async-openai`'s `ReqwestService` does, and holds
-/// its response to [`Limits::max_response_bytes`].
+/// its response to [`Limits::max_response_bytes`] and [`Limits::max_stream_bytes`].
 #[derive(Clone, Debug)]
 pub(crate) struct BoundedService {
     client: reqwest::Client,
     max_response_bytes: usize,
+    max_stream_bytes: usize,
 }
 
 impl BoundedService {
@@ -116,6 +130,7 @@ impl BoundedService {
         Self {
             client: limits.http_client(),
             max_response_bytes: limits.max_response_bytes,
+            max_stream_bytes: limits.max_stream_bytes,
         }
     }
 
@@ -136,6 +151,7 @@ impl tower::Service<HttpRequestFactory> for BoundedService {
     fn call(&mut self, request: HttpRequestFactory) -> Self::Future {
         let client = self.client.clone();
         let max_bytes = self.max_response_bytes;
+        let max_stream_bytes = self.max_stream_bytes;
         Box::pin(async move {
             let request = request.build().await?;
             let asked = AskedStream::of(&request);
@@ -145,7 +161,7 @@ impl tower::Service<HttpRequestFactory> for BoundedService {
                 .map_err(OpenAIError::Reqwest)?;
             match asked {
                 Some(asked) if response.status().is_success() => {
-                    Ok(limit_events(response, max_bytes, asked))
+                    Ok(limit_events(response, max_bytes, max_stream_bytes, asked))
                 }
                 _ => read_whole(response, max_bytes).await,
             }
@@ -187,13 +203,18 @@ async fn read_whole(response: Response, max_bytes: usize) -> Result<Response, Op
         })
 }
 
-/// `response` with its body passed on a line at a time, and each server-sent event in it held to
-/// `max_event_bytes`.
+/// `response` with its body passed on a line at a time, each server-sent event in it held to
+/// `max_event_bytes`, and the whole body to `max_stream_bytes`.
 ///
 /// `eventsource-stream` parses its whole buffer again for each chunk it receives, so a line that
 /// arrives in many chunks would cost time quadratic in its length. Passed whole lines, it parses
 /// each line once.
-fn limit_events(response: Response, max_event_bytes: usize, asked: AskedStream) -> Response {
+fn limit_events(
+    response: Response,
+    max_event_bytes: usize,
+    max_stream_bytes: usize,
+    asked: AskedStream,
+) -> Response {
     // The builder carries only the URL, which cannot fail to set.
     let (mut parts, ()) = http::Response::builder()
         .url(response.url().clone())
@@ -208,7 +229,7 @@ fn limit_events(response: Response, max_event_bytes: usize, asked: AskedStream) 
     endpoint.set_fragment(None);
     let body = event_lines(
         Box::pin(response.bytes_stream()),
-        EventLines::new(max_event_bytes),
+        EventLines::new(max_event_bytes, max_stream_bytes),
         AnswerProgress::new(asked),
         endpoint.to_string(),
     );
@@ -218,8 +239,9 @@ fn limit_events(response: Response, max_event_bytes: usize, asked: AskedStream) 
     ))
 }
 
-/// `chunks` split by `lines`, ending with an error at the first event past its cap, or when the
-/// endpoint closes the stream before its answer is whole.
+/// `chunks` split by `lines`, ending with an error at the first event past its cap, at the first
+/// byte past the cap on the whole stream, or when the endpoint closes the stream before its
+/// answer is whole.
 fn event_lines<S>(
     chunks: Pin<Box<S>>,
     lines: EventLines,
@@ -235,7 +257,7 @@ where
         lines: Option<EventLines>,
         progress: AnswerProgress,
         /// An error to return after the lines returned with it.
-        refused: Option<EventTooLarge>,
+        refused: Option<TooLarge>,
         endpoint: String,
     }
 
@@ -303,9 +325,28 @@ where
     })
 }
 
+/// The part of a streamed answer that passed its cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// One server-sent event.
+    Event,
+    /// All the events of the stream together.
+    Stream,
+}
+
+impl std::fmt::Display for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Part::Event => "one server-sent event",
+            Part::Stream => "the streamed answer",
+        })
+    }
+}
+
 #[derive(Debug, Snafu)]
-#[snafu(display("one server-sent event is larger than {limit} bytes"))]
-struct EventTooLarge {
+#[snafu(display("{part} is larger than {limit} bytes"))]
+struct TooLarge {
+    part: Part,
     limit: usize,
 }
 
@@ -446,10 +487,13 @@ impl AnswerProgress {
 }
 
 /// Splits a server-sent event stream after its last complete line, and counts the bytes of the
-/// event being received. A line ends at LF, CR or CRLF, and an empty line ends an event, as
-/// `eventsource-stream` reads them.
+/// event being received and of the whole stream. A line ends at LF, CR or CRLF, and an empty
+/// line ends an event, as `eventsource-stream` reads them.
 struct EventLines {
     max_event_bytes: usize,
+    max_stream_bytes: usize,
+    /// The bytes of the stream received so far, each byte counted.
+    stream_bytes: usize,
     /// The start of a line whose end has not arrived.
     partial: BytesMut,
     /// The bytes of the event being received, each CRLF counted once.
@@ -461,9 +505,11 @@ struct EventLines {
 }
 
 impl EventLines {
-    fn new(max_event_bytes: usize) -> Self {
+    fn new(max_event_bytes: usize, max_stream_bytes: usize) -> Self {
         Self {
             max_event_bytes,
+            max_stream_bytes,
+            stream_bytes: 0,
             partial: BytesMut::new(),
             event_bytes: 0,
             after_cr: false,
@@ -472,12 +518,23 @@ impl EventLines {
     }
 
     /// Adds `chunk`, and returns the lines it completes, if it completes any, and the error for
-    /// an event that grows past the cap. The lines returned with that error end before the
-    /// byte that passed the cap.
-    fn push(&mut self, chunk: &Bytes) -> (Option<Bytes>, Option<EventTooLarge>) {
+    /// an event or a stream that grows past its cap. The lines returned with that error end
+    /// before the byte that passed the cap.
+    fn push(&mut self, chunk: &Bytes) -> (Option<Bytes>, Option<TooLarge>) {
         let mut complete = 0;
         let mut refused = None;
         for (i, &byte) in chunk.iter().enumerate() {
+            self.stream_bytes += 1;
+            if self.stream_bytes > self.max_stream_bytes {
+                refused = Some(
+                    TooLargeSnafu {
+                        part: Part::Stream,
+                        limit: self.max_stream_bytes,
+                    }
+                    .build(),
+                );
+                break;
+            }
             if std::mem::take(&mut self.after_cr) && byte == b'\n' {
                 complete = i + 1;
                 continue;
@@ -485,7 +542,8 @@ impl EventLines {
             self.event_bytes += 1;
             if self.event_bytes > self.max_event_bytes {
                 refused = Some(
-                    EventTooLargeSnafu {
+                    TooLargeSnafu {
+                        part: Part::Event,
                         limit: self.max_event_bytes,
                     }
                     .build(),
@@ -808,7 +866,7 @@ mod tests {
             let stream = one.repeat(2);
             for size in [1, 2, 3, stream.len()] {
                 let read = |cap| {
-                    let mut lines = EventLines::new(cap);
+                    let mut lines = EventLines::new(cap, usize::MAX);
                     stream
                         .as_bytes()
                         .chunks(size)
@@ -820,7 +878,50 @@ mod tests {
                 });
                 let error =
                     read(counted - 1).expect_err("an event one byte past the cap is refused");
-                assert_eq!(error.limit, counted - 1);
+                assert_eq!((error.part, error.limit), (Part::Event, counted - 1));
+            }
+        }
+    }
+
+    /// A stream of exactly the cap passes and one byte more is refused, every event in it under
+    /// the event cap, whichever line ending it uses and however it is split into chunks. The lines
+    /// passed on with the refusal end before the byte that passed the cap.
+    #[test]
+    fn a_stream_is_held_to_the_cap() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let one = event("x", ending);
+            let stream = one.repeat(3);
+            for size in [1, 2, 3, stream.len()] {
+                let read = |cap| {
+                    let mut lines = EventLines::new(one.len(), cap);
+                    let mut passed = Vec::new();
+                    for chunk in stream.as_bytes().chunks(size) {
+                        let (complete, refused) = lines.push(&Bytes::copy_from_slice(chunk));
+                        passed.extend_from_slice(complete.as_deref().unwrap_or_default());
+                        if let Some(error) = refused {
+                            return (passed, Some(error));
+                        }
+                    }
+                    (passed, None)
+                };
+                let (passed, refused) = read(stream.len());
+                assert!(
+                    refused.is_none(),
+                    "{ending:?} in chunks of {size}: a stream of the cap passes"
+                );
+                assert_eq!(passed, stream.as_bytes(), "{ending:?} in chunks of {size}");
+
+                let (passed, refused) = read(stream.len() - 1);
+                let error = refused.expect("a stream one byte past the cap is refused");
+                assert_eq!(
+                    (error.part, error.limit),
+                    (Part::Stream, stream.len() - 1),
+                    "{ending:?} in chunks of {size}"
+                );
+                assert!(
+                    stream.as_bytes()[..stream.len() - 1].starts_with(&passed),
+                    "{ending:?} in chunks of {size}: only bytes under the cap are passed on"
+                );
             }
         }
     }
@@ -930,7 +1031,7 @@ mod tests {
             for ending in ["\n", "\r\n", "\r"] {
                 let stream: String = events.iter().map(|data| event(data, ending)).collect();
                 for size in [1, 2, 3, stream.len().max(1)] {
-                    let mut lines = EventLines::new(4096);
+                    let mut lines = EventLines::new(4096, usize::MAX);
                     let mut progress = AnswerProgress::new(AskedStream { choices: 1 });
                     for chunk in stream.as_bytes().chunks(size) {
                         if let (Some(complete), _) = lines.push(&Bytes::copy_from_slice(chunk)) {
@@ -945,6 +1046,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_stream_past_its_cap_ends_though_each_event_is_under_the_event_cap() {
+        let events: Vec<String> = (0..20)
+            .map(|_| event(&chunk("a").to_string(), "\n"))
+            .collect();
+        let max_event_bytes = events.iter().map(String::len).max().expect("events");
+        // The first two events fit; the third passes the cap on the whole stream.
+        let max_stream_bytes = events[0].len() + events[1].len() + 1;
+        let body = events.concat() + "data: [DONE]\n\n";
+        let server =
+            serve(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")).await;
+
+        let items: Vec<_> = chat_client(
+            server.uri(),
+            Limits {
+                max_response_bytes: max_event_bytes,
+                max_stream_bytes,
+                ..Limits::default()
+            },
+        )
+        .chat()
+        .create_stream(chat_request(true))
+        .await
+        .expect("the stream opens")
+        .collect()
+        .await;
+        assert_eq!(items.len(), 3, "two events, then the refusal");
+        for item in &items[..2] {
+            let read = item
+                .as_ref()
+                .expect("an event under the stream cap is read");
+            assert_eq!(read.choices[0].delta.content.as_deref(), Some("a"));
+        }
+        let error = items[2]
+            .as_ref()
+            .expect_err("the event that passes the stream cap is refused");
+        // The stream reader keeps only the transport's own description of a body that failed.
+        assert_eq!(
+            error.to_string(),
+            "stream failed: EventStream error: Transport error: error decoding response body"
+        );
     }
 
     #[tokio::test]
@@ -1013,7 +1157,7 @@ mod tests {
 
     #[test]
     fn only_whole_lines_are_passed_on() {
-        let mut lines = EventLines::new(1024);
+        let mut lines = EventLines::new(1024, usize::MAX);
         let mut push = |chunk: &'static str| {
             let (complete, refused) = lines.push(&Bytes::from_static(chunk.as_bytes()));
             assert!(refused.is_none(), "under the cap");

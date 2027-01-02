@@ -784,51 +784,59 @@ struct PositionalCheck {
 }
 
 impl PositionalCheck {
-    /// Reads the header of each file and compares it with the dataset's columns.
+    /// Reads the header of each file and compares it with the dataset's columns, reporting the
+    /// first file, in order, that cannot be read with them.
+    ///
+    /// Each header is compared as soon as it is read and dropped before the outcome is kept,
+    /// and the check stops at the first file that fails. Only the reads in flight retain header
+    /// data: up to [`HEADER_READ_CONCURRENCY`] headers of [`MAX_HEADER_BYTES`] each.
     async fn verify(&self, commit: &str, files: &[String]) -> Result<(), Box<ColumnsError>> {
         if self.options.has_header == Some(false) {
             // Without a header every file is positional by definition: nothing to compare.
             return Ok(());
         }
-        let headers: Vec<(String, Result<Vec<String>, HeaderError>)> =
-            futures::stream::iter(files.iter().cloned())
-                .map(|file| async move {
-                    let header = self.header(commit, &file).await;
-                    (file, header)
-                })
-                .buffered(HEADER_READ_CONCURRENCY)
-                .collect()
-                .await;
-        for (file, header) in headers {
-            let found = header.map_err(|error| {
-                let repo = self.location.repo().clone();
-                let commit = commit.to_string();
-                let file = file.clone();
-                Box::new(match error {
-                    HeaderError::Read(source) => ColumnsError::Unavailable {
-                        repo,
-                        commit,
-                        file,
-                        source,
-                    },
-                    HeaderError::Malformed(reason) => ColumnsError::Unreadable {
-                        repo,
-                        commit,
-                        file,
-                        reason,
-                    },
-                })
-            })?;
-            if found != self.columns {
-                return Err(Box::new(ColumnsError::Differ {
-                    repo: self.location.repo().clone(),
-                    commit: commit.to_string(),
-                    file,
-                    found: found.join(", "),
-                    columns: self.columns.join(", "),
-                }));
-            }
+        // Each future owns its file name, so the stream does not borrow `files` with a
+        // lifetime the boxed `Send` commit check cannot name.
+        let mut outcomes = futures::stream::iter(files.to_vec())
+            .map(|file| async move { self.verify_file(commit, &file).await })
+            .buffered(HEADER_READ_CONCURRENCY);
+        while let Some(outcome) = outcomes.next().await {
+            outcome?;
         }
+        Ok(())
+    }
+
+    /// Reads the header of `file` at `commit` and compares it with the dataset's columns.
+    async fn verify_file(&self, commit: &str, file: &str) -> Result<(), Box<ColumnsError>> {
+        let found = self.header(commit, file).await.map_err(|error| {
+            let repo = self.location.repo().clone();
+            let commit = commit.to_string();
+            let file = file.to_string();
+            Box::new(match error {
+                HeaderError::Read(source) => ColumnsError::Unavailable {
+                    repo,
+                    commit,
+                    file,
+                    source,
+                },
+                HeaderError::Malformed(reason) => ColumnsError::Unreadable {
+                    repo,
+                    commit,
+                    file,
+                    reason,
+                },
+            })
+        })?;
+        ensure!(
+            found == self.columns,
+            DifferSnafu {
+                repo: self.location.repo().clone(),
+                commit,
+                file,
+                found: found.join(", "),
+                columns: self.columns.join(", "),
+            }
+        );
         Ok(())
     }
 

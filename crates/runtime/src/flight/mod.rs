@@ -1333,7 +1333,12 @@ pub async fn start(
         // (which sets up the AuthRequestContext extension) and
         // *before* BasicAuthLayer (which short-circuits when a
         // principal is already present).
-        .layer(mtls::MtlsLayer::new(identity_source))
+        .layer(mtls::MtlsLayer::new(
+            identity_source,
+            tls_config
+                .as_deref()
+                .and_then(TlsConfig::client_trust_anchors),
+        ))
         .layer(auth_layer)
         .layer(middleware::AnonymousAccessLayer::new(anonymous_access))
         .layer(FlightSessionLayer::new(

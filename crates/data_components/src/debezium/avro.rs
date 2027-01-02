@@ -111,20 +111,71 @@ static EXPLICIT_SCHEMA_CACHE: std::sync::LazyLock<Mutex<HashMap<String, Arc<Avro
 /// client streams many distinct `X-Avro-Schema` values.
 const EXPLICIT_SCHEMA_CACHE_MAX: usize = 32;
 
+/// Redirects a Schema Registry fetch follows before it fails.
+const REGISTRY_MAX_REDIRECTS: usize = 10;
+
+/// Why a Schema Registry fetch refuses a redirect or an address.
+const REGISTRY_DESTINATION_REFUSED: &str = "the Schema Registry redirected off its origin to a \
+     private, loopback, or link-local address, which is not followed. Set \
+     `cdc_schema_registry_url` to the address the registry serves schemas from";
+
 /// Shared HTTP client for Schema Registry fetches (connection reuse). The
 /// client-level timeouts below are best-effort; the hard bound is the
 /// `tokio::time::timeout` wrapping the whole fetch in `fetch_schema`, so a
-/// registry that hangs mid-connect or mid-body-read cannot stall ingest even if
-/// the builder fell back to a client without configured timeouts.
-static REGISTRY_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-    // Schemas are read through `http_body_limit`, which decodes them while refusing
-    // decompression amplification.
-    http_body_limit::decode_manually(reqwest::Client::builder())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap_or_default()
-});
+/// registry that hangs mid-connect or mid-body-read cannot stall ingest.
+///
+/// The registry is the one the operator configured, so it may be on a private
+/// or loopback address. What it answers is not trusted: a redirect to another
+/// origin on a private, loopback, or link-local address is refused, as is a
+/// downgrade from HTTPS to HTTP, and a registry host that first resolved to a
+/// public address is reached only at public addresses from then on, so the
+/// name cannot be rebound into an internal network. The client fails closed:
+/// when it cannot be built with these checks, no registry is fetched.
+static REGISTRY_CLIENT: std::sync::LazyLock<std::result::Result<reqwest::Client, String>> =
+    std::sync::LazyLock::new(|| {
+        let egress = http_egress::Egress::new(
+            Some(
+                http_egress::DestinationGuard::new(
+                    http_egress::is_internal_ip,
+                    http_egress::redirect_target_is_internal,
+                    REGISTRY_DESTINATION_REFUSED,
+                )
+                .redirects_only(),
+            ),
+            REGISTRY_MAX_REDIRECTS,
+        );
+        // Schemas are read through `http_body_limit`, which decodes them while refusing
+        // decompression amplification.
+        http_body_limit::decode_manually(reqwest::Client::builder())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            // A registry URL can carry user information, which `reqwest` sends as
+            // `Authorization`: keep it on the registry's origin across a redirect chain.
+            .redirect(http_egress::redirect_policy(
+                egress.clone(),
+                http_egress::OnOriginChange::FollowWithCredentials,
+            ))
+            .dns_resolver(Arc::new(http_egress::Resolver::new(egress)))
+            .build()
+            .map_err(|e| format!("could not build the HTTP client: {e}"))
+    });
+
+/// The message for a failed registry request: the egress refusal when that is why it
+/// failed, since `reqwest`'s own message names only the URL.
+fn registry_request_error(error: &reqwest::Error) -> String {
+    let refusal = std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |e| {
+        e.source()
+    })
+    .find_map(|e| {
+        e.downcast_ref::<http_egress::RedirectRefused>()
+            .map(ToString::to_string)
+            .or_else(|| {
+                e.downcast_ref::<http_egress::DestinationRefused>()
+                    .map(ToString::to_string)
+            })
+    });
+    refusal.unwrap_or_else(|| error.to_string())
+}
 
 /// Hard wall-clock bound on a full Schema Registry fetch (connect + body read),
 /// enforced independently of the HTTP client's own timeouts.
@@ -318,11 +369,22 @@ async fn fetch_schema(registry_url: &str, schema_id: u32) -> Result<Arc<AvroSche
     }
 
     let url = format!("{base}/schemas/ids/{schema_id}");
+    let client = match &*REGISTRY_CLIENT {
+        Ok(client) => client,
+        Err(message) => {
+            return RegistryFetchSnafu {
+                url: base.to_string(),
+                schema_id,
+                message: message.clone(),
+            }
+            .fail();
+        }
+    };
     // Hard-bound the entire network operation (connect + send + body read) so a
     // registry that hangs at any stage cannot stall ingest, independent of
     // whether the client's own timeouts were configured.
     let fetch = async {
-        let response = REGISTRY_CLIENT
+        let response = client
             .get(&url)
             .header(
                 "Accept",
@@ -357,7 +419,7 @@ async fn fetch_schema(registry_url: &str, schema_id: u32) -> Result<Arc<AvroSche
             return RegistryFetchSnafu {
                 url: base.to_string(),
                 schema_id,
-                message: e.to_string(),
+                message: registry_request_error(&e),
             }
             .fail();
         }

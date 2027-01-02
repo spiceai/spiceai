@@ -314,6 +314,7 @@ pub struct CancelActiveQueryResponse {
     responses(
         (status = 202, description = "Query accepted for async execution: `RUNNING`, or `PENDING` while the caller already runs 64 async queries", body = SubmitQueryResponse),
         (status = 400, description = "Invalid request, such as a `timeout_seconds` above `runtime.query.timeout` or a `maximum_size` above 100 GiB, or `runtime.zero_data_retention` is enabled"),
+        (status = 413, description = "The query's SQL and parameters together are larger than 1 MiB"),
         (status = 429, description = "The caller's queue of waiting queries (1,000) or its stored results (6.25 TiB) on this scheduler is full; retry after `Retry-After` seconds"),
         (status = 503, description = "Queries API requires cluster mode")
     )
@@ -819,26 +820,20 @@ pub(crate) async fn list(
     });
 
     let caller = runtime::jobs::current_job_caller().await;
-    match executor.list_jobs(status_filter, &caller).await {
+    let limit = query.limit.unwrap_or(100);
+    match executor
+        .list_jobs(status_filter, &caller, Some(limit))
+        .await
+    {
         Ok(jobs) => {
-            let limit = query.limit.unwrap_or(100);
             let queries: Vec<QuerySummary> = jobs
                 .into_iter()
                 .take(limit)
-                .map(|job| {
-                    // Truncate SQL preview safely using chars (not bytes)
-                    let sql_preview = if job.sql.chars().count() > 100 {
-                        let truncated: String = job.sql.chars().take(97).collect();
-                        format!("{truncated}...")
-                    } else {
-                        job.sql.clone()
-                    };
-                    QuerySummary {
-                        query_id: job.job_id,
-                        status: job.status,
-                        sql_preview,
-                        created_at: ms_to_iso8601(job.created_at_ms),
-                    }
+                .map(|job| QuerySummary {
+                    sql_preview: runtime::jobs::sql_preview(&job.sql).into_owned(),
+                    query_id: job.job_id,
+                    status: job.status,
+                    created_at: ms_to_iso8601(job.created_at_ms),
                 })
                 .collect();
 
@@ -992,6 +987,11 @@ fn error_to_response(error: &runtime::jobs::Error) -> Response {
             .into_response(),
         Error::TimeoutAboveQueryTimeout { .. } | Error::MaximumSizeAboveLimit { .. } => (
             StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response(),
+        Error::RequestAboveLimit { .. } => (
+            StatusCode::PAYLOAD_TOO_LARGE,
             Json(serde_json::json!({"error": error.to_string()})),
         )
             .into_response(),
@@ -1381,7 +1381,7 @@ mod budget_response_tests {
 
     async fn job_ids(executor: &JobExecutor, owner: &str) -> Vec<String> {
         let mut ids: Vec<String> = executor
-            .list_jobs(None, &JobCaller::owning(owner))
+            .list_jobs(None, &JobCaller::owning(owner), None)
             .await
             .expect("jobs listed")
             .into_iter()

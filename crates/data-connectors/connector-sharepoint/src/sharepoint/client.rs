@@ -16,8 +16,10 @@ limitations under the License.
 use std::sync::Arc;
 
 use bytes::Bytes;
+use data_components::object::text::{ParseReservation, parse_memory_refusal};
 use data_components::resilient_http::read_bounded_error_body;
-use document_parse::DocumentParser;
+use datafusion::execution::memory_pool::MemoryReservation;
+use document_parse::{Document, DocumentParser, ParseMemory};
 use futures::{Stream, StreamExt};
 
 use graph_rs_sdk::{
@@ -330,8 +332,14 @@ impl SharepointClient {
         req.paging().stream::<serde_json::Value>().map_err(Box::new)
     }
 
-    /// Returns the underlying content of a drive item.
-    pub(crate) async fn get_drive_item_content(&self, item: &DriveItem) -> Result<Bytes, Error> {
+    /// Returns the content of the drive item `item`, charged to `reservation` as it is
+    /// read, so a file the query memory pool cannot hold is refused instead of exhausting
+    /// the process. On success the reservation keeps the charge for the returned bytes.
+    pub(crate) async fn get_drive_item_content(
+        &self,
+        item: &DriveItem,
+        reservation: &MemoryReservation,
+    ) -> Result<Bytes, Error> {
         let request = match self.drive_client() {
             DriveApi::Id(client) => client.item(&item.id).get_items_content(),
             DriveApi::Default(client) => client.item(&item.id).get_items_content(),
@@ -354,19 +362,36 @@ impl SharepointClient {
                 message: message.trim_end_matches('.').to_string(),
             });
         }
-        resp.bytes()
+        http_body_limit::read_bytes(resp, http_body_limit::Limit::Reserve(reservation))
             .await
-            .map_err(|e| Error::MicrosoftGraphFailure {
-                source: Box::new(GraphFailure::ReqwestError(e.without_url())),
+            .map_err(|source| match source {
+                http_body_limit::Error::Read { source } => Error::MicrosoftGraphFailure {
+                    source: Box::new(GraphFailure::ReqwestError(source.without_url())),
+                },
+                source @ http_body_limit::Error::MemoryLimit { .. } => {
+                    Error::FileContentMemoryLimit {
+                        name: item.name.clone(),
+                        source,
+                    }
+                }
+                source => Error::FileContentRead {
+                    name: item.name.clone(),
+                    source,
+                },
             })
     }
 
     /// Downloads the file content for each drive item. Assumes that each field in `items` is in the `drive`.
     /// The entry of an item with nothing to download, such as a folder, is `None`.
+    ///
+    /// Each file, what parsing it allocates, and then the text made from it, are charged to
+    /// `reservation` before they are held, and the charge for the returned text stays with
+    /// `reservation`.
     pub(crate) async fn get_file_content(
         &self,
         items: &[DriveItem],
         formatter: Option<Arc<dyn DocumentParser>>,
+        reservation: &MemoryReservation,
     ) -> Result<Vec<Option<String>>, Error> {
         let mut content: Vec<Option<String>> = Vec::with_capacity(items.len());
         for item in items {
@@ -374,20 +399,48 @@ impl SharepointClient {
                 content.push(None);
                 continue;
             }
-            let raw = self.get_drive_item_content(item).await?;
+            let held_before = reservation.size();
+            let raw = self.get_drive_item_content(item, reservation).await?;
+            let memory_limit =
+                |source: datafusion::error::DataFusionError| Error::FileContentMemoryLimit {
+                    name: item.name.clone(),
+                    source: http_body_limit::Error::MemoryLimit { source },
+                };
 
-            if let Some(formatter) = &formatter {
-                let doc = formatter
-                    .parse(&raw)
+            let text = if let Some(formatter) = &formatter {
+                // Held until the text is taken from the document, then released.
+                let parse_memory = Arc::new(ParseReservation::new(reservation.new_empty()));
+                let parsed = formatter
+                    .parse_within(&raw, Arc::clone(&parse_memory) as Arc<dyn ParseMemory>)
                     .await
-                    .map_err(|e| Error::DocumentParsing { source: e })?;
-                let processed = doc
-                    .as_flat_utf8()
-                    .map_err(|e| Error::DocumentParsing { source: e })?;
-                content.push(Some(processed));
+                    .and_then(Document::into_flat_utf8);
+                let text = match parsed {
+                    Ok(text) => text,
+                    Err(document_parse::Error::MemoryLimit { source, .. }) => {
+                        return Err(memory_limit(parse_memory_refusal(source)));
+                    }
+                    Err(source) => return Err(Error::DocumentParsing { source }),
+                };
+                drop(raw);
+                text
             } else {
-                content.push(Some(String::from_utf8_lossy(&raw).to_string()));
-            }
+                // Valid UTF-8 becomes the text, reusing the buffer it was read into.
+                match String::from_utf8(Vec::from(raw)) {
+                    Ok(text) => text,
+                    Err(invalid) => {
+                        // Each invalid byte can become a three-byte replacement character.
+                        reservation
+                            .try_grow(invalid.as_bytes().len().saturating_mul(3))
+                            .map_err(memory_limit)?;
+                        String::from_utf8_lossy(invalid.as_bytes()).into_owned()
+                    }
+                }
+            };
+            // The text replaces the bytes it was made from.
+            reservation
+                .try_resize(held_before.saturating_add(text.len()))
+                .map_err(memory_limit)?;
+            content.push(Some(text));
         }
         Ok(content)
     }
@@ -482,6 +535,8 @@ async fn find_by_name(
 
 #[cfg(test)]
 mod tests {
+    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
+
     use crate::sharepoint::drive_items::{
         drive_items_to_record_batch,
         tests::{format_columns, recorded_drive_items},
@@ -503,8 +558,10 @@ mod tests {
             .filter(|item| !item.has_content())
             .collect();
 
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("test").register(&pool);
         let content = client
-            .get_file_content(&folders, None)
+            .get_file_content(&folders, None, &reservation)
             .await
             .expect("folders should not be downloaded");
         let batch = drive_items_to_record_batch(&folders, Some(content))
