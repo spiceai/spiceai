@@ -73429,6 +73429,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         // (`cayenne_bake_deletion_index_trigger`, default
         // `BAKE_DELETION_INDEX_TRIGGER`; the adaptive controller can move it).
         let deletion_index_len = self.pk_deletion_snapshot().delete_len();
+        let protected_at_start = self.protected_snapshots.load().len();
         // A successful bake prunes the deletion index but does NOT level the
         // carried-forward run, so it falls through to the size-tier pass below
         // rather than returning early. Track it so the final result still reports
@@ -73624,6 +73625,23 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             // or a full rewrite that folded every run, may have left the note
             // with no merge to plan and retire it.
             self.retire_held_back_merge_note(merge_note_at_start);
+            return Ok(baked || compaction_ran);
+        }
+        // Writes made this merge due after the trigger began, and a bake is owed.
+        // Merged now, the runs could become the single run that no bake folds, and
+        // the deletion index would keep its tombstones until later writes add runs.
+        // So they are left to another trigger, whose bake runs before its merge.
+        let bake_still_owed = key_mode
+            && (self.pk_deletion_snapshot().delete_len() >= bake_trigger
+                || self.deletion_index_over_memory_ceiling());
+        if protected_at_start < min_inputs && bake_still_owed {
+            tracing::trace!(
+                target: "cayenne::compaction",
+                table = self.table_metadata.table_name.as_str(),
+                protected_len,
+                "Leaving a protected-snapshot merge to the trigger after the owed bake"
+            );
+            self.schedule_post_write_compaction();
             return Ok(baked || compaction_ran);
         }
 
@@ -102705,6 +102723,101 @@ mod tests {
                 !pairs.iter().any(|(id, _)| *id == 0),
                 "trigger {trigger}: key 0 stays deleted after the bake, got {pairs:?}"
             );
+        }
+    }
+
+    /// A snapshot written after a trigger's bake looked, and before its merge,
+    /// waits for the next trigger's bake, which that trigger asks for. Merged with
+    /// the one before it, they would be the single snapshot a bake never folds, and
+    /// the deletion index would keep its tombstones. The same holds when that write
+    /// is also the one that makes the bake owed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_snapshot_written_after_the_bake_looked_waits_for_the_next_bake() {
+        for (name, deleted_first, written, left) in [
+            ("insert_after_the_bake_looked", true, 3_i64, vec![2, 3]),
+            ("upsert_after_the_bake_looked", false, 1_i64, vec![1, 2]),
+        ] {
+            let ctx = SessionContext::new();
+            let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+                name,
+                ctx.runtime_env(),
+                VortexConfig {
+                    deletion_mode: crate::metadata::DeletionMode::Key,
+                    inline_max_rows: 0,
+                    bake_deletion_index_trigger: 1,
+                    compaction_trigger_protected_snapshots: 2,
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            )
+            .await;
+            let _slot = give_a_bake_slot_of_its_own(&provider);
+            let schema = provider.table_schema();
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+            )
+            .await;
+            if deleted_first {
+                let delete = provider
+                    .delete_from(
+                        &ctx.state(),
+                        vec![datafusion_expr::col("id").eq(datafusion_expr::lit(1_i64))],
+                    )
+                    .await
+                    .expect("plan the delete");
+                datafusion::physical_plan::collect(delete, ctx.task_ctx())
+                    .await
+                    .expect("delete id 1");
+            }
+            assert!(write_driven_maintenance_settles(&provider).await);
+            assert_eq!(provider.protected_snapshots.load().len(), 1, "{name}");
+            assert_eq!(
+                provider.pk_deletion_snapshot().delete_len(),
+                usize::from(deleted_first),
+                "{name}"
+            );
+
+            // Only the triggers below run: the write's own pass counts as running,
+            // and the rest of its maintenance is held.
+            let _held = provider
+                .hold_post_write_maintenance()
+                .expect("no maintenance is scheduled");
+            provider
+                .post_write_compaction_state
+                .store(COALESCED_TASK_RUNNING, Ordering::Release);
+            let writer = provider.clone_for_write();
+            *provider.compaction_lock.deletion_vector_count_hook.lock() =
+                Some(Box::new(move || {
+                    Box::pin(async move {
+                        insert_batch(&writer, id_value_batch(schema, &[written], &[30])).await;
+                    })
+                }));
+            for (trigger, snapshots, tombstones, requested) in [
+                (1, 2, 1, COALESCED_TASK_RUNNING_DIRTY),
+                (2, 1, 0, COALESCED_TASK_RUNNING),
+            ] {
+                provider
+                    .post_write_compaction_state
+                    .store(COALESCED_TASK_RUNNING, Ordering::Release);
+                provider
+                    .run_compaction_trigger()
+                    .await
+                    .expect("trigger runs");
+                assert_eq!(
+                    (
+                        provider.protected_snapshots.load().len(),
+                        provider.pk_deletion_snapshot().delete_len(),
+                        provider.post_write_compaction_state.load(Ordering::Acquire),
+                    ),
+                    (snapshots, tombstones, requested),
+                    "{name}: protected snapshots, tombstones and the request for another pass after trigger {trigger}"
+                );
+            }
+            provider
+                .post_write_compaction_state
+                .store(COALESCED_TASK_IDLE, Ordering::Release);
+            assert_eq!(scan_sorted_ids(&provider).await, left, "{name}");
         }
     }
 
