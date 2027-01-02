@@ -96,6 +96,14 @@ jobs:
       contents: read
       id-token: write  # RustFS credentials, Databricks access tokens, and Google Cloud access tokens for the BigQuery tests
     services:
+      mssql_tpch:
+        # Pinned by digest: spice_mssql_tpch_bench_docker.yml publishes it, from trunk only.
+        image: ${{ contains(inputs.spicepod_path, 'mssql') && inputs.query_set != 'tpcds' && 'ghcr.io/spiceai/spice-mssql-bench@sha256:d324b103e29ef6abb62f062ca82457af5db97624c7a1b2cd21b738c8e0afbb22' || '' }}
+        ports:
+          - 1433:1433
+        env:
+          MSSQL_SA_PASSWORD: S3cretP@ssw0rd
+          DB_NAME: tpch_sf1
       # Local, ephemeral PostgreSQL for TPC-H/TPC-DS SF1/SF10, seeded by the
       # "Seed postgres..." step below; SF100+ targets the externally
       # provisioned benchmarking-postgres host instead, which is the only
@@ -348,6 +356,16 @@ jobs:
         uses: $/.github/actions/setup-scylladb
         with:
           keyspace: tpch_sf1
+
+      # The image restores its database once, after a fixed sleep, and never retries;
+      # see .github/scripts/mssql_tpch_restore.sh.
+      - name: Wait for the SQL Server TPC-H database
+        if: ${{ contains(inputs.spicepod_path, 'mssql') && inputs.query_set != 'tpcds' }}
+        # The script gives up after ten minutes; this also bounds a hung docker call.
+        timeout-minutes: 15
+        env:
+          MSSQL_SA_PASSWORD: S3cretP@ssw0rd
+        run: bash .github/scripts/mssql_tpch_restore.sh "${{ job.services.mssql_tpch.id }}" tpch_sf1
 
       - name: Setup SQL Server TPC-DS
         if: ${{ contains(inputs.spicepod_path, 'mssql') && inputs.query_set == 'tpcds' }}

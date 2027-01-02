@@ -8,3 +8,7 @@ tests:
     # 'Eioyzjf4pp' there and 'nICtsILWBB' in the parquet. Q2, Q10, Q13 and Q20
     # cannot match the answer files, so this arm has no oracle.
     validate_results: false
+  throughput:
+    spicepod_path: federated/mssql.yaml
+    query_set: tpch
+    runner_type: spiceai-dev-runners
