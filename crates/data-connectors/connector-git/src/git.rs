@@ -449,7 +449,7 @@ impl GitTableProvider {
 
         // Validate configuration by fetching a small sample
         client
-            .fetch_files(Some(1), None, false, Arc::clone(&schema))
+            .fetch_files(Some(1), None, false, false, Arc::clone(&schema))
             .await?;
 
         Ok(Self {
@@ -498,6 +498,15 @@ impl TableProvider for GitTableProvider {
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let effective_limit = limit.unwrap_or(self.max_files).min(self.max_files);
 
+        let reads = |column: &str| {
+            projection.is_none_or(|indices| {
+                indices
+                    .iter()
+                    .any(|&index| self.schema.field(index).name() == column)
+            })
+        };
+        let fetch_timestamps = reads("created_at") || reads("updated_at");
+
         // LFS content comes from the working tree, which a scan of another reference on the same
         // clone checks out anew. Those rows are read here, under the lock on the clone.
         if self.client.enable_lfs {
@@ -507,6 +516,7 @@ impl TableProvider for GitTableProvider {
                     Some(effective_limit),
                     self.include.clone(),
                     self.fetch_content,
+                    fetch_timestamps,
                     Arc::clone(&self.schema),
                 )
                 .await
@@ -516,18 +526,11 @@ impl TableProvider for GitTableProvider {
             return table.scan(state, projection, filters, limit).await;
         }
 
-        let reads = |column: &str| {
-            projection.is_none_or(|indices| {
-                indices
-                    .iter()
-                    .any(|&index| self.schema.field(index).name() == column)
-            })
-        };
         let mut options = ReadOptions {
             limit: Some(effective_limit),
             include: self.include.clone(),
             fetch_content: self.fetch_content && reads("content"),
-            fetch_timestamps: reads("created_at") || reads("updated_at"),
+            fetch_timestamps,
             max_file_bytes: self.client.max_file_bytes,
             lfs_content_root: None,
             batch_rows: state.config().batch_size(),
@@ -1276,6 +1279,7 @@ impl GitClient {
         limit: Option<usize>,
         include: Option<Arc<GlobSet>>,
         fetch_content: bool,
+        fetch_timestamps: bool,
         schema: SchemaRef,
     ) -> Result<Vec<RecordBatch>> {
         self.rate_limiter.check_rate_limit().await.ok();
@@ -1292,7 +1296,7 @@ impl GitClient {
             limit,
             include,
             fetch_content,
-            fetch_timestamps: true,
+            fetch_timestamps,
             max_file_bytes: self.max_file_bytes,
             // When LFS is enabled we must read file contents from the working
             // tree rather than the blob — `git lfs checkout` materializes the
@@ -1392,10 +1396,15 @@ impl GitClient {
             // entry and use that size both for the row's `size` column
             // and for the `max_file_bytes` check.
             //
-            // Security hardening: `symlink_metadata` + `is_symlink`
-            // rejects tracked symlinks so a malicious repository cannot
-            // coerce us into reading host files outside `cache_path`.
-            let lfs_on_disk_size = if let Some(root) = options.lfs_content_root.as_ref() {
+            // Security hardening: a symbolic link is read from its blob, which
+            // holds the link's text, and `symlink_metadata` + `is_symlink`
+            // rejects a link in place of a file, so a malicious repository
+            // cannot coerce us into reading host files outside `cache_path`.
+            let working_tree = options
+                .lfs_content_root
+                .as_ref()
+                .filter(|_| entry.filemode() != i32::from(git2::FileMode::Link));
+            let lfs_on_disk_size = if let Some(root) = working_tree {
                 match std::fs::symlink_metadata(root.join(&file_path)) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         tracing::debug!(
@@ -1467,7 +1476,7 @@ impl GitClient {
             };
 
             let content = if options.fetch_content {
-                if let Some(root) = options.lfs_content_root.as_ref() {
+                if let Some(root) = working_tree {
                     let candidate = root.join(&file_path);
                     // Re-check symlink-ness immediately before reading to
                     // narrow the TOCTOU window and ensure we never open a
@@ -1515,7 +1524,13 @@ impl GitClient {
 
             // Get commit history for this file to determine created/updated times
             let (created_at, updated_at) = if options.fetch_timestamps {
-                Self::get_file_timestamps(repo, &file_path, commit_oid, stopped)
+                match Self::get_file_timestamps(repo, &file_path, commit_oid, stopped) {
+                    Ok(timestamps) => timestamps,
+                    Err(source) => {
+                        failure = Some(Error::GitError { source });
+                        return TreeWalkResult::Abort;
+                    }
+                }
             } else {
                 (None, None)
             };
@@ -1617,48 +1632,45 @@ impl GitClient {
         })
     }
 
-    /// Get timestamps for a file by walking its commit history, until `stopped` returns `true`
+    /// Get timestamps for a file by walking its commit history, until `stopped` returns `true`.
+    ///
+    /// Fails when a commit or tree of the history cannot be read, because the dates of the rest of
+    /// the history would be wrong.
     fn get_file_timestamps(
         repo: &Repository,
         path: &Path,
         start_commit: Oid,
         stopped: &dyn Fn() -> bool,
-    ) -> (Option<i64>, Option<i64>) {
-        let Ok(mut revwalk) = repo.revwalk() else {
-            return (None, None);
-        };
-
-        if revwalk.push(start_commit).is_err() {
-            return (None, None);
-        }
+    ) -> Result<(Option<i64>, Option<i64>), git2::Error> {
+        let mut revwalk = repo.revwalk()?;
+        revwalk.push(start_commit)?;
 
         let mut first_commit_time = None;
         let mut last_commit_time = None;
 
-        for oid in revwalk.flatten() {
+        for oid in revwalk {
             if stopped() {
                 break;
             }
-            let Ok(commit) = repo.find_commit(oid) else {
-                continue;
-            };
+            let commit = repo.find_commit(oid?)?;
 
-            let Ok(tree) = commit.tree() else {
-                continue;
-            };
+            match commit.tree()?.get_path(path) {
+                Ok(_) => {
+                    let timestamp = commit.time().seconds() * 1000; // Convert to milliseconds
 
-            // Check if this commit contains the file
-            if tree.get_path(path).is_ok() {
-                let timestamp = commit.time().seconds() * 1000; // Convert to milliseconds
-
-                if last_commit_time.is_none() {
-                    last_commit_time = Some(timestamp);
+                    if last_commit_time.is_none() {
+                        last_commit_time = Some(timestamp);
+                    }
+                    first_commit_time = Some(timestamp);
                 }
-                first_commit_time = Some(timestamp);
+                // The commit does not contain the file. A directory that cannot be read gives
+                // another code.
+                Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+                Err(err) => return Err(err),
             }
         }
 
-        (first_commit_time, last_commit_time)
+        Ok((first_commit_time, last_commit_time))
     }
 
     /// Convert file entries to Arrow `RecordBatch`
@@ -3014,7 +3026,7 @@ mod tests {
         .await?;
         let batches = provider
             .client
-            .fetch_files(None, None, false, Arc::clone(&provider.schema))
+            .fetch_files(None, None, false, true, Arc::clone(&provider.schema))
             .await?;
         let mut paths = Vec::new();
         for batch in &batches {
@@ -3026,6 +3038,26 @@ mod tests {
         }
         paths.sort();
         Ok(paths)
+    }
+
+    /// A dataset over `remote` whose clone is in `cache_path`.
+    async fn new_provider(remote: &LocalRemote, cache_path: &Path) -> Result<GitTableProvider> {
+        GitTableProvider::new(
+            &remote.url(),
+            None,
+            None,
+            GitTableConfig {
+                fetch_content: true,
+                rate_limiter: Arc::new(TestRateLimiter),
+                cache_path: Some(cache_path.to_path_buf()),
+                max_files: DEFAULT_MAX_FILES,
+                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                credentials: GitCredentials::default(),
+                enable_lfs: false,
+                resilience: GitResilienceConfig::default(),
+            },
+        )
+        .await
     }
 
     /// A provider over a repository of `files`, with the directories that hold the repository and
@@ -3059,23 +3091,9 @@ mod tests {
             .expect("commit the files");
 
         let cache = tempfile::tempdir().expect("create the cache's parent directory");
-        let provider = GitTableProvider::new(
-            &remote.url(),
-            None,
-            None,
-            GitTableConfig {
-                fetch_content: true,
-                rate_limiter: Arc::new(TestRateLimiter),
-                cache_path: Some(cache.path().join("clone")),
-                max_files: DEFAULT_MAX_FILES,
-                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
-                credentials: GitCredentials::default(),
-                enable_lfs: false,
-                resilience: GitResilienceConfig::default(),
-            },
-        )
-        .await
-        .expect("load the dataset");
+        let provider = new_provider(&remote, &cache.path().join("clone"))
+            .await
+            .expect("load the dataset");
         (provider, (remote, cache))
     }
 
@@ -3439,15 +3457,10 @@ mod tests {
         assert!(!plan.contains("RepartitionExec"), "{plan}");
     }
 
-    /// A file whose object the clone lost fails the query. It must not go missing from the rows.
-    #[tokio::test]
-    async fn a_file_whose_object_is_lost_fails_the_scan() {
-        let (provider, _directories) = provider_of(&numbered_files(3)).await;
-        let ctx = one_row_batches();
-        let blob = Oid::hash_object(git2::ObjectType::Blob, b"content of file 1")
-            .expect("hash the content");
-        // The clone holds its objects in one pack. Write them again as loose objects, without `blob`.
-        let git_dir = provider.client.cache_path.join(".git");
+    /// Deletes one object from a clone, which holds its objects in one pack: writes the others again
+    /// as loose objects.
+    fn lose_object(clone: &Path, lost: Oid) {
+        let git_dir = clone.join(".git");
         let mut kept = Vec::new();
         {
             let repo = Repository::open(&git_dir).expect("open the clone");
@@ -3459,8 +3472,8 @@ mod tests {
                     true
                 })
                 .expect("list the objects");
-            assert!(ids.contains(&blob), "the clone starts with the file");
-            for id in ids.into_iter().filter(|id| *id != blob) {
+            assert!(ids.contains(&lost), "the clone starts with the object");
+            for id in ids.into_iter().filter(|id| *id != lost) {
                 let object = objects.read(id).expect("read an object");
                 kept.push((object.kind(), object.data().to_vec()));
             }
@@ -3472,6 +3485,16 @@ mod tests {
         for (kind, data) in &kept {
             objects.write(*kind, data).expect("write a loose object");
         }
+    }
+
+    /// A file whose object the clone lost fails the query. It must not go missing from the rows.
+    #[tokio::test]
+    async fn a_file_whose_object_is_lost_fails_the_scan() {
+        let (provider, _directories) = provider_of(&numbered_files(3)).await;
+        let ctx = one_row_batches();
+        let blob = Oid::hash_object(git2::ObjectType::Blob, b"content of file 1")
+            .expect("hash the content");
+        lose_object(&provider.client.cache_path, blob);
 
         let err = provider
             .scan(&ctx.state(), None, &[], None)
@@ -3480,6 +3503,161 @@ mod tests {
         assert!(
             err.to_string().contains(&blob.to_string()),
             "names the object: {err}"
+        );
+    }
+
+    /// A commit or tree that the clone lost fails a query for the dates, which depend on the whole
+    /// history. Without it, `created_at` would be a later commit's date. The dataset still loads, and
+    /// queries for other columns still answer.
+    #[tokio::test]
+    async fn a_lost_part_of_the_history_fails_a_scan_of_the_dates() {
+        for lost in ["commit", "root tree", "directory"] {
+            let files = [("src/lib.rs".to_string(), "changed".to_string())];
+            let (provider, (remote, _cache)) = provider_of(&files).await;
+            let id = {
+                let repo = Repository::open(&provider.client.cache_path).expect("open the clone");
+                let head = repo.head().and_then(|head| head.peel_to_commit());
+                let first = head
+                    .and_then(|head| head.parent(0))
+                    .expect("find the first commit");
+                let tree = first.tree().expect("read the first commit's tree");
+                match lost {
+                    "commit" => first.id(),
+                    "root tree" => tree.id(),
+                    _ => tree.get_name("src").expect("src/ exists").id(),
+                }
+            };
+            lose_object(&provider.client.cache_path, id);
+
+            let ctx = one_row_batches();
+            let read = async |column: &str| {
+                let index = provider.schema.index_of(column).expect("the column exists");
+                let plan = provider
+                    .scan(&ctx.state(), Some(&[index]), &[], None)
+                    .await?;
+                datafusion::physical_plan::collect(plan, ctx.task_ctx()).await
+            };
+            for column in ["created_at", "updated_at"] {
+                let err = read(column).await.expect_err(lost).to_string();
+                assert!(err.contains(&id.to_string()), "{lost}, {column}: {err}");
+            }
+            let batches = read("content").await.expect("the files can still be read");
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+            provider
+                .client
+                .fetch_files(None, None, true, false, Arc::clone(&provider.schema))
+                .await
+                .expect("the files can still be read into memory");
+            new_provider(&remote, &provider.client.cache_path)
+                .await
+                .expect("the dataset loads again");
+        }
+    }
+
+    /// A commit in which a directory of the path is a file does not contain the path.
+    #[test]
+    fn a_file_in_place_of_a_directory_is_not_the_path() {
+        let directory = tempfile::tempdir().expect("create a directory");
+        let repo = Repository::init_bare(directory.path()).expect("create a repository");
+        let first = repo
+            .find_commit(commit_files(&repo, &[(b"notes", b"a file")]))
+            .expect("find the first commit");
+        let tree = repo
+            .find_commit(commit_files(&repo, &[(b"notes/today", b"a file")]))
+            .and_then(|commit| commit.tree())
+            .expect("find the second tree");
+        let author = git2::Signature::new(
+            "Spice Test",
+            "test@example.com",
+            &git2::Time::new(1_800_000_000, 0),
+        )
+        .expect("build the commit signature");
+        let second = repo
+            .commit(None, &author, &author, "Move", &tree, &[&first])
+            .expect("write the second commit");
+        let dates = |path: &str| {
+            GitClient::get_file_timestamps(&repo, Path::new(path), second, &|| false)
+                .expect("read the history")
+        };
+        let added = Some(1_800_000_000_000);
+        assert_eq!(dates("notes/today"), (added, added));
+        assert_eq!(dates("missing"), (None, None));
+    }
+
+    /// With `enable_lfs`, files are read from the working tree. A symbolic link keeps the row that
+    /// Git lists, and what it points at is never read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symbolic_link_keeps_its_row_when_lfs_is_enabled() {
+        let (provider, (remote, outside)) = provider_of(&numbered_files(1)).await;
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "not in the repository").expect("write a file outside");
+        std::os::unix::fs::symlink(&secret, remote.path().join("link")).expect("write a link");
+        let repo = Repository::open(remote.path()).expect("open the repository");
+        let files = repo
+            .head()
+            .and_then(|head| head.peel_to_tree())
+            .expect("find the tree of the other files");
+        let mut index = repo.index().expect("open the index");
+        index.read_tree(&files).expect("keep the other files");
+        index.add_path(Path::new("link")).expect("stage the link");
+        let tree = index.write_tree().expect("write the tree");
+        let tree = repo.find_tree(tree).expect("find the tree");
+        let author = git2::Signature::now("Spice Test", "test@example.com")
+            .expect("build the commit signature");
+        let commit = repo
+            .commit(None, &author, &author, "Link", &tree, &[])
+            .expect("commit the link");
+        // What `git lfs checkout` does to a pointer file, and a link where the commit has a file.
+        std::fs::write(remote.path().join("f00.txt"), "the object").expect("replace a pointer");
+        std::fs::remove_file(remote.path().join("README.md")).expect("delete README.md");
+        std::os::unix::fs::symlink(&secret, remote.path().join("README.md"))
+            .expect("replace README.md");
+
+        let options = ReadOptions {
+            limit: None,
+            include: None,
+            fetch_content: true,
+            fetch_timestamps: false,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            lfs_content_root: Some(remote.path()),
+            batch_rows: DEFAULT_BATCH_ROWS,
+            blob_load_lock: Arc::default(),
+            selected: None,
+        };
+        let mut rows = Vec::new();
+        GitClient::read_commit(
+            &repo,
+            commit,
+            &options,
+            &provider.schema,
+            &|| false,
+            |batch| {
+                let text = |column: &str| {
+                    let values = batch.column_by_name(column).expect("the column exists");
+                    arrow::compute::cast(values, &arrow::datatypes::DataType::Utf8)
+                        .expect("cast to text")
+                };
+                let columns = ["path", "mode", "size", "content"].map(text);
+                for row in 0..batch.num_rows() {
+                    rows.push(columns.each_ref().map(|column| {
+                        arrow::util::display::array_value_to_string(column, row)
+                            .expect("read a value")
+                    }));
+                }
+                Ok(true)
+            },
+        )
+        .expect("read the commit");
+        let link = secret.display().to_string();
+        let link_size = link.len().to_string();
+        assert_eq!(
+            rows,
+            [
+                ["f00.txt", "100644", "10", "the object"],
+                ["link", "120000", &link_size, &link],
+                ["src/lib.rs", "100644", "0", ""],
+            ]
         );
     }
 
@@ -3742,7 +3920,7 @@ mod tests {
         .await?;
         let batches = provider
             .client
-            .fetch_files(None, None, true, Arc::clone(&provider.schema))
+            .fetch_files(None, None, true, true, Arc::clone(&provider.schema))
             .await?;
         Ok(arrow::compute::concat_batches(&provider.schema, &batches)
             .expect("batches of one schema"))
