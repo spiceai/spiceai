@@ -6,8 +6,10 @@ description: >
   updates and 10 deletes applies exactly 150 rows and deletes exactly 10
   keys, absorbed in memory as written and committed durably in the state
   location; one miss and two hits of the same query move the results
-  cache's misses, hits and requests by exactly 1, 2 and 3; and a refresh that
-  fails because its source is down counts exactly one refresh error.
+  cache's misses, hits and requests by exactly 1, 2 and 3; a dataset's own
+  `cdc_prefetch_buffer` sizes its change queue, while another change dataset
+  keeps the built-in default; and a refresh that fails because its source is
+  down counts exactly one refresh error.
 
 sources:
   src: { kind: postgres }
@@ -26,6 +28,11 @@ spicepod:
   datasets:
     - from: postgres:public.t
       name: c
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id, params: { cdc_prefetch_buffer: 1024 } }
+    # A second change dataset without the override: its queue keeps the default.
+    - from: postgres:public.t
+      name: d
       params: ${sources.src.params}
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
     - from: postgres:public.t
@@ -61,6 +68,12 @@ steps:
     only: object-native
   - wait-metric: { name: cayenne_cdc_absorbed_delete_keys_total, labels: { table: c }, absent: true, timeout: 30s }
     only: object-native
+
+  # The queue of `c` takes the dataset's own `cdc_prefetch_buffer`; `d` keeps
+  # the built-in default (128).
+  - wait-metric: { name: dataset_acceleration_cdc_prefetch_buffer_capacity, labels: { dataset: c }, above: 1023, timeout: 30s }
+  - wait-metric: { name: dataset_acceleration_cdc_prefetch_buffer_capacity, labels: { dataset: d }, below: 1024, timeout: 30s }
+  - wait-metric: { name: dataset_acceleration_cdc_prefetch_buffer_capacity, labels: { dataset: d }, above: 0, timeout: 30s }
 
   - mark-metrics: before-cache
   - http: { method: POST, path: /v1/sql, body: SELECT count(*) AS agree_n FROM f }

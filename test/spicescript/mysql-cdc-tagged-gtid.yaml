@@ -1,0 +1,54 @@
+name: mysql-cdc-tagged-gtid
+duration: 22s
+description: >
+  A MySQL change stream that positions by GTID stops with an error that names
+  the GTID when the source commits a transaction under a tagged GTID
+  (`uuid:tag:gno`, MySQL 8.3 and later), rather than record it as an untagged
+  GTID and lose it on the next resume. The rows before the tagged transaction
+  stay served, and neither the tagged row nor any row after it is served.
+
+sources:
+  # The default MySQL version; tagged GTIDs need 8.3 or later. The source runs
+  # with gtid_mode=ON, so the stream positions by GTID.
+  src: { kind: mysql }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-cdc-tagged-gtid
+  datasets:
+    - from: mysql:t
+      name: t
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, v varchar(20));
+        INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three');
+  - start: {}
+  - query: SELECT * FROM t
+
+  - source-exec: { src: "INSERT INTO t VALUES (4, 'four'), (5, 'five')" }
+  - query: SELECT * FROM t
+    eventually: 30s
+
+  # One transaction under a tagged GTID, then an untagged one after it.
+  - source-exec:
+      src: |
+        SET gtid_next = 'AUTOMATIC:spicetag';
+        INSERT INTO t VALUES (6, 'tagged');
+        SET gtid_next = 'AUTOMATIC';
+        INSERT INTO t VALUES (7, 'after');
+  - source-query: { src: "SELECT count(*) AS n FROM t WHERE id >= 6" }
+    expect: { rows: [['2']] }
+  - assert-status: { dataset: t, status: Error, message-contains: ':spicetag:' }
+    eventually: 30s
+  - query: SELECT count(*) AS n FROM t WHERE id >= 6
+    expect: { rows: [['0']] }
+    consistently: 10s
+  - query: SELECT * FROM t WHERE id <= 5

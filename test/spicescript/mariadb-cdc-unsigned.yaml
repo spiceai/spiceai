@@ -1,0 +1,82 @@
+name: mariadb-cdc-unsigned
+duration: 30s
+description: >
+  MySQL change capture from a MariaDB source applies UNSIGNED integer values at
+  or above the signed maximum of their type (TINYINT to BIGINT), as inserts and
+  updates, and a delete after them, with MariaDB's default
+  `binlog_row_metadata=NO_LOG`, whose table maps do not mark which columns are
+  unsigned, and with `MINIMAL`, whose table maps do. The dataset stays Ready
+  and answers the values MariaDB holds.
+
+matrix:
+  metadata: [NO_LOG, MINIMAL]
+
+sources:
+  maria:
+    kind: docker
+    image: mariadb:11.4
+    ports: [3306]
+    env:
+      MARIADB_ROOT_PASSWORD: spice
+      MARIADB_DATABASE: db
+    # binlog_row_metadata is left at its default (NO_LOG); the MINIMAL run sets it
+    # below, since a source's command takes no matrix placeholder.
+    command: [--log-bin=mariadb-bin, --binlog-format=ROW, --server-id=1]
+    # Over TCP, so the entrypoint's temporary init server (socket only) does
+    # not count as ready.
+    ready: mariadb -h 127.0.0.1 --protocol=tcp -uroot -pspice db -e 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mariadb-cdc-unsigned
+  datasets:
+    - from: mysql:t
+      name: t
+      params:
+        mysql_host: 127.0.0.1
+        mysql_tcp_port: '${sources.maria.port.3306}'
+        mysql_user: root
+        mysql_pass: spice
+        mysql_db: db
+        mysql_sslmode: disabled
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+steps:
+  - source-exec: { maria: "mariadb -uroot -pspice -e 'SET GLOBAL binlog_row_metadata = MINIMAL'" }
+    when: { metadata: MINIMAL }
+  - source-query: { maria: "mariadb -N -uroot -pspice -e 'SELECT CONCAT_WS(\",\", @@binlog_row_metadata, @@binlog_format)'" }
+    expect: { rows: [['NO_LOG,ROW']] }
+    when: { metadata: NO_LOG }
+  - source-query: { maria: "mariadb -N -uroot -pspice -e 'SELECT CONCAT_WS(\",\", @@binlog_row_metadata, @@binlog_format)'" }
+    expect: { rows: [['MINIMAL,ROW']] }
+    when: { metadata: MINIMAL }
+  - source-exec:
+      maria: >-
+        mariadb -uroot -pspice db -e "
+        CREATE TABLE t (id int PRIMARY KEY, a tinyint unsigned, b smallint unsigned,
+          c mediumint unsigned, d int unsigned, e bigint unsigned);
+        INSERT INTO t VALUES (1, 1, 2, 3, 4, 5), (2, 10, 20, 30, 40, 50);"
+  - start: {}
+  - query: SELECT * FROM t ORDER BY id
+    expect: { rows: [['1', '1', '2', '3', '4', '5'], ['2', '10', '20', '30', '40', '50']] }
+
+  # Each value is above the signed maximum of its type.
+  - source-exec:
+      maria: >-
+        mariadb -uroot -pspice db -e "
+        INSERT INTO t VALUES (3, 250, 65000, 16000000, 4000000000, 18446744073709551615);
+        UPDATE t SET a = 200, b = 60000, c = 9000000, d = 3000000000, e = 10000000000000000000 WHERE id = 1;
+        DELETE FROM t WHERE id = 2;"
+  - source-query: { maria: "mariadb -N -uroot -pspice db -e 'SELECT CONCAT_WS(\",\", id, a, b, c, d, e) FROM t ORDER BY id'" }
+    expect: { rows: [['1,200,60000,9000000,3000000000,10000000000000000000'], ['3,250,65000,16000000,4000000000,18446744073709551615']] }
+  - query: SELECT * FROM t ORDER BY id
+    expect: { rows: [['1', '200', '60000', '9000000', '3000000000', '10000000000000000000'], ['3', '250', '65000', '16000000', '4000000000', '18446744073709551615']] }
+    eventually: 30s
+  - assert-status: { dataset: t, status: Ready }
+
+  # A later change still applies: the stream did not stop.
+  - source-exec: { maria: "mariadb -uroot -pspice db -e 'UPDATE t SET a = 255 WHERE id = 3'" }
+  - query: SELECT a FROM t WHERE id = 3
+    expect: { rows: [['255']] }
+    eventually: 30s
