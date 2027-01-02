@@ -108,7 +108,7 @@ struct Appends {
 
 /// What an export is refused with once its log is released ([`IngestLog::release`]); the
 /// exporter sends it again, and it opens the log again.
-const RELEASED: &str = "its ingest log was closed at a clean stop";
+pub(super) const RELEASED: &str = "its ingest log is closed";
 
 pub(super) struct IngestLog {
     log: ingest_wal::Log,

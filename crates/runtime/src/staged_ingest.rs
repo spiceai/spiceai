@@ -220,10 +220,15 @@ async fn staging_store(
 ) -> std::result::Result<Arc<dyn AcceleratedStore>, StoreLookup> {
     df.refuse_read_replica_write(&TableReference::parse_str(dataset))
         .map_err(|error| StoreLookup::Unsupported(error.to_string()))?;
-    let provider = df
-        .get_accelerated_table_provider(dataset)
-        .await
-        .map_err(|error| StoreLookup::NotLoaded(error.to_string()))?;
+    let provider =
+        df.get_accelerated_table_provider(dataset)
+            .await
+            .map_err(|error| match error {
+                crate::datafusion::Error::UnableToGetTable { .. } => {
+                    StoreLookup::NoTable(error.to_string())
+                }
+                error => StoreLookup::NotLoaded(error.to_string()),
+            })?;
     if let Some(signal) = signal
         && crate::otlp_datasets::connector_store(&provider)
             .is_none_or(|store| store.signal != signal)
@@ -270,12 +275,14 @@ async fn forget_cached_reads_in(caching: &Arc<Caching>, table: TableReference) {
 pub(crate) async fn commits_staged_batches(df: &DataFusion, dataset: &str) -> bool {
     match staging_store(df, dataset, None).await {
         Ok(store) => store.stages_batches(),
-        Err(StoreLookup::NotLoaded(_) | StoreLookup::Replaced(_)) => true,
+        Err(StoreLookup::NoTable(_) | StoreLookup::NotLoaded(_) | StoreLookup::Replaced(_)) => true,
         Err(StoreLookup::Unsupported(_)) => false,
     }
 }
 
 enum StoreLookup {
+    /// No table of the dataset is registered: it has not loaded, or is being replaced.
+    NoTable(String),
     /// The dataset is not (yet) loaded here: it may be once it is.
     NotLoaded(String),
     /// The dataset's acceleration cannot commit staged batches.
@@ -506,7 +513,9 @@ pub(crate) async fn handle_commit(
                     // stages its next batches by it.
                     outcome.map(|outcome| (outcome, store.staged_rows_bound().is_none()))
                 }
-                Err(StoreLookup::NotLoaded(cause)) => Err(Status::unavailable(cause)),
+                Err(StoreLookup::NoTable(cause) | StoreLookup::NotLoaded(cause)) => {
+                    Err(Status::unavailable(cause))
+                }
                 Err(StoreLookup::Unsupported(reason) | StoreLookup::Replaced(reason)) => {
                     Ok((PublishOutcome::Refused { reason }, false))
                 }
@@ -1281,7 +1290,8 @@ pub(crate) async fn stage_as(
     let store = match staging_store(df, dataset, signal).await {
         Ok(store) => store,
         Err(
-            StoreLookup::NotLoaded(cause)
+            StoreLookup::NoTable(cause)
+            | StoreLookup::NotLoaded(cause)
             | StoreLookup::Unsupported(cause)
             | StoreLookup::Replaced(cause),
         ) => {
@@ -1322,6 +1332,7 @@ pub(crate) async fn ingest_log(
             Ok(home.map(|home| (store, home)))
         }
         Err(StoreLookup::Unsupported(_)) => Ok(None),
+        Err(StoreLookup::NoTable(_)) => Err("the dataset is not loaded".to_string()),
         Err(StoreLookup::NotLoaded(cause) | StoreLookup::Replaced(cause)) => Err(cause),
     }
 }
@@ -1341,7 +1352,8 @@ pub(crate) async fn set_ingest_log_open(
     let store = match staging_store(df, dataset, Some(signal)).await {
         Ok(store) => store,
         Err(
-            StoreLookup::NotLoaded(cause)
+            StoreLookup::NoTable(cause)
+            | StoreLookup::NotLoaded(cause)
             | StoreLookup::Unsupported(cause)
             | StoreLookup::Replaced(cause),
         ) => return Err(cause),
@@ -1367,7 +1379,8 @@ pub(crate) async fn staged_checkpoint(
     let store = match staging_store(df, dataset, Some(signal)).await {
         Ok(store) => store,
         Err(
-            StoreLookup::NotLoaded(cause)
+            StoreLookup::NoTable(cause)
+            | StoreLookup::NotLoaded(cause)
             | StoreLookup::Unsupported(cause)
             | StoreLookup::Replaced(cause),
         ) => return Err(cause),
@@ -1451,7 +1464,11 @@ async fn commit_here(
         Ok(store) => store,
         // Definite: the dataset does not take the batch, however often it is sent.
         Err(StoreLookup::Replaced(reason)) => return Ok(Sent::Refused { reason }),
-        Err(StoreLookup::NotLoaded(cause) | StoreLookup::Unsupported(cause)) => {
+        Err(
+            StoreLookup::NoTable(cause)
+            | StoreLookup::NotLoaded(cause)
+            | StoreLookup::Unsupported(cause),
+        ) => {
             return NotSentSnafu { dataset, cause }.fail();
         }
     };

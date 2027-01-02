@@ -67,7 +67,9 @@ pub(super) async fn hand_out(
                     .hand_out_merge()
                     .await
                     .map_err(|error| Status::internal(error.to_string())),
-                Err(StoreLookup::NotLoaded(cause)) => Err(Status::unavailable(cause)),
+                Err(StoreLookup::NoTable(cause) | StoreLookup::NotLoaded(cause)) => {
+                    Err(Status::unavailable(cause))
+                }
                 Err(StoreLookup::Unsupported(_) | StoreLookup::Replaced(_)) => Ok(None),
             }
         }
@@ -90,7 +92,9 @@ pub(super) async fn commit(
 ) -> Result<PublishOutcome, Status> {
     let store = match staging_store(df, dataset, None).await {
         Ok(store) => store,
-        Err(StoreLookup::NotLoaded(cause)) => return Err(Status::unavailable(cause)),
+        Err(StoreLookup::NoTable(cause) | StoreLookup::NotLoaded(cause)) => {
+            return Err(Status::unavailable(cause));
+        }
         Err(StoreLookup::Unsupported(reason) | StoreLookup::Replaced(reason)) => {
             return Ok(PublishOutcome::Refused { reason });
         }
