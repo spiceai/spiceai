@@ -1149,6 +1149,22 @@ mod tests {
         );
     }
 
+    /// A write waits as long as its table tells it to, by the process-global budget too.
+    #[tokio::test(start_paused = true)]
+    async fn the_global_budget_honors_a_writes_wait() {
+        let _serialized = GLOBAL_ENCODE_BUDGET_TEST_LOCK.lock().await;
+        set_global_encode_concurrency(4);
+        let held = acquire_encode_permits(1, WriteClass::Maintenance, false, Duration::ZERO).await;
+        for wait in [Duration::ZERO, DELTA_FULL_WIDTH_WAIT] {
+            let start = tokio::time::Instant::now();
+            let granted = acquire_encode_permits(4, WriteClass::Delta, false, wait).await;
+            assert_eq!(granted.expect("the budget is installed").granted(), 3);
+            assert_eq!(start.elapsed(), wait);
+        }
+        drop(held);
+        clear_global_encode_budget();
+    }
+
     /// A delta write told not to wait takes what is free at once, and with
     /// nothing free takes the first permit released, without holding up the
     /// writes behind it for more.
