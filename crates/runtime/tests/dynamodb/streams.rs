@@ -913,11 +913,20 @@ async fn dynamodb_shard_not_found_fresh_checkpoint_propagates_error() -> anyhow:
 
                 runtime_ready_check(&rt).await;
                 ensure_exact_dataset_rows(&rt, table_name, 5, 30).await?;
+
+                // Dropping the runtime does not stop its DynamoDB stream; shut it down so
+                // nothing rewrites the checkpoint the test corrupts next.
+                rt.shutdown().await;
             }
 
             // Point the checkpoint at shards the stream does not have, written an hour
             // ago: well inside the stream's 24-hour retention.
             corrupt_checkpoint_for_shard_not_found(cayenne_path_str, table_name, 1);
+
+            // Give anything still running from Phase 1 time to write, then check that the
+            // corrupted checkpoint survived.
+            sleep(Duration::from_secs(5)).await;
+            assert_checkpoint_still_corrupted(cayenne_path_str, table_name);
 
             let app = AppBuilder::new("dynamodb_fresh_checkpoint_phase2")
                 .with_dataset(make_dynamodb_dataset_with_file_accel(
