@@ -418,9 +418,10 @@ impl Table {
             catalog,
             &self.bucket,
             &self.data_url,
-            pool_bytes,
+            Arc::new(GreedyMemoryPool::new(pool_bytes)),
+            self.search_config,
         )
-        .open(NAME)
+        .open(&self.name)
         .await
         .expect("open the replica's table");
         replica.set_replica_view_lag(Duration::ZERO);
