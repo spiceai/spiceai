@@ -1333,7 +1333,7 @@
       "who": "cayenne-setting",
       "key": "assert-status: {\"dataset\":\"ids\",\"status\":\"Ready\"}",
       "kind": "error",
-      "signature": "expected status Ready, saw status=Error ready=false message=Failed to fetch data from the data connector: External error: Arrow error: Cast error: Casting from FixedSizeBinary(16) to Utf8 not supported. Ensure the datase…",
+      "signature": "expected status Ready, saw status=Error ready=false message=Failed to fetch data from the data connector: External error: Arrow error: Invalid argument error: Casting from FixedSizeBinary(16) to Utf8 not supported. Ensur…",
       "group": "cayenne"
     },
     {

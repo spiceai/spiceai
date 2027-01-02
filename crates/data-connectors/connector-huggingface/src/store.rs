@@ -140,6 +140,11 @@ fn target(location: &Path) -> object_store::Result<Target<'_>> {
     })
 }
 
+/// The path inside its repository of the file an object path names, `None` when it names none.
+pub(crate) fn path_in_repo(location: &Path) -> Option<&str> {
+    target(location).ok().map(|target| target.path)
+}
+
 /// The object path of `entry` in `repo` at `commit`.
 fn entry_path(repo: &RepoId, commit: &str, entry: &TreeEntry) -> object_store::Result<Path> {
     // `parse`, not `from`: the path is the literal one the listing URL decodes to, so a listed

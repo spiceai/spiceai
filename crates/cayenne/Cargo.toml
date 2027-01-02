@@ -13,6 +13,7 @@ tantivy.workspace = true
 blake3 = { workspace = true }
 object_store_occ = { path = "../object_store_occ" }
 prost.workspace = true
+cayenne-bloom-filter = { path = "../cayenne-bloom-filter" }
 cayenne-metastore-actions = { path = "../cayenne-metastore-actions" }
 cayenne-text-search = { path = "../cayenne-text-search" }
 cpu-budget = { path = "../cpu-budget" }
@@ -51,6 +52,7 @@ datafusion-pruning = { workspace = true }
 datafusion-table-providers = { workspace = true }
 futures = { workspace = true }
 hash-index = { path = "../hash-index" }
+ingest-wal = { path = "../ingest-wal" }
 key-index = { path = "../key-index" }
 range-rescale = { path = "../range-rescale" }
 im = "15.1"
@@ -78,6 +80,7 @@ write-retry = { workspace = true }
 url = { workspace = true }
 util = { path = "../util", features = ["datafusion"] }
 uuid = { workspace = true, features = ["v7"] }
+# The footer decoder must use the FlatBuffers version of Vortex's generated bindings.
 flatbuffers = { workspace = true }
 # `files` exposes `vortex::file::WriteStrategyBuilder` for the delta-encoding
 # write-strategy overrides (provider/delta_encoding.rs). The feature is already
@@ -205,6 +208,10 @@ name = "json_key_logs_queries"
 [[bench]]
 harness = false
 name = "lookup_index_freshness"
+
+[[bench]]
+harness = false
+name = "lookup_index_paging"
 
 [[bench]]
 harness = false

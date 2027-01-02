@@ -584,6 +584,7 @@ impl FencedCatalog {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl MetadataCatalog for FencedCatalog {
     fn as_any(&self) -> &dyn std::any::Any {
         self.inner.as_any()
@@ -627,6 +628,22 @@ impl MetadataCatalog for FencedCatalog {
 
     async fn settle_changes(&self) -> CatalogResult<()> {
         self.inner.settle_changes().await
+    }
+
+    async fn table_change_revision(&self, table_id: &str) -> Option<u64> {
+        self.inner.table_change_revision(table_id).await
+    }
+
+    // A held change has not been applied anywhere, so unlike a flush it is
+    // fenced: refused after a take-over, nothing of it reaches the log.
+    async fn commit_held(
+        &self,
+        table_id: &str,
+        base: u64,
+        actions: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<bool> {
+        let _change = self.admit_change()?;
+        self.inner.commit_held(table_id, base, actions).await
     }
 
     fn commits_source_positions(&self) -> bool {
@@ -805,6 +822,18 @@ impl MetadataCatalog for FencedCatalog {
         let _change = self.admit_change()?;
         self.inner
             .remove_delete_files(table_id, delete_file_ids)
+            .await
+    }
+
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        replaced_ids: &[String],
+        replacement: DeleteFile,
+    ) -> CatalogResult<bool> {
+        let _change = self.admit_change()?;
+        self.inner
+            .replace_key_delete_files(table_id, replaced_ids, replacement)
             .await
     }
 

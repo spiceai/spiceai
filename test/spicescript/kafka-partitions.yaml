@@ -4,7 +4,8 @@ tags: [long]
 description: >
   A Kafka topic spread over three partitions loads every message with the
   schema of its JSON; a full text index over a topic finds the messages
-  containing a term. (A topic holding a tombstone does not load:
+  containing a term. End-of-partition messages appear at debug verbosity.
+  (A topic holding a tombstone does not load:
   known-failing/streaming-sources/kafka-tombstone.yaml.)
 
 sources:
@@ -22,7 +23,10 @@ sources:
 # since `mode: memory` stays on SQLite under the flag.
 variants:
   as-written: federated
-  object-native: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } }, datasets: { '*': { acceleration: { mode: file } } } }
+  object-native:
+    spicepod: { runtime: { params: { cayenne_vnext: enabled } } }
+    datasets: { '*': { acceleration: { mode: file } } }
+    env: { SPICED_LOG: 'info,rdkafka::client=debug' }
 
 spicepod:
   version: v1
@@ -61,3 +65,11 @@ steps:
   - query: SELECT id FROM text_search(docs, 'untracked')
     expect: { rows: [['1'], ['3']] }
     eventually: 60s
+  - assert-log:
+      lacks: ['rdkafka::client: .*PartitionEOF']
+    only: as-written
+  - assert-log:
+      contains: ['DEBUG rdkafka::client: .*PartitionEOF.*HighwaterMark']
+      lacks: ['(?:ERROR|WARN|INFO) rdkafka::client: .*PartitionEOF']
+    only: object-native
+    eventually: 10s

@@ -44,12 +44,13 @@ limitations under the License.
 //!
 //! Consumer filters are OR-ed onto the producer the way `DuckDB`'s
 //! `CTEFilterPusher` does: only predicates that would sit directly on a CTE
-//! scan after filter pushdown (columns qualified to that copy alone). A
+//! scan after filter pushdown (every column comes from that copy). A
 //! filter on the output of a join of several copies (TPC-DS Q47 / Q57
 //! `v2.d_year = 2001` above a lag/lead self-join) is not local — those
-//! copies still need neighbor years. A copy that needs the full result
-//! (TPC-H Q15 `max()`) skips the wrap. Recursive CTEs already have
-//! `RecursiveQuery` / `WorkTableExec` and are left alone.
+//! copies still need neighbor years. Neither is a filter on the side of an
+//! outer join that can be NULL, or above an aggregate or a limit. A copy that
+//! needs the full result (TPC-H Q15 `max()`) skips the wrap. Recursive CTEs
+//! already have `RecursiveQuery` / `WorkTableExec` and are left alone.
 //!
 //! The rewrite is:
 //!
@@ -67,7 +68,7 @@ limitations under the License.
 //! children before its input, so a scan may run before the producer parent.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -79,13 +80,15 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, DFSchemaRef, Result, exec_err, internal_err, plan_err};
+use datafusion::common::{
+    Column, DFSchema, DFSchemaRef, JoinType, Result, exec_err, internal_err, plan_err,
+};
 use datafusion::datasource::DefaultTableSource;
 use datafusion::error::Result as DFResult;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::logical_expr::{
-    Extension, Filter, LogicalPlan, TableSource, UserDefinedLogicalNode,
+    Distinct, Extension, Filter, LogicalPlan, TableSource, UserDefinedLogicalNode,
     UserDefinedLogicalNodeCore, Volatility,
 };
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
@@ -173,11 +176,20 @@ impl OptimizerRule for CayenneCteMaterialization {
         RULE_NAME
     }
 
+    #[expect(
+        clippy::only_used_in_recursion,
+        reason = "OptimizerConfig is forwarded to the input of Analyze"
+    )]
     fn rewrite(
         &self,
         plan: LogicalPlan,
-        _config: &dyn OptimizerConfig,
+        config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        // `DataFusion` plans `Analyze` only as the root of the plan.
+        if matches!(plan, LogicalPlan::Analyze(_)) {
+            return plan.map_children(|input| self.rewrite(input, config));
+        }
+
         let Some(candidate) = self.find_candidate(&plan)? else {
             return Ok(Transformed::no(plan));
         };
@@ -202,7 +214,7 @@ struct CteCandidate {
 
 impl CayenneCteMaterialization {
     fn find_candidate(&self, plan: &LogicalPlan) -> Result<Option<CteCandidate>> {
-        let mut by_name: HashMap<String, Vec<(LogicalPlan, DFSchemaRef)>> = HashMap::new();
+        let mut by_name: Vec<(String, Vec<(LogicalPlan, DFSchemaRef)>)> = Vec::new();
 
         // Walk `IN` / scalar / `EXISTS` subqueries too. `plan.apply` only
         // follows `inputs()`, so `FROM cte WHERE x = (SELECT max(x) FROM cte)`
@@ -216,10 +228,11 @@ impl CayenneCteMaterialization {
                 if should_skip_alias(name) {
                     return Ok(TreeNodeRecursion::Continue);
                 }
-                by_name
-                    .entry(name.to_string())
-                    .or_default()
-                    .push((alias.input.as_ref().clone(), Arc::clone(&alias.schema)));
+                let copy = (alias.input.as_ref().clone(), Arc::clone(&alias.schema));
+                match by_name.iter_mut().find(|(other, _)| other == name) {
+                    Some((_, copies)) => copies.push(copy),
+                    None => by_name.push((name.to_string(), vec![copy])),
+                }
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
@@ -258,18 +271,16 @@ impl CayenneCteMaterialization {
         // inlines a single-reference inner body into the outer producer
         // (TPC-DS Q2 `wscs` inside `wswscs`). Rewriting the largest body
         // first restores that: the next pass sees the inner CTE once.
-        let mut chosen: Option<CteCandidate> = None;
-        for candidate in candidates {
-            let take = match &chosen {
-                None => true,
-                Some(current) if candidate.work_saved > current.work_saved => true,
-                Some(_) => false,
-            };
-            if take {
-                chosen = Some(candidate);
-            }
-        }
-        Ok(chosen)
+        //
+        // `EXISTS` and `IN` need few columns of a CTE. Left for the next pass,
+        // its copies differ after projection pushdown and it stays inlined. So
+        // of two CTEs that save the same work, it goes first, and then the one
+        // that the query reads first (`max_by_key` takes the last of equals).
+        let semi_joined = semi_joined_names(plan)?;
+        Ok(candidates
+            .into_iter()
+            .rev()
+            .max_by_key(|cte| (cte.work_saved, semi_joined.contains(&cte.name))))
     }
 
     fn contains_cayenne(&self, plan: &LogicalPlan) -> Result<bool> {
@@ -348,6 +359,29 @@ fn contains_limit(plan: &LogicalPlan) -> bool {
         other if other.inputs().len() == 1 => contains_limit(other.inputs()[0]),
         _ => false,
     }
+}
+
+/// The names that `EXISTS` and `IN` subqueries of `plan` read from.
+fn semi_joined_names(plan: &LogicalPlan) -> Result<HashSet<String>> {
+    let mut names = HashSet::new();
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                let subquery = match expr {
+                    Expr::Exists(exists) => &exists.subquery.subquery,
+                    Expr::InSubquery(within) => &within.subquery.subquery,
+                    _ => return Ok(TreeNodeRecursion::Continue),
+                };
+                subquery.apply_with_subqueries(|node| {
+                    if let LogicalPlan::SubqueryAlias(alias) = node {
+                        names.insert(alias.alias.table().to_string());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })
+    })?;
+    Ok(names)
 }
 
 fn count_base_table_scans(plan: &LogicalPlan) -> usize {
@@ -455,26 +489,21 @@ fn materialize_candidate(plan: LogicalPlan, candidate: CteCandidate) -> Result<L
 /// `CTEFilterPusher`. That pass runs *after* filter pushdown and only
 /// collects a `Filter` that sits directly on a CTE ref. This rule runs
 /// before pushdown, so `cs1.syear = 2001` / `cs2.syear = 2002` still sit on
-/// a parent `Filter`; a conjunct is local to a copy only when every column
-/// is qualified to that copy's 1:1 alias chain (not an ancestor of a join
-/// of several copies, and not a join predicate that names two copies). A
-/// copy that needs the full CTE (TPC-H Q15 `max()`, TPC-DS Q47 lag/lead)
-/// skips the wrap.
+/// a parent `Filter`; a conjunct reaches a copy only when each of its columns
+/// comes from that copy. A copy that needs the full CTE (TPC-H Q15 `max()`,
+/// TPC-DS Q47 lag/lead) skips the wrap.
 fn absorb_consumer_filters(plan: &LogicalPlan, candidate: &CteCandidate) -> Option<LogicalPlan> {
     let mut copy_filters = Vec::new();
     collect_copy_filters(
         plan,
         &candidate.name,
         &candidate.body,
-        candidate.schema.as_ref(),
         &[],
-        &[],
-        false,
         &mut copy_filters,
     );
-    // `find_candidate` walks with `apply_with_subqueries`. If this walk
-    // missed a copy (or found extras), OR-ing the filters we did see can
-    // drop rows a missed `max()` / unfiltered reference still needs.
+    // `find_candidate` does not count the copies in a recursive query, but
+    // they read the buffer too. OR-ing the filters of the others can drop
+    // rows they need.
     if copy_filters.len() != candidate.copy_count
         || copy_filters.is_empty()
         || copy_filters.iter().any(Option::is_none)
@@ -482,266 +511,167 @@ fn absorb_consumer_filters(plan: &LogicalPlan, candidate: &CteCandidate) -> Opti
         return None;
     }
 
-    let mut rewritten = Vec::with_capacity(copy_filters.len());
-    for filter in copy_filters.into_iter().flatten() {
-        rewritten.push(strip_column_qualifiers(filter));
-    }
-    let predicate = disjunction(rewritten)?;
+    let predicate = disjunction(copy_filters.into_iter().flatten())?;
     Filter::try_new(predicate, Arc::new(candidate.body.clone()))
         .ok()
         .map(LogicalPlan::Filter)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "walk state is plan + CTE identity + alias/filter stacks; packing it hides the join-reset"
-)]
+/// Push, for each copy of the CTE below `plan`, the conjuncts of `inherited`
+/// that hold for its rows, in the columns of `body`. `inherited` is in the
+/// columns of `plan`.
 fn collect_copy_filters(
     plan: &LogicalPlan,
     cte_name: &str,
     body: &LogicalPlan,
-    schema: &DFSchema,
-    path_aliases: &[String],
     inherited: &[Expr],
-    crossed_multi_input: bool,
     out: &mut Vec<Option<Expr>>,
 ) {
-    if matches!(plan, LogicalPlan::RecursiveQuery(_)) {
-        return;
-    }
-
     match plan {
         LogicalPlan::Filter(filter) => {
-            let mut inherited = inherited.to_vec();
-            inherited.extend(split_conjunction_owned(filter.predicate.clone()));
-            collect_copy_filters(
-                filter.input.as_ref(),
-                cte_name,
-                body,
-                schema,
-                path_aliases,
-                &inherited,
-                crossed_multi_input,
-                out,
-            );
+            // The lower filter first: it can guard a cast in the upper one.
+            let mut conjuncts = movable_conjuncts(&filter.predicate);
+            conjuncts.extend_from_slice(inherited);
+            collect_copy_filters(&filter.input, cte_name, body, &conjuncts, out);
         }
         LogicalPlan::Join(join) => {
-            let mut inherited = inherited.to_vec();
-            if let Some(join_filter) = join.filter.clone() {
-                inherited.extend(split_conjunction_owned(join_filter));
+            // An outer or anti join keeps rows without a match, so a conjunct
+            // can go only to a side where it cannot add such rows.
+            let above = match join.join_type {
+                JoinType::Inner => (true, true),
+                JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
+                    (true, false)
+                }
+                JoinType::Right
+                | JoinType::RightSemi
+                | JoinType::RightAnti
+                | JoinType::RightMark => (false, true),
+                JoinType::Full => (false, false),
+            };
+            let on = join.join_type.on_lr_is_preserved();
+            let on_conjuncts = join.filter.as_ref().map(movable_conjuncts);
+            for (input, take_above, take_on) in
+                [(&join.left, above.0, on.0), (&join.right, above.1, on.1)]
+            {
+                let mut conjuncts = Vec::new();
+                if take_on {
+                    conjuncts.extend(on_conjuncts.iter().flatten().cloned());
+                }
+                if take_above {
+                    conjuncts.extend_from_slice(inherited);
+                }
+                let conjuncts = in_columns_of_input(&conjuncts, |column| {
+                    position(input.schema(), column).map(|_| Expr::Column(column.clone()))
+                });
+                collect_copy_filters(input, cte_name, body, &conjuncts, out);
             }
-            // Aliases above a join name the join output (TPC-DS Q47 `v2`), not
-            // a single copy. Reset so `v2.d_year = 2001` is not local to lag
-            // and lead. Still inherit conjuncts: `a.y = 10 AND b.y = 20` above
-            // a join of two copies is what filter pushdown would split.
-            collect_copy_filters(
-                join.left.as_ref(),
-                cte_name,
-                body,
-                schema,
-                &[],
-                &inherited,
-                true,
-                out,
-            );
-            collect_copy_filters(
-                join.right.as_ref(),
-                cte_name,
-                body,
-                schema,
-                &[],
-                &inherited,
-                true,
-                out,
-            );
         }
         LogicalPlan::SubqueryAlias(alias) => {
-            let mut path_aliases = path_aliases.to_vec();
-            path_aliases.push(alias.alias.table().to_string());
+            let conjuncts = in_columns_of_input(inherited, |column| {
+                let index = position(&alias.schema, column)?;
+                Some(Expr::from(alias.input.schema().qualified_field(index)))
+            });
             if alias.alias.table() == cte_name && alias.input.as_ref() == body {
-                let local: Vec<Expr> = inherited
-                    .iter()
-                    .filter(|expr| {
-                        is_local_predicate(expr, schema, &path_aliases, crossed_multi_input)
-                    })
-                    .cloned()
-                    .collect();
-                out.push(conjunction(local));
+                out.push(conjunction(conjuncts));
                 return;
             }
-            collect_copy_filters(
-                alias.input.as_ref(),
-                cte_name,
-                body,
-                schema,
-                &path_aliases,
-                inherited,
-                crossed_multi_input,
-                out,
-            );
+            collect_copy_filters(&alias.input, cte_name, body, &conjuncts, out);
         }
+        LogicalPlan::Projection(projection) => {
+            let conjuncts = in_columns_of_input(inherited, |column| {
+                let index = position(&projection.schema, column)?;
+                // A computed column would be computed again for the filter.
+                let expr = projection.expr.get(index)?.clone().unalias();
+                matches!(expr, Expr::Column(_) | Expr::Literal(..)).then_some(expr)
+            });
+            collect_copy_filters(&projection.input, cte_name, body, &conjuncts, out);
+        }
+        // A filter on a group key drops whole groups.
+        LogicalPlan::Aggregate(aggregate)
+            if !matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)]) =>
+        {
+            let conjuncts = in_columns_of_input(inherited, |column| {
+                let index = position(&aggregate.schema, column)?;
+                let key = aggregate.group_expr.get(index)?.clone().unalias();
+                matches!(key, Expr::Column(_)).then_some(key)
+            });
+            collect_copy_filters(&aggregate.input, cte_name, body, &conjuncts, out);
+        }
+        LogicalPlan::Distinct(Distinct::All(input)) => {
+            collect_copy_filters(input, cte_name, body, inherited, out);
+        }
+        LogicalPlan::Sort(sort) if sort.fetch.is_none() => {
+            collect_copy_filters(&sort.input, cte_name, body, inherited, out);
+        }
+        // A filter above a window or a limit is not a filter on the rows
+        // below it.
         other => {
-            let child_crossed = crossed_multi_input || other.inputs().len() > 1;
-            let child_aliases: &[String] = if other.inputs().len() > 1 {
-                &[]
-            } else {
-                path_aliases
-            };
             for input in other.inputs() {
-                collect_copy_filters(
-                    input,
-                    cte_name,
-                    body,
-                    schema,
-                    child_aliases,
-                    inherited,
-                    child_crossed,
-                    out,
-                );
+                collect_copy_filters(input, cte_name, body, &[], out);
             }
         }
     }
 
-    for expr in plan.expressions() {
-        collect_expr_subquery_filters(&expr, cte_name, body, schema, out);
-    }
-}
-
-fn collect_expr_subquery_filters(
-    expr: &Expr,
-    cte_name: &str,
-    body: &LogicalPlan,
-    schema: &DFSchema,
-    out: &mut Vec<Option<Expr>>,
-) {
-    let _ = expr.apply(|node| {
-        match node {
-            Expr::ScalarSubquery(subquery) => {
-                collect_copy_filters(
-                    subquery.subquery.as_ref(),
-                    cte_name,
-                    body,
-                    schema,
-                    &[],
-                    &[],
-                    false,
-                    out,
-                );
-            }
-            Expr::InSubquery(in_subquery) => {
-                collect_copy_filters(
-                    in_subquery.subquery.subquery.as_ref(),
-                    cte_name,
-                    body,
-                    schema,
-                    &[],
-                    &[],
-                    false,
-                    out,
-                );
-            }
-            Expr::Exists(exists) => {
-                collect_copy_filters(
-                    exists.subquery.subquery.as_ref(),
-                    cte_name,
-                    body,
-                    schema,
-                    &[],
-                    &[],
-                    false,
-                    out,
-                );
-            }
-            _ => {}
-        }
+    let _ = plan.apply_subqueries(|subquery| {
+        collect_copy_filters(subquery, cte_name, body, &[], out);
         Ok(TreeNodeRecursion::Continue)
     });
 }
 
-/// A conjunct that filter pushdown would land on this CTE copy: every column
-/// is in the CTE schema, every qualifier is an alias of *this* copy since the
-/// last join, and the predicate names at most one such alias. Unqualified
-/// columns are local only on a single-child chain (not inherited across a
-/// join of several copies).
-fn is_local_predicate(
-    expr: &Expr,
-    schema: &DFSchema,
-    path_aliases: &[String],
-    crossed_multi_input: bool,
-) -> bool {
-    if expr_contains_subquery(expr) {
-        return false;
-    }
-    let mut columns = Vec::new();
-    collect_columns_from_expr(expr, &mut columns);
-    if columns.is_empty() {
-        return false;
-    }
-    let mut qualifiers: Vec<&str> = Vec::new();
-    for column in &columns {
-        if !schema_has_unqualified_field(schema, &column.name) {
-            return false;
-        }
-        match column.relation.as_ref() {
-            None => {
-                if crossed_multi_input {
-                    return false;
-                }
-            }
-            Some(relation) => {
-                let table = relation.table();
-                if !path_aliases.iter().any(|alias| alias.as_str() == table) {
-                    return false;
-                }
-                if !qualifiers.contains(&table) {
-                    qualifiers.push(table);
-                }
-            }
-        }
-    }
-    // `v1.cat = v1_lag.cat` names two copies on the lag path (the SQL alias
-    // wraps the CTE name). That is a join predicate, not a filter on one scan.
-    qualifiers.len() <= 1
+/// The index of exactly this column. `DFSchema::maybe_index_of_column` also
+/// takes a column of `hr.staff` for one of the alias `staff`.
+fn position(schema: &DFSchema, column: &Column) -> Option<usize> {
+    schema.iter().position(|(qualifier, field)| {
+        qualifier == column.relation.as_ref() && field.name() == &column.name
+    })
+}
+
+/// The conjuncts that give the same answer wherever their columns exist.
+fn movable_conjuncts(predicate: &Expr) -> Vec<Expr> {
+    split_conjunction_owned(predicate.clone())
+        .into_iter()
+        .filter(|expr| {
+            !expr_contains_subquery(expr) && !expr.contains_outer() && !expr.is_volatile()
+        })
+        .collect()
+}
+
+/// `conjuncts` in the columns of an input, without those that name a column
+/// `to_input` does not find there.
+fn in_columns_of_input(
+    conjuncts: &[Expr],
+    to_input: impl Fn(&Column) -> Option<Expr>,
+) -> Vec<Expr> {
+    conjuncts
+        .iter()
+        .filter_map(|expr| {
+            let mut found = true;
+            let mapped = expr.clone().transform(|node| {
+                let Expr::Column(column) = &node else {
+                    return Ok(Transformed::no(node));
+                };
+                let Some(expr) = to_input(column) else {
+                    found = false;
+                    return Ok(Transformed::no(node));
+                };
+                Ok(Transformed::yes(expr))
+            });
+            mapped.ok().filter(|_| found).map(|mapped| mapped.data)
+        })
+        .collect()
 }
 
 fn expr_contains_subquery(expr: &Expr) -> bool {
-    let mut found = false;
-    let _ = expr.apply(|node| {
-        if matches!(
+    expr.exists(|node| {
+        Ok(matches!(
             node,
-            Expr::ScalarSubquery(_) | Expr::InSubquery(_) | Expr::Exists(_)
-        ) {
-            found = true;
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    found
-}
-
-fn collect_columns_from_expr(expr: &Expr, columns: &mut Vec<Column>) {
-    let _ = expr.apply(|node| {
-        if let Expr::Column(column) = node {
-            columns.push(column.clone());
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-}
-
-fn schema_has_unqualified_field(schema: &DFSchema, name: &str) -> bool {
-    schema.iter().any(|(_, field)| field.name() == name)
-}
-
-fn strip_column_qualifiers(expr: Expr) -> Expr {
-    let Ok(transformed) = expr.clone().transform(|node| {
-        Ok(if let Expr::Column(column) = node {
-            Transformed::yes(Expr::Column(Column::new_unqualified(column.name)))
-        } else {
-            Transformed::no(node)
-        })
-    }) else {
-        return expr;
-    };
-    transformed.data
+            Expr::ScalarSubquery(_)
+                | Expr::InSubquery(_)
+                | Expr::Exists(_)
+                | Expr::SetComparison(_)
+        ))
+    })
+    .unwrap_or(true)
 }
 
 /// Shared buffer filled on first execution of a [`MaterializedCteExec`].
@@ -1445,6 +1375,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cte_in_exists_or_in_is_materialized_first() -> Result<()> {
+        let ctx = session_with_rule();
+        register_i64(&ctx, "a", "i", &[1, 1, 2, 3])?;
+        register_i64(&ctx, "b", "i", &[2, 2, 4])?;
+        for (predicate, rows) in [
+            (
+                "EXISTS (SELECT 1 FROM inner_cte WHERE inner_cte.i = outer_cte.i)",
+                1,
+            ),
+            (
+                "NOT EXISTS (SELECT 1 FROM inner_cte WHERE inner_cte.i = outer_cte.i)",
+                3,
+            ),
+            ("outer_cte.i IN (SELECT i FROM inner_cte)", 1),
+        ] {
+            // The choice does not depend on the order of the names.
+            for (outer, inner) in [("x", "y"), ("y", "x")] {
+                let predicate = predicate
+                    .replace("inner_cte", inner)
+                    .replace("outer_cte", outer);
+                let sql = format!(
+                    "WITH {outer} AS (SELECT i, count(*) AS n FROM a GROUP BY i), \
+                          {inner} AS (SELECT i, count(*) AS n FROM b GROUP BY i) \
+                     SELECT CAST(sum(n) AS BIGINT) AS n, \
+                            (SELECT max(i + n) FROM {outer}) AS o, \
+                            (SELECT max(i + n) FROM {inner}) AS i \
+                     FROM {outer} WHERE {predicate}"
+                );
+                let plan = optimized_plan(&ctx, &sql).await?;
+                assert_eq!(
+                    materialized_cte_names(&plan),
+                    [outer, inner],
+                    "{sql}:\n{plan}"
+                );
+                let batches = collect_sql(&ctx, &sql).await?;
+                for (column, value) in [rows, 4, 5].into_iter().enumerate() {
+                    assert_eq!(i64_col(&batches, column), [Some(value)], "{sql}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_of_equal_ctes_is_materialized() -> Result<()> {
+        let ctx = session_with_rule();
+        register_i64(&ctx, "a", "i", &[1, 1, 2, 3])?;
+        register_i64(&ctx, "b", "i", &[2, 2, 3])?;
+        // Repeated, because a choice in hash order is right half of the time.
+        for (first, second) in [("x", "y"), ("y", "x")].repeat(4) {
+            // One copy of each CTE needs `n` and the other does not, so the
+            // CTE that is left for the next pass stays inlined.
+            let sql = format!(
+                "WITH x AS (SELECT i, count(*) AS n FROM a GROUP BY i), \
+                      y AS (SELECT i, count(*) AS n FROM b GROUP BY i) \
+                 SELECT CAST(sum(f1.n * s1.n) AS BIGINT) AS n \
+                 FROM {first} f1 JOIN {first} f2 ON f1.i = f2.i \
+                 JOIN {second} s1 ON f1.i = s1.i JOIN {second} s2 ON s1.i = s2.i"
+            );
+            let plan = optimized_plan(&ctx, &sql).await?;
+            assert_eq!(materialized_cte_names(&plan), [first], "{sql}:\n{plan}");
+            assert_eq!(i64_col(&collect_sql(&ctx, &sql).await?, 0), [Some(3)]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn multi_ref_aggregate_cte_is_materialized() -> Result<()> {
         let ctx = ctx_with_table()?;
         let plan = unoptimized(
@@ -1503,6 +1500,26 @@ mod tests {
             1,
             "GROUP BY aggregate should run once:\n{}",
             rewritten.data
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explain_analyze_of_a_materialized_cte_runs() -> Result<()> {
+        let ctx = session_with_rule();
+        register_i64(&ctx, "t", "x", &[1, 1, 2])?;
+        let batches = collect_sql(
+            &ctx,
+            "EXPLAIN ANALYZE WITH expensive AS (SELECT x, count(*) AS n FROM t GROUP BY x) \
+             SELECT a.x, b.n FROM expensive a JOIN expensive b ON a.x = b.x",
+        )
+        .await?;
+        let plan = utf8_col(&batches, 1);
+        assert!(
+            plan.iter()
+                .flatten()
+                .any(|text| text.contains("MaterializedCteExec: name=expensive")),
+            "{plan:?}"
         );
         Ok(())
     }
@@ -1707,6 +1724,160 @@ mod tests {
         exec_ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![rows])?))?;
         let result = collect_sql(&exec_ctx, sql).await?;
         assert_eq!(i64_col(&result, 0), vec![Some(1)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn producer_keeps_the_rows_that_a_consumer_filter_cannot_drop() -> Result<()> {
+        // Both references are filtered, but not directly: dropping the rows in
+        // the producer changes what the operator below the filter returns.
+        let ctx = session_with_rule();
+        collect_sql(
+            &ctx,
+            "CREATE TABLE emp(id BIGINT, manager_id BIGINT, active BOOLEAN) AS VALUES \
+             (1, NULL, false), (2, 1, true), (3, NULL, true), (4, 3, true), (5, 3, false)",
+        )
+        .await?;
+        collect_sql(&ctx, "CREATE SCHEMA hr").await?;
+        collect_sql(&ctx, "CREATE TABLE hr.x AS SELECT * FROM emp").await?;
+        let expected = [
+            (
+                ", org AS (SELECT id FROM staff WHERE manager_id IS NULL UNION ALL \
+                 SELECT e.id FROM staff e JOIN org ON e.manager_id = org.id) \
+                 SELECT a.id FROM staff a JOIN staff b ON a.manager_id = b.manager_id \
+                 JOIN org ON a.id = org.id WHERE a.id = 5 AND b.id = 4",
+                vec![5],
+            ),
+            (
+                "SELECT hr.x.id FROM hr.x JOIN (SELECT id AS boss, active FROM staff) x \
+                 ON boss = hr.x.manager_id JOIN staff e ON e.id = hr.x.id \
+                 WHERE hr.x.active AND e.active",
+                vec![2, 4],
+            ),
+            (
+                "SELECT staff.id FROM staff JOIN (SELECT staff.id FROM staff) boss \
+                 ON staff.manager_id = boss.id WHERE staff.active",
+                vec![2, 4],
+            ),
+            (
+                "SELECT d.id FROM (SELECT d.id, m.manager_id FROM staff d \
+                 JOIN staff m ON d.manager_id = m.id WHERE m.active) d \
+                 WHERE d.manager_id IS NULL",
+                vec![4, 5],
+            ),
+            (
+                "SELECT e.id FROM staff e JOIN staff m ON e.manager_id = m.id \
+                 WHERE e.id > ANY (SELECT id + 1 FROM emp WHERE emp.id = e.manager_id) AND m.active",
+                vec![5],
+            ),
+            (
+                "SELECT e.id FROM staff e LEFT JOIN staff m ON e.manager_id = m.id \
+                 WHERE e.active AND m.id IS NULL",
+                vec![3],
+            ),
+            (
+                "SELECT e.id FROM staff m RIGHT JOIN staff e ON e.manager_id = m.id \
+                 WHERE e.active AND m.id IS NULL",
+                vec![3],
+            ),
+            (
+                "SELECT e.id FROM staff e LEFT JOIN staff m \
+                 ON e.manager_id = m.id AND e.active AND m.active",
+                vec![1, 2, 3, 4, 5],
+            ),
+            (
+                "SELECT l.id FROM (SELECT count(*) AS id FROM staff) l \
+                 CROSS JOIN (SELECT max(id) AS id FROM staff) r WHERE l.id > 4 AND r.id > 4",
+                vec![5],
+            ),
+            (
+                "SELECT l.id FROM (SELECT * FROM staff ORDER BY id LIMIT 3) l \
+                 JOIN (SELECT * FROM staff ORDER BY id LIMIT 3) r ON l.id = r.id \
+                 WHERE l.id > 2 AND r.id > 2",
+                vec![3],
+            ),
+            (
+                "SELECT l.id FROM (SELECT manager_id AS id FROM staff) l \
+                 JOIN (SELECT manager_id AS id FROM staff) r ON l.id = r.id \
+                 WHERE l.id = 1 AND r.id = 1",
+                vec![1],
+            ),
+            (
+                "SELECT t.id FROM emp t \
+                 WHERE EXISTS (SELECT 1 FROM staff WHERE staff.manager_id = t.id) \
+                   AND NOT EXISTS (SELECT 1 FROM staff WHERE staff.id = t.manager_id)",
+                vec![1, 3],
+            ),
+        ]
+        .map(|(query, ids)| (query, Ok(ids.into_iter().map(Some).collect::<Vec<_>>())));
+        let mut actual = Vec::new();
+        for (query, _) in &expected {
+            let sql = format!(
+                "WITH RECURSIVE staff AS (SELECT id, manager_id, active FROM emp) {query} ORDER BY 1"
+            );
+            let ids = materialized_sql(&ctx, &sql)
+                .await
+                .map(|batches| i64_col(&batches, 0))
+                .map_err(|error| error.to_string());
+            actual.push((*query, ids));
+        }
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn producer_gets_the_filters_that_reach_every_reference() -> Result<()> {
+        let ctx = session_with_rule();
+        collect_sql(
+            &ctx,
+            "CREATE TABLE emp(id BIGINT, manager_id BIGINT, active BOOLEAN) AS VALUES (1, 2, true)",
+        )
+        .await?;
+        for (query, filter) in [
+            (
+                "SELECT e.id FROM staff e JOIN staff m ON e.manager_id = m.id \
+                 WHERE e.id > 3 AND m.active",
+                "emp.id > Int64(3) OR emp.active",
+            ),
+            (
+                "SELECT l.boss FROM (SELECT id + 1 AS next, manager_id AS boss FROM staff) l \
+                 JOIN staff m ON l.boss = m.id WHERE l.boss > 3 AND m.active",
+                "emp.manager_id > Int64(3) OR emp.active",
+            ),
+            (
+                "SELECT e.id FROM staff e LEFT JOIN staff m \
+                 ON e.manager_id = m.id AND m.active WHERE e.id > 3",
+                "emp.id > Int64(3) OR emp.active",
+            ),
+            (
+                "SELECT l.boss FROM (SELECT manager_id AS boss, count(*) FROM staff GROUP BY 1) l \
+                 JOIN staff m ON l.boss = m.id WHERE l.boss > 3 AND m.active",
+                "emp.manager_id > Int64(3) OR emp.active",
+            ),
+            (
+                "SELECT l.id FROM (SELECT id, 'a' AS kind FROM staff) l \
+                 JOIN staff m ON l.id = m.id WHERE l.kind = 'b' AND l.id > 3 AND m.active",
+                "Utf8(\"a\") = Utf8(\"b\") AND emp.id > Int64(3) OR emp.active",
+            ),
+            (
+                "SELECT l.id FROM (SELECT DISTINCT * FROM staff) l \
+                 JOIN (SELECT * FROM staff ORDER BY id) r ON l.manager_id = r.id \
+                 WHERE l.id > 3 AND r.active",
+                "emp.id > Int64(3) OR emp.active",
+            ),
+            (
+                "SELECT e.id FROM staff e LEFT ANTI JOIN staff m \
+                 ON e.manager_id = m.id AND m.active WHERE e.id > 3",
+                "emp.id > Int64(3) OR emp.active",
+            ),
+        ] {
+            let sql = format!("WITH staff AS (SELECT id, manager_id, active FROM emp) {query}");
+            let rewritten = apply_rule(unoptimized(&ctx, &sql).await?)?.data;
+            let Some(LogicalPlan::Filter(producer)) = materialized_producer(&rewritten) else {
+                panic!("the producer has no filter: {rewritten}");
+            };
+            assert_eq!(producer.predicate.to_string(), filter, "{sql}");
+        }
         Ok(())
     }
 

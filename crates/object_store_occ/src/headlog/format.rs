@@ -91,7 +91,10 @@ impl HeadLogConfig {
             + field(varint_len(INCARNATION_BYTES) + INCARNATION_BYTES)
             + 3 * field(MAX_VARINT_BYTES) // commit, floor, lease
             + field(1 + 32) // floor_checkpoint: a BLAKE3 digest
-            + field(varint_len(super::NEWEST_PAYLOAD.len()) + super::NEWEST_PAYLOAD.len());
+            + super::KNOWN_FEATURES
+                .iter()
+                .map(|feature| field(varint_len(feature.len()) + feature.len()))
+                .sum::<usize>();
         // WindowRecord { encoded } inside the head's repeated field 5.
         let inner = 1 + varint_len(self.max_record_bytes) + self.max_record_bytes;
         let envelope = 1 + varint_len(inner) + (inner - self.max_record_bytes);
@@ -249,14 +252,13 @@ impl Head {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        // A feature changes what a reader must do, and this reader knows
-        // only `newest-payload`: a head that lists another is refused, not
-        // misread.
+        // A feature changes what a reader must do: a head that lists one
+        // this reader does not know is refused, not misread.
         if self.format != 1
             || self
                 .features
                 .iter()
-                .any(|feature| feature != super::NEWEST_PAYLOAD)
+                .any(|feature| !super::KNOWN_FEATURES.contains(&feature.as_str()))
         {
             return Err(Error::Invalid {
                 reason: "unsupported head format or features".into(),

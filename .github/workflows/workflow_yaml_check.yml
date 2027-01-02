@@ -23,6 +23,8 @@ on:
       - '.github/scripts/docker_pull.sh'
       - '.github/scripts/test_docker_pull.py'
       - '.github/scripts/mc_cp.sh'
+      - '.github/scripts/spiceio_get.sh'
+      - '.github/scripts/test_spiceio_get.py'
       - '.github/scripts/test_mc_cp.py'
       - '.github/scripts/cached_fetch.sh'
       - '.github/scripts/test_cached_fetch.py'
@@ -46,6 +48,7 @@ on:
       - '.github/scripts/check_ci_cache_pins.py'
       - '.github/scripts/test_check_ci_cache_pins.py'
       - '.github/ci-cache/**'
+      - '.github/store-policies/**'
       - 'rust-toolchain.toml'
       - 'test/tpc-bench/Makefile'
       - '.github/requirements/**'
@@ -61,6 +64,7 @@ on:
       - '.github/scripts/test_setup_spiced.py'
       - '.github/scripts/test_check_trusted_run.py'
       - '.github/scripts/test_testoperator_dispatch.py'
+      - 'tools/testoperator/dispatch/chbench/**'
       - '.github/scripts/test_setup_released_spiced.py'
       - '.github/scripts/test_trunk_builds.py'
       - '.github/release-digests.json'
@@ -96,6 +100,8 @@ on:
       - '.github/scripts/docker_pull.sh'
       - '.github/scripts/test_docker_pull.py'
       - '.github/scripts/mc_cp.sh'
+      - '.github/scripts/spiceio_get.sh'
+      - '.github/scripts/test_spiceio_get.py'
       - '.github/scripts/test_mc_cp.py'
       - '.github/scripts/cached_fetch.sh'
       - '.github/scripts/test_cached_fetch.py'
@@ -119,6 +125,7 @@ on:
       - '.github/scripts/check_ci_cache_pins.py'
       - '.github/scripts/test_check_ci_cache_pins.py'
       - '.github/ci-cache/**'
+      - '.github/store-policies/**'
       - 'rust-toolchain.toml'
       - 'test/tpc-bench/Makefile'
       - '.github/requirements/**'
@@ -134,6 +141,7 @@ on:
       - '.github/scripts/test_setup_spiced.py'
       - '.github/scripts/test_check_trusted_run.py'
       - '.github/scripts/test_testoperator_dispatch.py'
+      - 'tools/testoperator/dispatch/chbench/**'
       - '.github/scripts/test_setup_released_spiced.py'
       - '.github/scripts/test_trunk_builds.py'
       - '.github/release-digests.json'
@@ -190,6 +198,15 @@ jobs:
 
       - name: Install dependencies
         run: pip install pyyaml
+
+      - name: Install the pinned S3 client for the local SpiceIO test
+        id: s3-client
+        uses: $/.github/actions/install-aws-cli
+
+      - name: Exercise S3 downloads against a local HTTP server
+        env:
+          AWS_CLI: ${{ steps.s3-client.outputs.executable }}
+        run: python .github/scripts/test_spiceio_get.py -v
 
       - name: Run tests
         run: |

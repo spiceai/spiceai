@@ -38,7 +38,6 @@ limitations under the License.
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use arrow::array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray, StructArray};
 use arrow::buffer::OffsetBuffer;
@@ -59,6 +58,7 @@ use runtime::accelerated::refresh::Refresh;
 use runtime::accelerated::refresh_task::{RefreshTask, RefreshTaskBuilder};
 use runtime::federated::FederatedTable;
 use runtime::status::RuntimeStatus;
+use runtime_acceleration::write_lock::AcceleratorWriteLock;
 use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime as TokioRuntime};
 use tokio::sync::RwLock;
@@ -188,7 +188,7 @@ fn make_task(table: &Arc<CayenneTableProvider>, cap: Option<usize>) -> RefreshTa
         None,
         accelerator,
         Handle::current(),
-        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(AcceleratorWriteLock::new()),
     );
     let builder = match cap {
         Some(cap) => builder.with_cdc_param_overrides(Some(Arc::new(HashMap::from([(
@@ -206,7 +206,7 @@ async fn apply_stream(task: &RefreshTask, stream: ChangesStream) {
         stream,
         None,
         None,
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::watch::Sender::new(false)),
     )
     .await
     .expect("changes stream should apply");

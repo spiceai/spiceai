@@ -131,6 +131,7 @@ jobs:
         uses: $/.github/actions/build-tool
         with:
           package: testoperator
+          minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
 
   test:
     name: 'spicescript (${{ matrix.partition }})'
@@ -205,6 +206,7 @@ jobs:
         uses: $/.github/actions/build-tool
         with:
           package: testoperator
+          minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
 
       # Scripts pull images as they start, so the login has to last the whole job.
       - name: Login to DockerHub
@@ -239,6 +241,9 @@ jobs:
 
       - name: Install SQLite CLI and ADBC driver
         uses: $/.github/actions/setup-sqlite-adbc
+
+      - name: Install the Oracle client
+        uses: $/.github/actions/setup-oracle-odpi
 
       - name: Authenticate the Hugging Face cache
         uses: $/.github/actions/hf-cache-auth

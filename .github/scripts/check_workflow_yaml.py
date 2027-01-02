@@ -71,6 +71,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import shlex
 import sys
@@ -262,6 +263,7 @@ STORE_DOWNLOAD = re.compile(
     r"(?:\bmc\s+cp|mc_cp\.sh)\s+(?:-\S+\s+)*[\"']?spice-minio/(?:build|artifacts)/"
     r"|ARCHIVE_S3_URI|TEST_BINARY_OBJECT_KEY"
 )
+SPICEIO_DOWNLOAD = "$/.github/actions/download-spiceio"
 VERIFY_ACTION = "$/.github/actions/verify-attestation"
 SETUP_SPICED = "$/.github/actions/setup-spiced"
 WRITE_GATE = re.compile(r"steps\.ci-role\.outputs\.full\s*==\s*'true'|env\.CI_CACHE_READ_ONLY\s*!=\s*'true'")
@@ -359,11 +361,24 @@ def check_ci_role_jobs(document: dict) -> list[str]:
             label = step.get("name") or f"step {position}"
             if _names_a_store_key(step):
                 downloaded_if = _conjuncts(step.get("if", "")) or []
-                if _step_after_downloads(steps, position).get("uses") != VERIFY_ACTION:
+                verify = _step_after_downloads(steps, position)
+                if verify.get("uses") != VERIFY_ACTION:
                     problems.append(
                         f"job `{name}` step `{label}` downloads from the CI object store, and the next step "
                         f"does not verify it with `{VERIFY_ACTION}`, so a full-role job would run a file "
                         "the store took from off trunk"
+                    )
+                elif _is_spiceio_download(step) and (
+                    not _verifies_spiceio_destination(step, verify)
+                    or _runs_after_failed_verification(steps, verify)
+                    or verify.get("continue-on-error") not in (None, False)
+                    or _verification_can_be_skipped(
+                        verify, ("steps.ci-role.outputs.full == 'true'", REF_IS_TRUNK), downloaded_if, set()
+                    )
+                ):
+                    problems.append(
+                        f"job `{name}` step `{label}` must verify the SpiceIO destination and stop on failure "
+                        "whenever the job has the full roles"
                     )
             if step.get("uses") == SETUP_SPICED and str((step.get("with") or {}).get("verify", "")).strip() != (
                 "${{ steps.ci-role.outputs.full }}"
@@ -417,9 +432,51 @@ def _script(step: dict) -> str:
     return LINE_CONTINUATION.sub("", str(step.get("run", "")))
 
 
+def _is_spiceio_download(step: dict) -> bool:
+    return posixpath.normpath(_local_action(step.get("uses"))) == SPICEIO_DOWNLOAD
+
+
+def _verifies_spiceio_destination(step: dict, verify: dict) -> bool:
+    inputs = step.get("with")
+    verification = verify.get("with")
+    return bool(
+        isinstance(inputs, dict) and isinstance(verification, dict)
+        and isinstance(inputs.get("destination"), str) and inputs["destination"]
+        and "${{" not in inputs["destination"] and inputs["destination"] == verification.get("file")
+    )
+
+
+def _runs_after_failed_verification(steps: list[dict], verify: dict) -> bool:
+    """A status function can let another test run after the verifier failed.
+
+    A later step with the default success condition can establish readiness for
+    independent tests. Only the proxy teardown may run unconditionally.
+    A command can refer to a download indirectly, including through an action.
+    """
+    after = next(i for i, step in enumerate(steps) if step is verify) + 1
+    ready = [verify["id"]] if verify.get("id") else []
+    for step in steps[after:]:
+        condition = step.get("if", "")
+        if not STATUS_FUNCTION.search(STRING_LITERAL.sub("''", str(condition))) or _requires(condition, "success()"):
+            if step.get("id"):
+                ready.append(step["id"])
+            continue
+        if (
+            step.keys() <= {"name", "if", "run", "shell"}
+            and step.get("shell") == "/bin/bash --noprofile --norc -p -e {0}"
+            and _script(step).strip() == "kill ${{ steps.setup-spiceio.outputs.pid }} || true"
+        ):
+            continue
+        if not any(_requires(condition, f"steps.{name}.outcome == 'success'") for name in ready):
+            return True
+    return False
+
+
 def _names_a_store_key(step: dict) -> bool:
     """Whether a step's script names one of the store's keys, read with continued lines joined or
     as written: a backslash at the end of a comment, or in another shell, continues nothing."""
+    if _is_spiceio_download(step):
+        return True
     return bool(STORE_DOWNLOAD.search(_script(step)) or STORE_DOWNLOAD.search(str(step.get("run", ""))))
 OFF_TRUNK = re.compile(r"github\.ref\s*!=\s*'refs/heads/trunk'")
 
@@ -506,7 +563,7 @@ STATUS_FUNCTION = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(", re.
 
 def _local_action(uses: object) -> str:
     """A step's `uses` in the `$/` spelling when it names an action of this repository another way."""
-    return re.sub(r"^(?:\./|spiceai/spiceai/)", "$/", str(uses or "")).split("@", 1)[0]
+    return re.sub(r"^(?:\./|(?i:spiceai/spiceai/))", "$/", str(uses or "")).split("@", 1)[0]
 
 
 def _step_after_downloads(steps: list[dict], position: int) -> dict:
@@ -596,7 +653,6 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                     "verifying it, or builds it with the shared compiler cache, so keep the step off trunk with "
                     f"`{REF_IS_NOT_TRUNK}` in its `if:`, or take the tool in a job whose token cannot write the repository"
                 )
-            script = _script(step)
             if not _names_a_store_key(step) or off_trunk:
                 continue
             verify = _step_after_downloads(steps, position)
@@ -609,7 +665,8 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                 )
                 continue
             verifies = f"job `{name}` step `{verify.get('name') or 'after ' + label}` verifies a store download"
-            produced_by = {str(step["id"])} if step.get("id") else set()
+            # download-spiceio declares no outputs that could guard verification.
+            produced_by = {str(step["id"])} if step.get("id") and not _is_spiceio_download(step) else set()
             if _verification_can_be_skipped(verify, (REF_IS_TRUNK,), _conjuncts(step.get("if", "")) or [], produced_by):
                 problems.append(
                     f"{verifies} only `if: {verify.get('if')}`; gate it on `{REF_IS_TRUNK}` first, then only on "
@@ -617,13 +674,21 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                     "earlier step can change"
                 )
             file = str((verify.get("with") or {}).get("file") or "").strip()
-            if not file or not re.search(rf"""(?:^|(?<=[\s"'=;|&<>(])){re.escape(file)}(?=[\s"';|&<>)]|$)""", script):
+            if _is_spiceio_download(step):
+                matches = _verifies_spiceio_destination(step, verify)
+            else:
+                matches = re.search(rf"""(?:^|(?<=[\s"'=;|&<>(])){re.escape(file)}(?=[\s"';|&<>)]|$)""", _script(step))
+            if not file or not matches:
                 problems.append(
                     f"{verifies}, but its `file:` (`{file}`) is not a file that step `{label}` names, spelled as "
                     "that step spells it, so what the store download wrote would run unverified"
                 )
             if verify.get("continue-on-error") not in (None, False):
                 problems.append(f"{verifies} with `continue-on-error`, so the job goes on when the verification fails")
+            if _is_spiceio_download(step):
+                if _runs_after_failed_verification(steps, verify):
+                    problems.append(f"{verifies}, but a subsequent step can run after failed verification")
+                continue
             after = next(index for index, other in enumerate(steps) if other is verify) + 1
             verified = f"steps.{verify.get('id')}.outcome == 'success'"
             for later in steps[after:]:
@@ -858,6 +923,21 @@ NAS_READ_ONLY_POLICY_JSON = (
     "pch_sf*\",\"arn:aws:s3:::benchmarks/tpcds_sf*\",\"arn:aws:s3:::benchmarks/clickbench/*\"]}]}"
 )
 READ_ONLY_POLICIES = {READ_ONLY_POLICY: READ_ONLY_POLICY_JSON, NAS_READ_ONLY_POLICY: NAS_READ_ONLY_POLICY_JSON}
+# A Linux build job off trunk gives its compiler cache server credentials for the compiler cache's
+# keys of runs off trunk and nothing else, so not trunk's: the build beside that server runs every
+# dependency's build script.
+COMPILER_CACHE_POLICY = "compiler-cache"
+COMPILER_CACHE_POLICY_JSON = (
+    '{"Version":"2012-10-17","Statement":[{"Sid":"CompilerCacheBucket","Effect":"Allow",'
+    '"Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::sccache"]},'
+    '{"Sid":"CompilerCacheReadWrite","Effect":"Allow","Action":["s3:GetObject","s3:PutObject",'
+    '"s3:AbortMultipartUpload","s3:ListMultipartUploadParts"],"Resource":["arn:aws:s3:::sccache/untrusted/*"]}]}'
+)
+# Each pinned policy, and what to keep in step with it.
+SESSION_POLICIES = {
+    **{name: (text, "the store side keeps the same policy, so change both together") for name, text in READ_ONLY_POLICIES.items()},
+    COMPILER_CACHE_POLICY: (COMPILER_CACHE_POLICY_JSON, "it reaches `sccache/untrusted/` alone, so change it here with its reason"),
+}
 STORE_CREDENTIAL_OUTPUTS = ("access-key-id", "secret-access-key", "session-token")
 APP_STORE_CREDENTIALS = {"S3_KEY": "access-key-id", "S3_SECRET": "secret-access-key", "S3_SESSION_TOKEN": "session-token"}
 STEP_OUTPUT = re.compile(r"\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}")
@@ -897,10 +977,10 @@ def check_app_store_credentials(jobs: dict) -> list[str]:
 
 
 def check_store_policies(github_dir: Path) -> list[str]:
-    """Report a read-only session policy file whose content is not the one the store side expects,
-    or that is missing while a workflow names it."""
+    """Report a pinned session policy file whose content is not the pinned one, or that is missing
+    while a workflow names it."""
     problems = []
-    for name, expected in READ_ONLY_POLICIES.items():
+    for name, (expected, keep) in SESSION_POLICIES.items():
         path = github_dir / "store-policies" / f"{name}.json"
         if not path.is_file():
             named = any(
@@ -910,10 +990,7 @@ def check_store_policies(github_dir: Path) -> list[str]:
             if named:
                 problems.append(f"{path}: missing, and a workflow names it as a session policy")
         elif path.read_bytes() != expected.encode() + b"\n":
-            problems.append(
-                f"{path}: is not the {name} session policy, compact on one line; the store side keeps "
-                "the same policy, so change both together"
-            )
+            problems.append(f"{path}: is not the {name} session policy, compact on one line; {keep}")
     return problems
 
 

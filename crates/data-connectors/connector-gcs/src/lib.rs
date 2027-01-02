@@ -185,8 +185,9 @@ impl std::fmt::Display for GoogleCloudStorage {
 
 impl ListingTableConnector for GoogleCloudStorage {
     fn object_versioning_type(&self) -> Option<ObjectVersionType> {
-        // GCS uses generation numbers for versioning, not directly supported yet
-        None
+        // Not `Version`: without Object Versioning, a replaced generation answers 404, which a
+        // refresh does not retry. A mismatched `ETag` answers 412, which it does.
+        Some(ObjectVersionType::ETag)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -234,6 +235,11 @@ impl ListingTableConnector for GoogleCloudStorage {
             ],
         );
         gcs_url.set_fragment(Some(&params));
+        data_connector_api::listing::scope_dataset_store_url(
+            &mut gcs_url,
+            dataset,
+            &self.to_string(),
+        )?;
         Ok(gcs_url)
     }
 

@@ -588,6 +588,57 @@ class CheckCiRoleJobsTest(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("step `Download` downloads from the CI object store", problems[0])
 
+    def test_full_roles_verify_the_spiceio_destination_without_a_nonexistent_output_gate(self):
+        steps = CHOOSE + ASSUME.format(role=CHOSEN) + (
+            "      - uses: $/.github/actions/download-spiceio\n"
+            "        id: download\n"
+            "        with:\n          destination: ./x.tar.zst\n"
+        )
+        verify = (
+            "      - uses: $/.github/actions/verify-attestation\n"
+            "        if: steps.ci-role.outputs.full == 'true'\n"
+            "        with:\n          file: ./x.tar.zst\n"
+        )
+        self.assertEqual(self.problems(steps + verify), [])
+        mutable = (steps + verify).replace("./x.tar.zst", "${{ env.TARGET }}")
+        self.assertEqual(len(self.problems(mutable)), 1)
+        for invalid in (
+            verify.replace("./x.tar.zst", "./other.tar.zst"),
+            verify.replace("'true'", "'true' && steps.download.outputs.path != ''"),
+            verify + "        continue-on-error: true\n",
+            verify + "      - if: always()\n        run: tar -xf ./x.tar.zst\n",
+        ):
+            with self.subTest(verify=invalid):
+                self.assertEqual(len(self.problems(steps + invalid)), 1)
+
+    def test_full_roles_require_success_for_independent_steps_after_a_spiceio_download(self):
+        steps = CHOOSE + ASSUME.format(role=CHOSEN) + (
+            "      - uses: $/.github/actions/download-spiceio\n"
+            "        with:\n          destination: ./x.tar.zst\n"
+            "      - uses: $/.github/actions/verify-attestation\n"
+            "        id: verify\n"
+            "        with:\n          file: ./x.tar.zst\n"
+            "      - id: ready\n        run: test -s ./x.tar.zst\n"
+        )
+        for condition in ("!cancelled() && steps.verify.outcome == 'success'",
+                          "!cancelled() && steps.ready.outcome == 'success'", "success() && always()"):
+            consumer = "      - if: ${{ " + condition + " }}\n        run: tar -xf x.tar.zst\n"
+            self.assertEqual(self.problems(steps + consumer), [], condition)
+        cleanup = "      - if: always()\n        run: kill ${{ steps.setup-spiceio.outputs.pid }} || true\n"
+        self.assertEqual(len(self.problems(steps + cleanup)), 1)
+        explicit = cleanup.replace("        run:", "        shell: /bin/bash --noprofile --norc -p -e {0}\n        run:")
+        self.assertEqual(self.problems(steps + explicit), [])
+        for consumer in (
+            "if: always()\n        run: tar -xf x.tar.zst",
+            "if: always()\n        shell: bash ./x {0}\n        run: kill ${{ steps.setup-spiceio.outputs.pid }} || true",
+            "if: always()\n        run: ./indirect-consumer",
+            "if: always()\n        uses: ./consume\n        with:\n          file: ./x.tar.zst",
+            "if: steps.ready.outcome == 'success' || always()\n        run: tar -xf ./x.tar.zst",
+            "if: always() && steps.ci-role.outcome == 'success'\n        run: tar -xf ./x.tar.zst",
+        ):
+            with self.subTest(consumer=consumer):
+                self.assertEqual(len(self.problems(steps + "      - " + consumer + "\n")), 1)
+
     def test_spiced_and_verify_steps_follow_the_role_steps_output(self):
         steps = CHOOSE + ASSUME.format(role=CHOSEN)
         spiced = f"      - name: Setup spiced\n        uses: {check_workflow_yaml.SETUP_SPICED}\n"
@@ -1008,6 +1059,31 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 self.assertNotEqual(kept, self.DOC)
                 self.assertEqual(len(self.problems(text=kept)), expected)
 
+    def test_the_spiceio_action_requires_the_same_verification_as_a_store_copy(self):
+        for uses in ("$/.github/actions/download-spiceio", "./.github/actions/download-spiceio",
+                     "./.github/actions/download-spiceio/",
+                     "SpiceAI/SpiceAI/.github/actions/download-spiceio@trunk",
+                     "spiceai/spiceai/.github/actions/download-spiceio@trunk"):
+            with self.subTest(uses=uses):
+                action = (
+                    f"uses: {uses}\n"
+                    "        with:\n"
+                    "          endpoint: http://127.0.0.1:8333\n"
+                    "          source: s3://build/test_binaries/x.tar.zst\n"
+                    "          destination: ./x.tar.zst"
+                )
+                text = re.sub(r"run: bash .github/scripts/mc_cp[^\n]*", action, self.DOC)
+                self.assertIn(action, text)
+                self.assertEqual(len(self.problems(text=text)), 1)
+                self.assertEqual(self.problems(text=text, verify=self.verify()), [])
+                gate = "github.ref == 'refs/heads/trunk' && steps.download.outputs.path != ''"
+                self.assertEqual(len(self.problems(text=text, download_if="        id: download\n",
+                                                   verify=self.verify(gate))), 1)
+                consumer = "      - if: always()\n        uses: ./consume\n"
+                self.assertEqual(len(self.problems(text=text + consumer, verify=self.verify())), 1)
+                wrong = text.replace("destination: ./x.tar.zst", "destination: ./other.tar.zst")
+                self.assertEqual(len(self.problems(text=wrong, verify=self.verify())), 1)
+
     def test_a_step_that_names_a_store_key_counts_as_a_download(self):
         download = 'bash .github/scripts/mc_cp.sh "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst" ./x.tar.zst'
         self.assertIn(download, self.DOC)
@@ -1298,8 +1374,34 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 )
                 for step in from_elsewhere:
                     self.assertTrue(check_workflow_yaml._requires(step.get("if", ""), not_full), (name, step.get("name"), step.get("if")))
-        for name in ("build-tool", "setup-spicescript"):
-            self.assertNotIn("setup-sccache", (root / "actions" / name / "action.yml").read_text(), name)
+        # build-tool compiles through the compiler cache only without the full roles and off trunk, with
+        # credentials of its own for that cache alone.
+        steps = yaml.safe_load((root / "actions" / "build-tool" / "action.yml").read_text())["runs"]["steps"]
+        [cache] = [
+            step for step in steps
+            if check_workflow_yaml._local_action(step.get("uses")) in check_workflow_yaml.SHARED_BUILD_CACHES
+        ]
+        [exchange] = [step for step in steps if step.get("uses") == "$/.github/actions/rustfs-credentials"]
+        for required in (not_full, "github.ref != 'refs/heads/trunk'", "env.SCCACHE_SETUP != 'true'"):
+            self.assertTrue(check_workflow_yaml._requires(exchange["if"], required), (required, exchange["if"]))
+        self.assertIs(exchange["continue-on-error"], True)
+        self.assertEqual(exchange["with"], {
+            "endpoint": "${{ inputs.minio_endpoint }}", "session-policy": "compiler-cache", "export-env": "false",
+        })
+        self.assertLess(steps.index(exchange), steps.index(cache))
+        # Nor does the build see the OIDC request variables or the credentials setup-minio exports.
+        [build] = [step for step in steps if step.get("name") == "Build"]
+        self.assertIn("unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL\n", build["run"])
+        self.assertIn("\nenv -u MC_HOST_spice-minio cargo build --locked ", build["run"])
+        self.assertIn("MC_HOST_spice-minio", (root / "actions" / "setup-minio" / "action.yml").read_text())
+        self.assertEqual(cache["if"], "steps.compiler-cache.outputs.session-token != ''")
+        self.assertEqual(cache["with"], {
+            "minio_endpoint": "${{ inputs.minio_endpoint }}",
+            "minio_access_key": "${{ steps.compiler-cache.outputs.access-key-id }}",
+            "minio_secret_key": "${{ steps.compiler-cache.outputs.secret-access-key }}",
+            "minio_session_token": "${{ steps.compiler-cache.outputs.session-token }}",
+        })
+        self.assertNotIn("setup-sccache", (root / "actions" / "setup-spicescript" / "action.yml").read_text())
         # testoperator_run_schema_aws.yml's job has the full roles and a write token on trunk. The rule
         # leaves it alone on that ground alone: without it, its two tool builds are what it reports.
         document = yaml.safe_load((root / "workflows" / "testoperator_run_schema_aws.yml").read_text())
@@ -1516,6 +1618,37 @@ class CheckAppStoreCredentialsTest(unittest.TestCase):
             nas.write_text(check_workflow_yaml.NAS_READ_ONLY_POLICY_JSON.replace('"s3:GetObject"', '"s3:PutObject"') + "\n")
             self.assertIn("is not the nas-bench-read-only session policy",
                           check_workflow_yaml.check_store_policies(github_dir)[-1])
+
+    def test_the_compiler_cache_policy_reaches_the_compiler_cache_alone(self):
+        import json as _json
+
+        policy = _json.loads(check_workflow_yaml.COMPILER_CACHE_POLICY_JSON)
+        # Objects under `untrusted/` alone: not trunk's shared keys, and no other bucket.
+        objects = {"s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"}
+        for statement in policy["Statement"]:
+            self.assertEqual(statement["Effect"], "Allow")
+            if set(statement["Action"]) & objects:
+                self.assertLessEqual(set(statement["Action"]), objects)
+                self.assertEqual(statement["Resource"], ["arn:aws:s3:::sccache/untrusted/*"])
+            else:
+                self.assertEqual(set(statement["Action"]), {"s3:GetBucketLocation", "s3:ListBucket"})
+                self.assertEqual(statement["Resource"], ["arn:aws:s3:::sccache"])
+        actions = {a for s in policy["Statement"] for a in s["Action"]}
+        self.assertLessEqual({"s3:GetObject", "s3:PutObject"}, actions)
+        with tempfile.TemporaryDirectory() as tmp:
+            github_dir = Path(tmp)
+            (github_dir / "workflows").mkdir()
+            (github_dir / "workflows" / "build.yml").write_text(
+                "on: push\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                "      - uses: $/.github/actions/rustfs-credentials\n        with:\n          session-policy: compiler-cache\n")
+            self.assertIn("compiler-cache.json: missing, and a workflow names it",
+                          check_workflow_yaml.check_store_policies(github_dir)[0])
+            (github_dir / "store-policies").mkdir()
+            policy_file = github_dir / "store-policies" / "compiler-cache.json"
+            policy_file.write_text(check_workflow_yaml.COMPILER_CACHE_POLICY_JSON + "\n")
+            self.assertEqual(check_workflow_yaml.check_store_policies(github_dir), [])
+            policy_file.write_text(check_workflow_yaml.COMPILER_CACHE_POLICY_JSON.replace("sccache/untrusted/*", "sccache/*") + "\n")
+            self.assertIn("is not the compiler-cache session policy", check_workflow_yaml.check_store_policies(github_dir)[0])
 
     def test_the_nas_policy_only_reads(self):
         import json as _json
@@ -2926,26 +3059,103 @@ class RepositoryTest(unittest.TestCase):
             obj.parent.mkdir(parents=True)
             obj.write_bytes(gzip.compress(data))
 
+            # Emulate the S3 endpoint in a local tree. Only an unsigned copy
+            # from the exact run key can deliver the bytes to the digest check.
+            aws = root / "aws"
+            aws.write_text("""#!/bin/bash
+set -eu
+[[ "$AWS_RETRY_MODE" == standard && "$AWS_MAX_ATTEMPTS" == 4 ]] || exit 1
+[[ -z "${AWS_PROFILE:-}${AWS_ACCESS_KEY_ID:-}${AWS_SECRET_ACCESS_KEY:-}${AWS_SESSION_TOKEN:-}" ]] || exit 1
+[[ "$AWS_CONFIG_FILE" == /dev/null && "$AWS_SHARED_CREDENTIALS_FILE" == /dev/null ]] || exit 1
+[[ "$1" == s3 && "$2" == cp && "$3" == "s3://$EXPECTED_KEY" ]] || exit 1
+[[ "$5" == --endpoint-url && "$6" == "$ENDPOINT" && "$7" == --no-sign-request ]] || exit 1
+cp "$EXPECTED_KEY" "$4"
+""")
+            aws.chmod(0o700)
+
             def fetch(**overrides):
                 env = dict(os.environ, RUNNER_OS="macOS", GITHUB_EVENT_NAME="merge_group", GITHUB_RUN_ID="123",
-                           CI_STORE_PREFIX=prefix, ENDPOINT=root.as_uri(), GITHUB_ACTION_PATH=str(transfer.parent),
+                           CI_STORE_PREFIX=prefix, ENDPOINT="http://127.0.0.1:8333", GITHUB_ACTION_PATH=str(transfer.parent),
+                           AWS_CLI=str(aws), EXPECTED_KEY=str(obj.relative_to(root)),
+                           AWS_PROFILE="other", AWS_ACCESS_KEY_ID="other", AWS_SECRET_ACCESS_KEY="other",
+                           AWS_SESSION_TOKEN="other",
                            RUNNER_TEMP=tmp, BINARIES="spiced", OPERATION="get", SPICED_SHA=digest)
                 return subprocess.run(["/bin/bash", str(transfer)], cwd=root, env={**env, **overrides},
                                       text=True, capture_output=True, timeout=15)
 
             for override in ({"GITHUB_EVENT_NAME": "push"}, {"CI_STORE_PREFIX": ""},
-                             {"OPERATION": "unknown"}, {"ENDPOINT": ""}, {"SPICED_SHA": ""}):
+                             {"OPERATION": "unknown"}, {"ENDPOINT": ""}, {"SPICED_SHA": ""},
+                             {"ENDPOINT": "http://127.0.0.1:8333@remote"}):
                 result = fetch(**override)
                 self.assertNotEqual(result.returncode, 0, override)
                 self.assertIn("::error::", result.stdout)
                 self.assertFalse((root / "build/spiced").exists())
             result = fetch()
             self.assertEqual((result.returncode, (root / "build/spiced").read_bytes()), (0, data))
+            result = fetch(AWS_CLI="/usr/bin/false")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual((root / "build/spiced").read_bytes(), data)
             obj.write_bytes(gzip.compress(b"replacement"))
             result = fetch()
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("SHA-256 mismatch for spiced", result.stdout)
             self.assertEqual((root / "build/spiced").read_bytes(), data)
+
+    def test_the_merge_queue_reaper_starts_with_every_merge_group(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        reaper = yaml.safe_load((workflows / "merge_queue_reaper.yml").read_text())
+        # Exactly this: a `branches` filter would match the merge group's own branch.
+        started_by = reaper[True]["workflow_run"]
+        self.assertEqual(started_by, {"workflows": ["Workflow Environment Check"], "types": ["requested"]})
+        # And a schedule, for what no new batch announces.
+        self.assertEqual(reaper[True]["schedule"], [{"cron": "7,17,27,37,47,57 * * * *"}])
+        # The workflow it names starts for every merge group of trunk and of the release branches,
+        # whatever the group changes.
+        [watched] = [w for w in (yaml.safe_load(f.read_text()) for f in sorted(workflows.glob("*.yml")))
+                     if w.get("name") == started_by["workflows"][0]]
+        merge_group = watched[True]["merge_group"] or {}
+        self.assertEqual(set(merge_group) - {"branches", "types"}, set(), merge_group)
+        bases = {"trunk", "release-*", "release/*"}
+        self.assertEqual(bases - set(merge_group.get("branches", bases)), set())
+        self.assertEqual(merge_group.get("types", ["checks_requested"]), ["checks_requested"])
+        for job in watched["jobs"].values():
+            self.assertNotIn("merge_group", str(job.get("if", "")), job.get("name"))
+        # Only a merge group's run starts a pass, passes share one group, and nothing cancels one.
+        reap = reaper["jobs"]["reap"]
+        self.assertEqual(
+            " ".join(reap["if"].split()),
+            "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || "
+            "(github.event_name == 'workflow_run' && github.event.workflow_run.event == 'merge_group')",
+        )
+        self.assertEqual(reaper["concurrency"], {
+            "group": "${{ github.workflow }}-${{ (github.event_name == 'schedule' "
+                     "|| (github.event_name == 'workflow_dispatch' && !inputs.dry_run) "
+                     "|| github.event.workflow_run.event == 'merge_group') && 'pass' "
+                     "|| format('{0}-{1}', github.event_name, github.ref_name) }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request' || github.event_name == 'push' }}",
+        })
+        self.assertEqual(reap["permissions"], {"actions": "write", "contents": "read", "pull-requests": "read"})
+        self.assertEqual(reap["environment"], "secret-free")
+        [step] = [step for step in reap["steps"] if "run" in step]
+        self.assertEqual(
+            step["run"].strip(), "python .github/scripts/reap_superseded_merge_queue_runs.py --wait ${DRY_RUN}"
+        )
+        self.assertEqual(step["env"]["DRY_RUN"], "${{ inputs.dry_run && '--dry-run' || '' }}")
+
+    # Any command of a tool that can compile, whichever one it is.
+    BUILD_COMMAND = re.compile(r"(?:^|[\s;&|(`'\"/])(?:cargo|make|rustc|\$[({]?MAKE[)}]?)(?:[\s;&|)`'\"]|$)")
+
+    def build_lines(self, step):
+        lines = [re.sub(r'\becho\s+"[^"$`]*"', "", line).strip() for line in str(step.get("run", "")).splitlines()]
+        return [i for i, line in enumerate(lines) if not line.startswith("#") and self.BUILD_COMMAND.search(line)]
+
+    def test_build_lines_sees_every_way_to_start_a_compile(self):
+        for line in ("cargo build", "cargo +stable test --no-run", "  env A=1 cargo rustc -p spice", "cargo \\", "make", "make -C . install",
+                     "$(MAKE) install", "$MAKE install", "${MAKE} install", 'echo "x"; cargo check', 'echo "$(cargo build)"',
+                     'echo "$(make)"', 'echo "`make`"', "cd x&&make&&cd ..", '"$HOME/.cargo/bin/cargo" build', "rustc x.rs"):
+            self.assertEqual(self.build_lines({"run": "set -e\n" + line}), [1], line)
+        for line in ("# cargo build", 'echo "run cargo build yourself"', 'cp "$HOME/.cargo/config" x', "makedir x", "cmake-version", "ls target"):
+            self.assertEqual(self.build_lines({"run": line}), [], line)
 
     def test_merge_queue_binary_handoffs(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
@@ -2961,17 +3171,73 @@ class RepositoryTest(unittest.TestCase):
         def transfers(job):
             return [s for s in job["steps"] if s.get("uses") == "$/.github/actions/queue-binaries"]
 
+        unset = "unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL"
+
+        def unset_before(step):
+            lines = [line.strip() for line in step["run"].splitlines()]
+            self.assertIn(unset, lines, step["name"])
+            self.assertLess(lines.index(unset), self.build_lines(step)[0], step["name"])
+
         for build in ("linux", "linux_cli"):
-            self.assertNotIn("id-token", jobs["build_" + build].get("permissions", {}))
+            push = jobs["build_" + build]
+            self.assertNotIn("id-token", push.get("permissions", {}))
+            self.assertTrue(check_workflow_yaml._requires(push["if"], "github.event_name != 'merge_group'"), push["if"])
             queue = jobs["queue_" + build]
             self.assertEqual(queue["permissions"], {"contents": "read", "id-token": "write"})
-            self.assertIn("github.event_name == 'merge_group'", queue["if"])
+            self.assertEqual(queue["environment"], "secret-free")
+            self.assertTrue(check_workflow_yaml._requires(queue["if"], "github.event_name == 'merge_group'"), queue["if"])
             self.assertEqual(queue["needs"], "check_changes")
             self.assertIn("queue_" + build, jobs["e2e-gate"]["needs"])
-            self.assertEqual(queue["steps"], jobs["build_" + build]["steps"])
+            self.assertEqual(queue["steps"], push["steps"])
             [publish] = transfers(queue)
             self.assertEqual(publish["with"]["operation"], "put")
-            self.assertIn("github.event_name == 'merge_group'", publish["if"])
+            self.assertTrue(check_workflow_yaml._requires(publish["if"], "github.event_name == 'merge_group'"), publish["if"])
+            # The queue copy compiles through the compiler cache, and runs every dependency's build
+            # script: its store credentials reach the compiler cache alone, go to no step, and a
+            # store that does not answer costs the cache and not the merge group. The push copy has
+            # the same steps and no token, and each of these steps requires a merge group.
+            steps = queue["steps"]
+            [exchange] = [s for s in steps if s.get("uses") == "$/.github/actions/rustfs-credentials"]
+            self.assertEqual(exchange["id"], "compiler-cache")
+            self.assertEqual(exchange["if"], "github.event_name == 'merge_group' && vars.TEST_MINIO_ENDPOINT != ''")
+            self.assertIs(exchange["continue-on-error"], True)
+            self.assertEqual(exchange["with"], {
+                "endpoint": "${{ vars.TEST_MINIO_ENDPOINT }}", "duration-seconds": "15600",
+                "session-policy": "compiler-cache", "export-env": "false",
+            })
+            self.assertGreaterEqual(int(exchange["with"]["duration-seconds"]), queue["timeout-minutes"] * 60)
+            # Room for a compile without the cache, cut by the step before the job's own bound.
+            [compile_step] = [s for s in steps if s.get("id") == "build"]
+            self.assertEqual(
+                (compile_step["timeout-minutes"], queue["timeout-minutes"], push["timeout-minutes"]), (210, 260, 260)
+            )
+            [cache] = [s for s in steps if s.get("uses") == "$/.github/actions/setup-sccache"]
+            self.assertEqual(cache["if"], "github.event_name == 'merge_group' && steps.compiler-cache.outcome == 'success'")
+            self.assertEqual(cache["with"], {
+                "minio_endpoint": "${{ vars.TEST_MINIO_ENDPOINT }}",
+                "minio_access_key": "${{ steps.compiler-cache.outputs.access-key-id }}",
+                "minio_secret_key": "${{ steps.compiler-cache.outputs.secret-access-key }}",
+                "minio_session_token": "${{ steps.compiler-cache.outputs.session-token }}",
+            })
+            self.assertLess(steps.index(exchange), steps.index(cache))
+            # Every step that compiles comes after the cache, and drops the token's request
+            # variables before its first compile.
+            compiles = [s for s in steps if self.build_lines(s)]
+            self.assertEqual(len(compiles), 1, [s.get("name") for s in compiles])
+            actions = [s for s in steps if s.get("uses") == "$/.github/actions/build-spiced"]
+            self.assertEqual(len(actions), build == "linux")
+            for step in compiles + actions:
+                self.assertLess(steps.index(cache), steps.index(step), step.get("name"))
+            for step in compiles:
+                unset_before(step)
+            self.assertFalse([s for s in steps if "rust-cache" in str(s.get("uses", ""))])
+        action = yaml.safe_load((workflows.parent / "actions" / "build-spiced" / "action.yml").read_text())
+        compiles = [s for s in action["runs"]["steps"] if self.build_lines(s)]
+        self.assertEqual(len(compiles), 3, [s.get("name") for s in compiles])
+        for step in compiles:
+            unset_before(step)
+            # Nothing pins the wrapper: each inherits what setup-sccache's pre-flight decided.
+            self.assertNotIn("RUSTC_WRAPPER", step.get("env", {}))
         for name in ("test_openai_model", "test_cold_start_unkeyed_append", "test_spicescript",
                      "queue_gh_connector", "queue_cloud_connect", "gh_connector_live"):
             job = jobs[name]

@@ -1,0 +1,66 @@
+name: cayenne-materialized-cte-joins
+duration: 7s
+description: >
+  Two CTEs that are each read twice, so `cte_materialization: auto` runs each
+  one once, are joined on a key that a third table also joins on. The outer,
+  anti and semi joins between them plan and return the same aggregates as
+  DuckDB. The queries leave one column of the CTE inside `EXISTS` unread, and
+  both CTEs are still materialized on every run.
+
+sources:
+  ref: { kind: duckdb }
+
+variants:
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-materialized-cte-joins
+  runtime:
+    query: { cte_materialization: auto, target_partitions: 4 }
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - { from: 'file:${instance.dir}/a.parquet', name: a }
+    - { from: 'file:${instance.dir}/b.parquet', name: b }
+    - { from: 'file:${instance.dir}/c.parquet', name: c }
+
+defaults:
+  expect: { oracle: ref }
+
+steps:
+  - source-exec:
+      ref: |
+        CREATE TABLE a AS SELECT i % 1000000 AS "Key", i AS v FROM range(2000000) t(i);
+        CREATE TABLE b AS SELECT i * 3 AS "Key", i AS w FROM range(600000) t(i);
+        CREATE TABLE c AS SELECT i AS "Key", i * 2 AS z FROM range(1500000) t(i);
+        COPY a TO '${instance.dir}/a.parquet';
+        COPY b TO '${instance.dir}/b.parquet';
+        COPY c TO '${instance.dir}/c.parquet';
+  - start: {}
+  - query: &left |
+      WITH x AS (SELECT "Key", sum(v) AS sv FROM a GROUP BY "Key"),
+           y AS (SELECT "Key", sum(w) AS sw FROM b GROUP BY "Key")
+      SELECT count(*) AS n, sum(c.z) AS z, sum(sv) AS sv, sum(sw) AS sw,
+             (SELECT max("Key" + sv) FROM x) AS mx, (SELECT max("Key" + sw) FROM y) AS my
+      FROM x LEFT JOIN y ON x."Key" = y."Key" JOIN c ON x."Key" = c."Key"
+  - explain: *left
+    contains: ['MaterializedCteExec: name=x', 'MaterializedCteExec: name=y', 'mode=Partitioned, join_type=Inner,', 'mode=CollectLeft, join_type=Left,']
+  - query: &anti |
+      WITH x AS (SELECT "Key", sum(v) AS sv FROM a GROUP BY "Key"),
+           y AS (SELECT "Key", sum(w) AS sw FROM b GROUP BY "Key")
+      SELECT count(*) AS n, sum(c.z) AS z, sum(sv) AS sv,
+             (SELECT max("Key" + sv) FROM x) AS mx, (SELECT max("Key" + sw) FROM y) AS my
+      FROM (SELECT * FROM x WHERE NOT EXISTS (SELECT 1 FROM y WHERE y."Key" = x."Key")) q
+      JOIN c ON q."Key" = c."Key"
+  - explain: *anti
+    contains: ['MaterializedCteExec: name=x', 'MaterializedCteExec: name=y', 'mode=Partitioned, join_type=Inner,', 'mode=CollectLeft, join_type=LeftAnti,']
+  - query: &semi |
+      WITH x AS (SELECT "Key", sum(v) AS sv FROM a GROUP BY "Key"),
+           y AS (SELECT "Key", sum(w) AS sw FROM b GROUP BY "Key")
+      SELECT count(*) AS n, sum(c.z) AS z, sum(sw) AS sw,
+             (SELECT max("Key" + sv) FROM x) AS mx, (SELECT max("Key" + sw) FROM y) AS my
+      FROM (SELECT * FROM y WHERE EXISTS (SELECT 1 FROM x WHERE x."Key" = y."Key")) q
+      JOIN c ON q."Key" = c."Key"
+  - explain: *semi
+    contains: ['MaterializedCteExec: name=x', 'MaterializedCteExec: name=y', 'mode=Partitioned, join_type=Inner,', 'mode=CollectLeft, join_type=LeftSemi,']

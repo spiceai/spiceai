@@ -35,6 +35,7 @@ static CAYENNE_HOOKS: EngineHooks = EngineHooks {
     store,
     find_store,
     is_engine_table,
+    append_keeps_duplicates,
     is_engine_partition_creator,
     optimizer_table_statistics,
     is_engine_catalog,
@@ -54,6 +55,16 @@ fn find_store(provider: &dyn TableProvider, walk: LayerWalk) -> Option<Arc<dyn A
 
 fn is_engine_table(provider: &dyn TableProvider) -> bool {
     provider.is::<CayenneTableProvider>()
+}
+
+fn append_keeps_duplicates(provider: &dyn TableProvider) -> bool {
+    // Use the opened table's key, which can differ from the requested one.
+    spice_table::find_concrete::<CayenneTableProvider>(provider, LayerWalk::Write).is_some_and(
+        |table| {
+            let metadata = table.metadata();
+            metadata.primary_key.is_empty() && metadata.on_conflict.is_none()
+        },
+    )
 }
 
 fn is_engine_partition_creator(creator: &dyn Any) -> bool {

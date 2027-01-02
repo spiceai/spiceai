@@ -27,18 +27,22 @@ limitations under the License.
 //! Inline and memory-tier rows get persisted runs when a checkpoint writes
 //! their Vortex files.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, LargeStringArray, RecordBatch, StringArray, StringViewArray};
+use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
+use tantivy::tokenizer::{TextAnalyzer, TokenStream};
 
 use crate::provider::uncommitted_files::UncommittedFiles;
+pub use cayenne_text_search::analyzer::Analyzer;
 use cayenne_text_search::query::{RunHeaderCache, TextSearchConfig};
 use cayenne_text_search::{EncodedRun, FileBuilder, FullTextColumn};
 use object_store::path::Path;
@@ -46,13 +50,14 @@ use object_store::path::Path;
 use crate::metadata::IndexRunRecord;
 
 type EmitToken<'a> = dyn FnMut(&str, u64) -> Result<(), String> + 'a;
-type Analyzer = dyn Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync;
+type AnalyzeTerms = dyn Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync;
 
 /// Full-text indexing for one physical column, supplied by the table's caller.
 pub struct FullTextWrite {
     column: String,
     analyzer_id: String,
-    analyze: Arc<Analyzer>,
+    local_analyzer: Option<Analyzer>,
+    analyze: Arc<AnalyzeTerms>,
     search: NativeTextSearchConfig,
 }
 
@@ -213,27 +218,37 @@ impl Default for MultipartUpload {
     }
 }
 
-pub(crate) const SIMPLE_ANALYZER: &str = "tantivy-simple-lowercase-v1";
-
-pub(crate) fn demo_analyzer() -> tantivy::tokenizer::TextAnalyzer {
-    use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer};
-    TextAnalyzer::builder(SimpleTokenizer::default())
-        .filter(LowerCaser)
-        .build()
-}
+const STANDARD_ANALYZER_ID: &str = "tantivy-simple-lowercase-v1";
 
 impl FullTextWrite {
-    /// Index text with the analyzer used by the local native search demo.
+    /// Index text with the shared default analyzer.
     #[must_use]
     pub fn for_local_search(column: String) -> Self {
-        use tantivy::tokenizer::TokenStream;
+        Self::for_local_search_with_analyzer(column, Analyzer::default())
+    }
+
+    /// Index text with a built-in analyzer and store its identity with the runs.
+    #[must_use]
+    pub fn for_local_search_with_analyzer(column: String, analyzer: Analyzer) -> Self {
         thread_local! {
-            // One analyzer per thread: building one per row allocates for every row.
-            static ANALYZER: std::cell::RefCell<tantivy::tokenizer::TextAnalyzer> =
-                std::cell::RefCell::new(demo_analyzer());
+            // Keep each analyzer's token buffers on the thread that indexes the rows.
+            static ENGLISH: RefCell<TextAnalyzer> = RefCell::new(Analyzer::English.build());
+            static STANDARD: RefCell<TextAnalyzer> = RefCell::new(Analyzer::Standard.build());
+            static ASCII: RefCell<TextAnalyzer> = RefCell::new(Analyzer::Ascii.build());
         }
-        Self::new(column, SIMPLE_ANALYZER.to_owned(), |text, emit| {
-            ANALYZER.with_borrow_mut(|analyzer| {
+        let local = match analyzer {
+            Analyzer::English => &ENGLISH,
+            Analyzer::Standard => &STANDARD,
+            Analyzer::Ascii => &ASCII,
+        };
+        // Standard must keep its stored identity so existing runs still match.
+        let analyzer_id = if analyzer == Analyzer::Standard {
+            STANDARD_ANALYZER_ID
+        } else {
+            analyzer.name()
+        };
+        let mut config = Self::new(column, analyzer_id.to_owned(), move |text, emit| {
+            local.with_borrow_mut(|analyzer| {
                 let mut tokens = analyzer.token_stream(text);
                 while tokens.advance() {
                     let token = tokens.token();
@@ -241,7 +256,9 @@ impl FullTextWrite {
                 }
                 Ok(())
             })
-        })
+        });
+        config.local_analyzer = Some(analyzer);
+        config
     }
 
     /// Describe the indexed column and the analyzer used for every row.
@@ -255,6 +272,7 @@ impl FullTextWrite {
     ) -> Self {
         Self {
             column,
+            local_analyzer: (analyzer_id == STANDARD_ANALYZER_ID).then_some(Analyzer::Standard),
             analyzer_id,
             analyze: Arc::new(analyze),
             search: NativeTextSearchConfig::default(),
@@ -270,6 +288,10 @@ impl FullTextWrite {
 
     pub(crate) fn search_config(&self) -> NativeTextSearchConfig {
         self.search
+    }
+
+    pub(crate) fn local_analyzer(&self) -> Option<Analyzer> {
+        self.local_analyzer
     }
 
     pub(crate) fn validate(
@@ -344,10 +366,66 @@ pub(crate) fn validate_storage(
     Ok(())
 }
 
-pub(crate) type Observed = Result<Arc<ObservedFile>, String>;
+/// Why written files got no full-text run. Kept apart from other failures, a refused
+/// reservation still reads as running out of memory where the write or compaction reports it.
+#[derive(Debug, Clone)]
+pub(crate) enum FullTextError {
+    /// The memory pool refused a reservation.
+    OutOfMemory(String),
+    Failed(String),
+}
+
+impl FullTextError {
+    /// The error of a reservation the memory pool did not grant.
+    fn from_reservation(error: &DataFusionError) -> Self {
+        match error.find_root() {
+            DataFusionError::ResourcesExhausted(message) => Self::OutOfMemory(message.clone()),
+            error => Self::Failed(error.to_string()),
+        }
+    }
+
+    /// The same failure with `context` before its message.
+    fn context(self, context: &str) -> Self {
+        match self {
+            Self::OutOfMemory(message) => Self::OutOfMemory(format!("{context}: {message}")),
+            Self::Failed(message) => Self::Failed(format!("{context}: {message}")),
+        }
+    }
+
+    /// The failure as an error of the table named `table`.
+    pub(crate) fn into_table_error(self, table: &str) -> crate::provider::Error {
+        match self {
+            Self::OutOfMemory(message) => crate::provider::Error::DataFusion {
+                source: DataFusionError::ResourcesExhausted(format!(
+                    "Index the text of table '{table}': {message}"
+                )),
+            },
+            Self::Failed(message) => crate::provider::Error::Internal {
+                table: table.to_owned(),
+                message,
+            },
+        }
+    }
+
+    /// Keep a refused memory reservation distinct from other query failures.
+    pub(crate) fn into_datafusion_error(self) -> DataFusionError {
+        match self {
+            Self::OutOfMemory(message) => DataFusionError::ResourcesExhausted(message),
+            Self::Failed(message) => DataFusionError::Execution(message),
+        }
+    }
+}
+
+impl From<String> for FullTextError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+pub(crate) type Observed = Result<Arc<ObservedFile>, FullTextError>;
 
 /// One file being written: its analysis so far, or the error that stopped it.
-type PendingSlot = Arc<Mutex<Result<PendingFile, String>>>;
+type PendingSlot = Arc<Mutex<Result<PendingFile, FullTextError>>>;
 
 /// A file being written: its rows so far, analyzed as they are written. No raw column
 /// values are kept until the publication encodes its runs.
@@ -365,7 +443,7 @@ impl PendingFile {
     }
 
     /// Analyze `column`'s rows into the builder, and size the reservation to the builder.
-    fn analyze(&mut self, config: &FullTextWrite, column: &ArrayRef) -> Result<(), String> {
+    fn analyze(&mut self, config: &FullTextWrite, column: &ArrayRef) -> Result<(), FullTextError> {
         for row in 0..column.len() {
             let text = string_at(column, row)?;
             if !text.is_empty() {
@@ -382,7 +460,7 @@ impl PendingFile {
         }
         self.memory
             .try_resize(self.builder.approx_bytes())
-            .map_err(|error| error.to_string())
+            .map_err(|error| FullTextError::from_reservation(&error))
     }
 }
 
@@ -401,7 +479,7 @@ pub(crate) struct EarlyRuns {
 
 /// The outcome of a file's early run upload. It can be awaited more than once, so a retried
 /// publication gets the same record without uploading again.
-pub(crate) type RunUpload = Shared<BoxFuture<'static, Result<IndexRunRecord, String>>>;
+pub(crate) type RunUpload = Shared<BoxFuture<'static, Result<IndexRunRecord, FullTextError>>>;
 
 /// A written file, as the publication finds it.
 pub(crate) struct ObservedFile {
@@ -491,18 +569,19 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
             return;
         };
         if file.builder.row_count() != first {
-            *capture = Err(format!("Invalid physical row offset for '{name}'"));
+            *capture = Err(format!("Invalid physical row offset for '{name}'").into());
             return;
         }
         let Some(column) = batch.column_by_name(&self.config.column) else {
             *capture = Err(format!(
                 "Missing full-text column '{}' in '{name}'",
                 self.config.column
-            ));
+            )
+            .into());
             return;
         };
         if let Err(error) = file.analyze(&self.config, column) {
-            *capture = Err(format!("Analyze full-text rows of '{name}': {error}"));
+            *capture = Err(error.context(&format!("Analyze full-text rows of '{name}'")));
         }
     }
 
@@ -544,7 +623,7 @@ impl WriteObserver {
     fn observe(&self, name: &str, footer: &vortex::file::Footer) -> Observed {
         let entry = self.pending.lock().remove(name);
         let captured = match entry {
-            Some(entry) => std::mem::replace(&mut *entry.lock(), Err(String::new())),
+            Some(entry) => std::mem::replace(&mut *entry.lock(), Err(String::new().into())),
             None => Ok(PendingFile::new(&self.pool)),
         };
         let file = captured?;
@@ -553,7 +632,8 @@ impl WriteObserver {
             return Err(format!(
                 "Captured {rows} full-text rows for '{name}', expected {}",
                 footer.row_count()
-            ));
+            )
+            .into());
         }
         let min_rows = self.config.search.run_target_rows.get() as u64;
         let content = match &self.early {
@@ -589,7 +669,9 @@ impl EarlyRuns {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     encode_builders([(name.as_str(), &builder)], &pool)
                 }))
-                .unwrap_or_else(|_| Err("Full-text index encoding task panicked".to_owned()));
+                .unwrap_or_else(|_| {
+                    Err("Full-text index encoding task panicked".to_owned().into())
+                });
                 drop(builder);
                 drop(memory);
                 let _ = send.send(result);
@@ -603,13 +685,14 @@ impl EarlyRuns {
                 .await
                 .map_err(|error| format!("Failed to write a full-text run: {error}"))?;
             drop(run_memory);
-            Ok::<_, String>(record)
+            Ok::<_, FullTextError>(record)
         });
         let abort = task.abort_handle();
-        let upload: BoxFuture<'static, Result<IndexRunRecord, String>> = Box::pin(async move {
-            task.await
-                .map_err(|error| format!("Full-text index run task did not finish: {error}"))?
-        });
+        let upload: BoxFuture<'static, Result<IndexRunRecord, FullTextError>> =
+            Box::pin(async move {
+                task.await
+                    .map_err(|error| format!("Full-text index run task did not finish: {error}"))?
+            });
         ObservedContent::Run {
             key,
             upload: upload.shared(),
@@ -623,9 +706,17 @@ impl EarlyRuns {
 /// publication can encode them again.
 pub(crate) fn encode_observed(
     files: &[(String, Arc<ObservedFile>)],
-    pool: &Arc<dyn MemoryPool>,
-) -> Result<(EncodedRun, MemoryReservation), String> {
-    let builders = files
+    memory: MemoryReservation,
+) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
+    let builders = observed_builders(files)?;
+    let run = cayenne_text_search::encode_files(builders).map_err(|error| error.to_string())?;
+    Ok((run, memory))
+}
+
+fn observed_builders(
+    files: &[(String, Arc<ObservedFile>)],
+) -> Result<Vec<(&str, &FileBuilder)>, FullTextError> {
+    files
         .iter()
         .map(|(name, file)| match &file.content {
             ObservedContent::Rows { builder, .. } => Ok((name.as_str(), builder)),
@@ -633,26 +724,71 @@ pub(crate) fn encode_observed(
                 "Full-text rows of '{name}' are in their own run already"
             )),
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    encode_builders(builders, pool)
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(Into::into)
+}
+
+/// Reserve the encoded form of a group while its analyzed rows still occupy the pool.
+/// The reservation moves through encoding and is released only after upload.
+pub(crate) fn reserve_observed(
+    files: &[(String, Arc<ObservedFile>)],
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<MemoryReservation, FullTextError> {
+    let builders = observed_builders(files)?;
+    let bytes = estimated_run_bytes(builders.iter().map(|(_, builder)| *builder))?;
+    let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
+    memory
+        .try_grow(bytes)
+        .map_err(|error| FullTextError::from_reservation(&error))?;
+    Ok(memory)
+}
+
+fn estimated_run_bytes<'a>(
+    builders: impl IntoIterator<Item = &'a FileBuilder>,
+) -> Result<usize, FullTextError> {
+    builders.into_iter().try_fold(0_usize, |bytes, builder| {
+        bytes.checked_add(builder.approx_bytes()).ok_or_else(|| {
+            FullTextError::OutOfMemory(
+                "Full-text run memory estimate exceeds addressable memory".to_owned(),
+            )
+        })
+    })
+}
+
+/// Analyze and encode unpublished batches with the writer's analyzer
+/// and memory accounting. The run belongs only to the querying snapshot.
+pub(crate) fn encode_held(
+    config: &FullTextWrite,
+    batches: &std::collections::BTreeMap<Path, RecordBatch>,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
+    let mut inputs = Vec::with_capacity(batches.len());
+    for (name, batch) in batches {
+        let column = batch
+            .column_by_name(&config.column)
+            .ok_or_else(|| format!("The export has no '{}' column", config.column))?;
+        let mut file = PendingFile::new(pool);
+        file.analyze(config, column)?;
+        inputs.push((name.as_ref(), file));
+    }
+    encode_builders(
+        inputs.iter().map(|(name, file)| (*name, &file.builder)),
+        pool,
+    )
 }
 
 /// Encode analyzed rows, each under its file's final key, into one run.
 fn encode_builders<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a FileBuilder)> + Clone,
     pool: &Arc<dyn MemoryPool>,
-) -> Result<(EncodedRun, MemoryReservation), String> {
+) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
     let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
     // The encoded run is about the size of its builders.
     memory
-        .try_grow(
-            files
-                .clone()
-                .into_iter()
-                .map(|(_, builder)| builder.approx_bytes())
-                .sum(),
-        )
-        .map_err(|error| error.to_string())?;
+        .try_grow(estimated_run_bytes(
+            files.clone().into_iter().map(|(_, builder)| builder),
+        )?)
+        .map_err(|error| FullTextError::from_reservation(&error))?;
     let run = cayenne_text_search::encode_files(files).map_err(|error| error.to_string())?;
     Ok((run, memory))
 }
@@ -741,6 +877,29 @@ pub fn object_path(table_root: &Path, record: &IndexRunRecord) -> Path {
 /// Whether a metastore row belongs to the reserved full-text index namespace.
 pub(crate) fn owns_index_key(key: &str) -> bool {
     key.starts_with("fts-")
+}
+
+#[cfg(test)]
+pub(crate) fn observed_rows_for_test(
+    config: &FullTextWrite,
+    pool: &Arc<dyn MemoryPool>,
+    rows: &[&str],
+) -> Result<(Arc<ObservedFile>, usize), FullTextError> {
+    let mut pending = PendingFile::new(pool);
+    let column: ArrayRef = Arc::new(StringArray::from(rows.to_vec()));
+    pending.analyze(config, &column)?;
+    let bytes = pending.builder.approx_bytes();
+    let rows = pending.builder.row_count();
+    Ok((
+        Arc::new(ObservedFile {
+            rows,
+            content: ObservedContent::Rows {
+                builder: pending.builder,
+                _memory: pending.memory,
+            },
+        }),
+        bytes,
+    ))
 }
 
 #[cfg(test)]

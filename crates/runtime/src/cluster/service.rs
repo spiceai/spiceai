@@ -73,9 +73,10 @@ use tonic::{
     transport::{ClientTlsConfig, Endpoint},
 };
 
+use crate::accelerated::AcceleratedTable;
 use crate::cluster::peer::{Advertised, authorize_executor_claim, registered_elsewhere_message};
 use crate::cluster::{
-    ExecutorRegistry, TablePartitions,
+    ExecutorRegistry, TablePartitions, accelerated_partition_provider,
     {SchedulerPeers, partition::partition_value_to_bytes},
 };
 use crate::datafusion::{
@@ -369,6 +370,14 @@ impl ClusterService for ClusterServiceImpl {
             request.executor_id
         );
 
+        if request.object_store_key_version != super::OBJECT_STORE_KEY_VERSION {
+            return Err(Status::failed_precondition(format!(
+                "Executor object-store key version {} does not match scheduler version {}. Run the same Spice release on all schedulers and executors before resuming object-store queries.",
+                request.object_store_key_version,
+                super::OBJECT_STORE_KEY_VERSION
+            )));
+        }
+
         let Some(app) = self.app.read().await.clone() else {
             return Err(Status::internal("App context not available"));
         };
@@ -382,6 +391,7 @@ impl ClusterService for ClusterServiceImpl {
             app_json,
             ddl_statements,
             ddl_version,
+            object_store_key_version: super::OBJECT_STORE_KEY_VERSION,
         }))
     }
 
@@ -1188,7 +1198,7 @@ async fn register_executor_flight_endpoint(
     let tls_config_opt = datafusion.cluster_config.client_tls_config();
     match create_executor_flight_client(executor_url, tls_config_opt) {
         Ok(client) => {
-            if !executor_registry
+            if executor_registry
                 .insert_flight_sql_client(
                     executor_id.to_string(),
                     executor_address.to_string(),
@@ -1197,6 +1207,9 @@ async fn register_executor_flight_endpoint(
                 )
                 .await
             {
+                // The executor may have reported its loads before its endpoint.
+                evaluate_acked_tables_readiness(datafusion).await;
+            } else {
                 tracing::debug!(
                     "Ignoring the Flight endpoint of a replaced process of executor {executor_id}"
                 );
@@ -1626,16 +1639,24 @@ pub(crate) async fn evaluate_table_readiness(datafusion: &DataFusion, table: &Ta
         // builds the small side of a hash join rather than the large one); a
         // table marked `Ready` before stats arrive can plan a query that
         // exhausts the memory pool. The executor always reports per served
-        // table (unknown stats when unavailable — see
-        // `local_executor_table_statistics`), so a loaded table can't hang
-        // here. Only gates distributed mode: single-node has no registry.
-        if let Some(registry) = datafusion.executor_registry()
+        // table it is assigned (unknown stats when unavailable — see
+        // `local_executor_table_statistics`), after its load report and
+        // periodically. A table without partitions may never get a report. Only
+        // gates distributed mode: single-node has no registry.
+        let registry = datafusion.executor_registry();
+        if let Some(registry) = registry
+            && !metadata.partitions.is_empty()
             && !registry.has_statistics_for(table)
         {
             tracing::debug!(
                 table = %table,
                 "All assigned partitions loaded but awaiting first executor statistics report before marking Ready"
             );
+            return;
+        }
+        if let Some(registry) = registry
+            && !queries_can_read(datafusion, registry, table).await
+        {
             return;
         }
         tracing::info!(
@@ -1654,6 +1675,23 @@ pub(crate) async fn evaluate_table_readiness(datafusion: &DataFusion, table: &Ta
             }
         }
     }
+}
+
+/// Whether a query of `table` finds an executor for each of its partitions. The
+/// recorded acks alone do not say so: queries route by the coverage published
+/// from them. False for a table that is not registered.
+async fn queries_can_read(
+    datafusion: &DataFusion,
+    registry: &ExecutorRegistry,
+    table: &TableReference,
+) -> bool {
+    let Some(provider) = datafusion.get_table(table).await else {
+        return false;
+    };
+    let shared = accelerated_partition_provider::executor_held(provider.as_ref())
+        .is_some_and(AcceleratedTable::executors_share);
+    update_table_coverage(datafusion, table).await;
+    registry.serves_every_partition(table, shared)
 }
 
 /// Re-evaluates readiness for every table with at least one recorded executor
@@ -2367,14 +2405,33 @@ mod tests {
         let service = make_test_service_with(Some(Arc::new(app)), Secrets::default()).await;
         let (mut client, shutdown) = serve_test_service(service).await;
 
-        let app_json = client
+        let legacy = client
+            .get_app_definition(GetAppDefinitionRequest {
+                executor_id: "legacy".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("a legacy executor cannot accept scoped file scans");
+        assert_eq!(legacy.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            legacy
+                .message()
+                .contains("Executor object-store key version 0 does not match scheduler version 1")
+        );
+
+        let response = client
             .get_app_definition(Request::new(GetAppDefinitionRequest {
                 executor_id: "executor-1".to_string(),
+                object_store_key_version: super::super::OBJECT_STORE_KEY_VERSION,
             }))
             .await
             .expect("GetAppDefinition should succeed")
-            .into_inner()
-            .app_json;
+            .into_inner();
+        assert_eq!(
+            response.object_store_key_version,
+            super::super::OBJECT_STORE_KEY_VERSION
+        );
+        let app_json = response.app_json;
 
         for credential in [
             "cluster-test-key",

@@ -46,26 +46,34 @@ limitations under the License.
 //!
 //! A dataset whose acceleration takes no staged batches (one with a primary
 //! key, for example) has its rows sent to the publisher instead, as Arrow IPC
-//! ([`append_at`]), and the publisher writes them as it writes its own
+//! ([`append_elsewhere`]), and the publisher writes them as it writes its own
 //! appends. Such an append has no slice: one whose outcome is unknown may
 //! have committed, and sending its rows again stores them twice unless the
 //! dataset's primary key drops them.
 
 pub(crate) mod merges;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use arrow::array::RecordBatch;
-use arrow::datatypes::SchemaRef;
+use arrow::array::{
+    Array, ArrayRef, AsArray, GenericByteViewArray, GenericByteViewBuilder, RecordBatch,
+    UInt32Array,
+};
+use arrow::buffer::Buffer;
+use arrow::datatypes::{ByteViewType, SchemaRef};
 use arrow::error::ArrowError;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use cache::Caching;
 use data_accelerator_api::{
-    AcceleratedStore, PublishOutcome, StageBatchAs, StagedBatch, StagedRowsBound,
+    AcceleratedStore, IngestLogHome, PublishOutcome, StageBatchAs, StagedBatch, StagedCheckpoint,
+    StagedRowsBound,
 };
 use datafusion::common::TableReference;
+use opentelemetry::metrics::{Counter, Histogram};
+use opentelemetry::{KeyValue, global};
 use runtime_proto::{
     PublishAlreadyCommitted, PublishCommitted, PublishConflict, PublishNotPublisher,
     PublishOutOfOrder, PublishRefused, PublishReply, PublishRequest, TakeMergeReply,
@@ -111,8 +119,12 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The most bytes of Arrow IPC one inline append request carries
-/// ([`append_at`]), well within [`MAX_MESSAGE_BYTES`].
+/// ([`append_elsewhere`]), well within [`MAX_MESSAGE_BYTES`].
 const MAX_INLINE_ROWS_BYTES: usize = 32 * 1024 * 1024;
+
+/// The most bytes one record of an inline append takes, which leaves the rest
+/// of [`MAX_MESSAGE_BYTES`] to the request's other fields.
+const MAX_INLINE_RECORD_BYTES: usize = MAX_MESSAGE_BYTES - 1024 * 1024;
 
 /// The most bytes of rows a staged batch carries in its request
 /// ([`stage_as`]), as stored by its engine: a batch with more is staged as
@@ -154,6 +166,8 @@ pub struct Answer {
     /// from a publisher that does not report it, and for a batch committed
     /// on this instance, whose stager reads the table itself.
     pub publisher_takes_no_rows: bool,
+    /// Whether another instance gave the answer.
+    pub forwarded: bool,
 }
 
 impl Answer {
@@ -162,6 +176,7 @@ impl Answer {
         Self {
             sent,
             publisher_takes_no_rows: false,
+            forwarded: false,
         }
     }
 }
@@ -232,8 +247,9 @@ async fn staging_store(
 /// batch of it commits here, as a direct write does, so a query after the
 /// commit sees its rows. A batch answered as already committed forgets them
 /// too: its first commit may still be forgetting them when the resend is
-/// answered.
-async fn forget_cached_reads(df: &DataFusion, dataset: &str) {
+/// answered. A write acknowledged at the dataset's ingest log forgets them at
+/// its acknowledgement, from when queries read its rows.
+pub(crate) async fn forget_cached_reads(df: &DataFusion, dataset: &str) {
     let table = TableReference::parse_str(dataset);
     forget_cached_reads_in(&df.caching(), table).await;
 }
@@ -681,103 +697,419 @@ fn reach(
     Ok((endpoint, tls))
 }
 
+/// How long an append waits for the instance that takes over writing its
+/// dataset ([`append_elsewhere`]): past a killed writer's lease (30 s) and the
+/// new writer's reopening of the dataset.
+pub(crate) const WRITER_WAIT: Duration = Duration::from_secs(60);
+
+/// The pause between two looks at which instance writes a dataset whose
+/// writer is changing.
+const WRITER_POLL: Duration = Duration::from_millis(250);
+
+/// The most MiB of encoded rows that wait on this instance for a new writer,
+/// and that one append sends. Past it, an append fails at once and its
+/// exporter keeps the rows.
+const MAX_WAITING_MIB: u32 = 512;
+
+static WAITING_MIB: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_WAITING_MIB as usize);
+
+/// Bounds the appends encoded at once, and so the memory they use together;
+/// others wait with only their batches.
+static ENCODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// The share of [`MAX_WAITING_MIB`] an append of `bytes` takes.
+fn waiting_mib(bytes: usize) -> u32 {
+    u32::try_from(bytes.div_ceil(1024 * 1024))
+        .unwrap_or(MAX_WAITING_MIB)
+        .clamp(1, MAX_WAITING_MIB)
+}
+
+/// Where an append to a dataset is written now.
+enum AppendTo {
+    /// This instance writes the dataset, or its write says why it does not.
+    Here,
+    /// The instance of this ID writes it.
+    Instance(String),
+    /// This instance is taking the dataset over and writes nothing to it
+    /// until it has reopened it.
+    TakingOver(String),
+}
+
 /// The instance that writes `dataset`, when this instance knows another one
-/// does: this instance takes no write to the dataset, so an append to it goes
-/// there ([`append_at`]). `None` when this instance writes it, alone or as
-/// its shared acceleration's writer, or when no writer is known.
+/// does. `None` when this instance writes it, alone or as its shared
+/// acceleration's writer, or when no writer is known.
 pub(crate) fn writer_elsewhere(df: &DataFusion, dataset: &str) -> Option<String> {
     known_writer(df, dataset).filter(|id| id != util::instance_id::instance_id())
 }
 
-/// Append `batch`'s rows to `dataset` at instance `writer`, which writes it,
-/// over the cluster channel: the writer writes them as it writes its own
-/// appends. They go as Arrow IPC, in requests of at most
-/// [`MAX_INLINE_ROWS_BYTES`] sent one after another. Once any request has
-/// been sent, this instance forgets its cached reads of the dataset, as a
-/// direct write does, so a query here sees the rows. Returns the rows the
-/// writer committed.
+fn append_to(df: &DataFusion, dataset: &str) -> AppendTo {
+    if let Some(id) = writer_elsewhere(df, dataset) {
+        return AppendTo::Instance(id);
+    }
+    match refuses_writes_now(df, dataset) {
+        Some(refusal) => AppendTo::TakingOver(refusal),
+        None => AppendTo::Here,
+    }
+}
+
+/// Whether an append to `dataset` is written by this instance now.
+pub(crate) fn writes_here(df: &DataFusion, dataset: &str) -> bool {
+    matches!(append_to(df, dataset), AppendTo::Here)
+}
+
+/// Why `dataset`'s acceleration takes no write on this instance now, before
+/// any of the write runs ([`AcceleratedStore::ensure_writes_allowed`]); `None`
+/// when it takes one, or is not loaded or shared.
+fn refuses_writes_now(df: &DataFusion, dataset: &str) -> Option<String> {
+    let provider = df.get_table_sync(&TableReference::parse_str(dataset))?;
+    let accelerated = spice_table::find_layer::<AcceleratedTable>(
+        provider.as_ref(),
+        spice_table::LayerWalk::Read,
+    )?;
+    match extract_cayenne_write_target(&accelerated.get_accelerator()) {
+        Some(CayenneWriteTarget::Staged(store)) => store
+            .ensure_writes_allowed()
+            .err()
+            .map(|refusal| refusal.to_string()),
+        _ => None,
+    }
+}
+
+/// Whether a write to `dataset` failed with `error` before any of it ran,
+/// because this instance stopped writing the dataset while the write waited
+/// its turn.
+fn refused_unwritten(df: &DataFusion, dataset: &str, error: &crate::datafusion::Error) -> bool {
+    matches!(
+        error,
+        crate::datafusion::Error::UnableToPlanTableInsert { .. }
+    ) && refuses_writes_now(df, dataset).is_some()
+}
+
+/// Why [`append`] did not store the rows.
+pub(crate) enum AppendFailure {
+    /// This instance's own write failed.
+    Here(String),
+    /// Another instance writes the dataset ([`append_elsewhere`]).
+    Elsewhere(String),
+    /// This instance never takes the write, so a retry here cannot succeed
+    /// ([`crate::datafusion::scheduler_refusal_reason`]).
+    Unsupported(String),
+}
+
+impl From<crate::datafusion::Error> for AppendFailure {
+    fn from(error: crate::datafusion::Error) -> Self {
+        match crate::datafusion::scheduler_refusal_reason(&error) {
+            Some(reason) => Self::Unsupported(reason.to_string()),
+            None => Self::Here(error.to_string()),
+        }
+    }
+}
+
+impl From<runtime_query_engine::query_engine::Error> for AppendFailure {
+    fn from(error: runtime_query_engine::query_engine::Error) -> Self {
+        match crate::datafusion::scheduler_write_refusal(&error) {
+            Some(reason) => Self::Unsupported(reason.to_string()),
+            None => Self::Here(error.to_string()),
+        }
+    }
+}
+
+/// Append `batches`, in `schema`, to `table` while it stores `signal`,
+/// wherever the dataset is written now: here, or at the instance that writes
+/// it ([`append_elsewhere`]), waiting until `deadline` while its writer
+/// changes.
 ///
 /// # Errors
 ///
-/// Why the rows are not all known to be stored: nothing was sent, the writer
-/// refused a request, or a request's outcome is unknown, so it may have
-/// committed. The requests before it committed.
-pub(crate) async fn append_at(
+/// Why the rows are not all known to be stored, and where.
+pub(crate) async fn append(
     df: &DataFusion,
-    dataset: &str,
-    writer: &str,
-    batch: &RecordBatch,
-    signal: Option<OtlpSignal>,
-) -> std::result::Result<u64, String> {
-    let (endpoint, tls) = reach(df, dataset, writer).map_err(|error| error.to_string())?;
-    let requests = encode_inline_rows(batch, MAX_INLINE_ROWS_BYTES)
-        .map_err(|error| format!("its rows could not be encoded: {error}"))?;
-    let mut committed = 0;
-    let mut failure = None;
-    for rows in requests {
-        let sent = send_change_to(
-            dataset,
-            writer,
-            &endpoint,
-            tls.clone(),
-            Change::InlineRows(rows),
-            signal,
-        )
-        .await
-        .map(|answer| answer.sent);
-        match sent {
-            Ok(Sent::Committed { rows }) => committed += rows,
-            Ok(Sent::Refused { reason }) => {
-                failure = Some(format!(
-                    "instance '{writer}', which writes it, refused the rows: {reason}"
-                ));
-            }
-            Ok(other) => {
-                failure = Some(format!(
-                    "instance '{writer}', which writes it, answered {other:?}"
-                ));
-            }
-            Err(Error::NotSent { cause, .. }) => {
-                failure = Some(format!("the rows were not sent: {cause}"));
-            }
-            Err(Error::OutcomeUnknown { cause, .. }) => {
-                failure = Some(format!("the rows may have been stored: {cause}"));
-            }
-            Err(error @ Error::ClusterChannelRequired { .. }) => {
-                failure = Some(error.to_string());
-            }
+    table: &TableReference,
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+    signal: OtlpSignal,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<(), AppendFailure> {
+    let dataset = crate::otlp_staging::staged_name(table);
+    loop {
+        if append_elsewhere(df, &dataset, &batches, Some(signal), deadline)
+            .await
+            .map_err(AppendFailure::Elsewhere)?
+            .is_some()
+        {
+            return Ok(());
         }
-        if failure.is_some() {
-            break;
+        let update = DataUpdate {
+            schema: Arc::clone(&schema),
+            data: batches.clone(),
+            update_type: UpdateType::Append,
+        };
+        match df.write_data_storing(table, update, signal).await {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if refused_unwritten(df, &dataset, &error)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(WRITER_POLL).await;
+            }
+            Err(error) => return Err(error.into()),
         }
     }
-    forget_cached_reads(df, dataset).await;
-    failure.map_or(Ok(committed), Err)
+}
+
+/// Append `batches`' rows to `dataset` at the instance that writes it, when
+/// that is not this one: over the cluster channel, where the writer writes
+/// them as it writes its own appends. Returns the rows committed, or `None`
+/// when this instance writes the dataset, and the caller writes them itself.
+///
+/// While the writer changes (it stopped, or this instance is taking the
+/// dataset over), nothing was sent, and the rows wait for the new writer until
+/// `deadline`. Only rows known not to be written are sent again.
+///
+/// The rows go as Arrow IPC, in requests of at most [`MAX_INLINE_ROWS_BYTES`]
+/// sent one after another. Once any has been sent, this instance forgets its
+/// cached reads of the dataset, as a direct write does, so a query here sees
+/// the rows.
+///
+/// # Errors
+///
+/// Why the rows are not all known to be stored: no instance took them by
+/// `deadline`, the writer refused a request, or a request's outcome is
+/// unknown, so it may have committed. The requests before it committed.
+async fn append_elsewhere(
+    df: &DataFusion,
+    dataset: &str,
+    batches: &[RecordBatch],
+    signal: Option<OtlpSignal>,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<Option<u64>, String> {
+    df.refuse_read_replica_write(&TableReference::parse_str(dataset))
+        .map_err(|error| error.to_string())?;
+    if matches!(append_to(df, dataset), AppendTo::Here) {
+        return Ok(None);
+    }
+    let Some(first) = batches.first() else {
+        return Ok(Some(0));
+    };
+    let schema = first.schema();
+    let batches = batches.to_vec();
+    let encoder = ENCODERS
+        .acquire()
+        .await
+        .map_err(|error| format!("its rows could not be encoded: {error}"))?;
+    let requests = tokio::task::spawn_blocking(move || {
+        // Held to the end of the work, which a dropped append does not stop.
+        let _encoder = encoder;
+        let batch = arrow::compute::concat_batches(&schema, &batches)?;
+        encode_inline_rows(&batch, MAX_INLINE_ROWS_BYTES)
+    })
+    .await
+    .map_err(|error| format!("its rows could not be encoded: {error}"))?
+    .map_err(|error| format!("its rows could not be encoded: {error}"))?;
+    // Found before any request commits, so its retries do not store the
+    // records before it again.
+    if let Some(record) = requests
+        .iter()
+        .find(|request| request.len() > MAX_INLINE_RECORD_BYTES)
+    {
+        return Err(format!(
+            "nothing was sent: one record takes {} bytes, and at most {MAX_INLINE_RECORD_BYTES} can be sent to the instance that writes the dataset",
+            record.len()
+        ));
+    }
+    let mut committed = 0;
+    let size = waiting_mib(requests.iter().map(Vec::len).sum());
+    let mut waiting = None;
+    for rows in requests {
+        let appended =
+            append_request(df, dataset, rows, signal, deadline, size, &mut waiting).await;
+        // Before the next request, which may wait and be dropped there.
+        forget_cached_reads(df, dataset).await;
+        committed += appended?;
+    }
+    Ok(Some(committed))
+}
+
+/// Append one request's `rows` where `dataset` is written, waiting for its
+/// writer until `deadline` ([`append_elsewhere`]). An append that waits holds
+/// `size` of [`WAITING_MIB`] in `waiting` until it ends.
+async fn append_request(
+    df: &DataFusion,
+    dataset: &str,
+    rows: Vec<u8>,
+    signal: Option<OtlpSignal>,
+    deadline: tokio::time::Instant,
+    size: u32,
+    waiting: &mut Option<tokio::sync::SemaphorePermit<'static>>,
+) -> std::result::Result<u64, String> {
+    loop {
+        let not_sent = match append_to(df, dataset) {
+            AppendTo::Here => match append_inline_rows(df, dataset, &rows, signal).await {
+                Ok(PublishOutcome::Committed { rows }) => return Ok(rows),
+                Ok(PublishOutcome::NotPublisher) => {
+                    "no instance is known to write it yet".to_string()
+                }
+                Ok(PublishOutcome::Refused { reason }) => return Err(reason),
+                Ok(other) => return Err(format!("this instance answered {other:?}")),
+                Err(status) => {
+                    return Err(format!(
+                        "the rows may have been stored: {}",
+                        status.message()
+                    ));
+                }
+            },
+            AppendTo::TakingOver(refusal) => refusal,
+            AppendTo::Instance(writer) => {
+                // A writer this instance cannot reach by its configuration is
+                // no better reached later.
+                let (endpoint, tls) =
+                    reach(df, dataset, &writer).map_err(|error| error.to_string())?;
+                let change = Change::InlineRows(rows.clone());
+                match send_change_to(dataset, &writer, &endpoint, tls, change, signal)
+                    .await
+                    .map(|answer| answer.sent)
+                {
+                    Ok(Sent::Committed { rows }) => {
+                        if let Some(signal) = signal {
+                            count_forwarded(dataset, signal, rows);
+                        }
+                        return Ok(rows);
+                    }
+                    Ok(Sent::Refused { reason }) => {
+                        return Err(format!(
+                            "instance '{writer}', which writes it, refused the rows: {reason}"
+                        ));
+                    }
+                    Ok(other) => {
+                        return Err(format!(
+                            "instance '{writer}', which writes it, answered {other:?}"
+                        ));
+                    }
+                    Err(Error::NotSent { cause, .. }) => cause,
+                    Err(Error::OutcomeUnknown { cause, .. }) => {
+                        return Err(format!("the rows may have been stored: {cause}"));
+                    }
+                    Err(error @ Error::ClusterChannelRequired { .. }) => {
+                        return Err(error.to_string());
+                    }
+                }
+            }
+        };
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!("the rows were not sent: {not_sent}"));
+        }
+        if waiting.is_none() {
+            let Ok(permit) = WAITING_MIB.try_acquire_many(size) else {
+                return Err(format!(
+                    "the rows were not sent, and this instance already holds {MAX_WAITING_MIB} MiB of rows that wait for a new writer: {not_sent}"
+                ));
+            };
+            *waiting = Some(permit);
+            tracing::debug!(
+                "Rows for dataset '{dataset}' wait for the instance that takes over writing it. Cause: {not_sent}"
+            );
+        }
+        tokio::time::sleep_until(deadline.min(now + WRITER_POLL)).await;
+    }
 }
 
 /// `batch` as Arrow IPC streams of at most `max` bytes each, in row order: a
 /// batch whose stream would be larger is split by rows, and a single row
-/// larger than `max` goes alone.
+/// larger than `max` goes alone. IPC writes a view column's whole buffers, so
+/// each batch is compacted first ([`compact_views`]).
+///
+/// # Errors
+///
+/// When a batch cannot be encoded, or the streams take more than
+/// [`MAX_WAITING_MIB`] together.
 fn encode_inline_rows(
     batch: &RecordBatch,
     max: usize,
 ) -> std::result::Result<Vec<Vec<u8>>, ArrowError> {
     let mut encoded = Vec::new();
-    let mut pending = vec![batch.clone()];
-    while let Some(batch) = pending.pop() {
-        let mut writer = StreamWriter::try_new(Vec::new(), batch.schema_ref())?;
-        writer.write(&batch)?;
+    let mut total = 0_usize;
+    // The first row and the number of rows of each part of `batch`, so that a
+    // part waiting its turn holds no copy.
+    let mut pending = vec![(0, batch.num_rows())];
+    while let Some((start, rows)) = pending.pop() {
+        let part = compact_views(&batch.slice(start, rows), rows < batch.num_rows())?;
+        let mut writer = StreamWriter::try_new(Vec::new(), part.schema_ref())?;
+        writer.write(&part)?;
         writer.finish()?;
         let stream = writer.into_inner()?;
-        if stream.len() <= max || batch.num_rows() <= 1 {
+        if stream.len() <= max || rows <= 1 {
+            total += stream.len();
+            if total > MAX_WAITING_MIB as usize * 1024 * 1024 {
+                return Err(ArrowError::MemoryError(format!(
+                    "they take more than {MAX_WAITING_MIB} MiB; send them in smaller exports"
+                )));
+            }
             encoded.push(stream);
         } else {
-            let half = batch.num_rows() / 2;
-            pending.push(batch.slice(half, batch.num_rows() - half));
-            pending.push(batch.slice(0, half));
+            let half = rows / 2;
+            pending.push((start + half, rows - half));
+            pending.push((start, half));
         }
     }
     Ok(encoded)
+}
+
+/// `batch` with each top-level view column rebuilt to hold each text its rows
+/// use once, when it is a `part` of a batch, its rows use fewer bytes than its
+/// buffers hold, or a NULL row points at a text. Rows share a text when their views are equal, so a shared
+/// text is read once, not once for each row.
+fn compact_views(batch: &RecordBatch, part: bool) -> std::result::Result<RecordBatch, ArrowError> {
+    fn compact<T: ByteViewType>(
+        array: &GenericByteViewArray<T>,
+        part: bool,
+    ) -> std::result::Result<Option<ArrayRef>, ArrowError> {
+        let held = array.data_buffers().iter().map(Buffer::len).sum::<usize>();
+        let null_with_text = || {
+            let mut views = array.views().iter().enumerate();
+            views.any(|(row, view)| *view != 0 && array.is_null(row))
+        };
+        if held == 0 || !(part || array.total_buffer_bytes_used() < held || null_with_text()) {
+            return Ok(None);
+        }
+        // The first is the NULL that every NULL row takes, so that none points
+        // at a text, which a reader checks for each row that does.
+        let mut texts = GenericByteViewBuilder::<T>::new();
+        texts.append_null();
+        let mut places = HashMap::new();
+        let rows = array
+            .views()
+            .iter()
+            .enumerate()
+            .map(|(row, view)| {
+                if array.is_null(row) {
+                    return 0;
+                }
+                let next = u32::try_from(places.len() + 1).unwrap_or(u32::MAX);
+                *places.entry(*view).or_insert_with(|| {
+                    texts.append_value(array.value(row));
+                    next
+                })
+            })
+            .collect::<Vec<u32>>();
+        arrow::compute::take(&texts.finish(), &UInt32Array::from(rows), None).map(Some)
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            let compacted = if let Some(text) = column.as_string_view_opt() {
+                compact(text, part)?
+            } else if let Some(bytes) = column.as_binary_view_opt() {
+                compact(bytes, part)?
+            } else {
+                None
+            };
+            Ok(compacted.unwrap_or_else(|| Arc::clone(column)))
+        })
+        .collect::<std::result::Result<_, ArrowError>>()?;
+    RecordBatch::try_new(batch.schema(), columns)
 }
 
 /// The schema and rows of an inline append's Arrow IPC stream.
@@ -790,7 +1122,7 @@ fn decode_inline_rows(
     Ok((schema, rows))
 }
 
-/// Write the rows of an inline append ([`append_at`]) to `dataset` on this
+/// Write the rows of an inline append ([`append_elsewhere`]) to `dataset` on this
 /// instance, as its own appends are written, when this instance writes the
 /// dataset; not the publisher, it writes nothing. Rows of `signal` are
 /// refused unless the dataset stores it ([`DataFusion::write_data_storing`]).
@@ -801,6 +1133,11 @@ async fn append_inline_rows(
     signal: Option<OtlpSignal>,
 ) -> std::result::Result<PublishOutcome, Status> {
     if known_writer(df, dataset).as_deref() != Some(util::instance_id::instance_id()) {
+        return Ok(PublishOutcome::NotPublisher);
+    }
+    // Taking the dataset over, this instance has not reopened it yet: nothing
+    // is written, so the sender may send the rows again.
+    if refuses_writes_now(df, dataset).is_some() {
         return Ok(PublishOutcome::NotPublisher);
     }
     let (schema, data) = match decode_inline_rows(stream) {
@@ -831,6 +1168,9 @@ async fn append_inline_rows(
                     Ok(PublishOutcome::Refused {
                         reason: replaced_reason(dataset, signal),
                     })
+                }
+                (error, _) if refused_unwritten(df, dataset, &error) => {
+                    Ok(PublishOutcome::NotPublisher)
                 }
                 (error, _) => Err(Status::internal(error.to_string())),
             };
@@ -889,6 +1229,7 @@ pub async fn stage(
         number,
         StageBatchAs::EngineChoice,
         signal,
+        None,
     )
     .await
     .map(|staged| staged.bytes)
@@ -916,11 +1257,17 @@ pub(crate) async fn staged_rows_bound(
 
 /// [`stage`], in the form `stage_as` names; returns the batch with the form
 /// it was staged in. A batch carries its rows only when they fit one
-/// [`RPC`] request ([`MAX_STAGED_ROWS_BYTES`]).
+/// [`RPC`] request ([`MAX_STAGED_ROWS_BYTES`]). With `checkpoint`, the batch
+/// holds that part of a source and commits only where the dataset's position
+/// for the source is the one the part follows.
 ///
 /// # Errors
 ///
 /// Returns the reason the batch could not be staged, or not in that form.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one batch's rows, its place in its slice and in its source, and how to stage it"
+)]
 pub(crate) async fn stage_as(
     df: &DataFusion,
     dataset: &str,
@@ -929,6 +1276,7 @@ pub(crate) async fn stage_as(
     number: u64,
     stage_as: StageBatchAs,
     signal: Option<OtlpSignal>,
+    checkpoint: Option<StagedCheckpoint>,
 ) -> std::result::Result<StagedBatch, String> {
     let store = match staging_store(df, dataset, signal).await {
         Ok(store) => store,
@@ -941,9 +1289,106 @@ pub(crate) async fn stage_as(
         }
     };
     store
-        .stage_batch(data, slice, number, stage_as, MAX_STAGED_ROWS_BYTES)
+        .stage_batch(
+            data,
+            slice,
+            number,
+            stage_as,
+            MAX_STAGED_ROWS_BYTES,
+            checkpoint,
+        )
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Where `dataset` keeps its ingest write-ahead log
+/// ([`AcceleratedStore::ingest_log`]): `None` when its table keeps none.
+///
+/// # Errors
+///
+/// Returns why the answer is not known yet: the dataset is not loaded here,
+/// or no longer stores `signal`.
+pub(crate) async fn ingest_log(
+    df: &DataFusion,
+    dataset: &str,
+    signal: OtlpSignal,
+) -> std::result::Result<Option<(Arc<dyn AcceleratedStore>, IngestLogHome)>, String> {
+    match staging_store(df, dataset, Some(signal)).await {
+        Ok(store) => {
+            let home = store
+                .ingest_log()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(home.map(|home| (store, home)))
+        }
+        Err(StoreLookup::Unsupported(_)) => Ok(None),
+        Err(StoreLookup::NotLoaded(cause) | StoreLookup::Replaced(cause)) => Err(cause),
+    }
+}
+
+/// Records in `dataset`'s location whether its ingest log may hold exports the dataset has
+/// not committed ([`AcceleratedStore::set_ingest_log_open`]).
+///
+/// # Errors
+///
+/// Returns why it was not recorded.
+pub(crate) async fn set_ingest_log_open(
+    df: &DataFusion,
+    dataset: &str,
+    signal: OtlpSignal,
+    open: bool,
+) -> std::result::Result<(), String> {
+    let store = match staging_store(df, dataset, Some(signal)).await {
+        Ok(store) => store,
+        Err(
+            StoreLookup::NotLoaded(cause)
+            | StoreLookup::Unsupported(cause)
+            | StoreLookup::Replaced(cause),
+        ) => return Err(cause),
+    };
+    store
+        .set_ingest_log_open(open)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The position `dataset` has committed for the source `name` of its staged
+/// batches ([`AcceleratedStore::staged_checkpoints`]): `0` before any.
+///
+/// # Errors
+///
+/// Returns why the position could not be read.
+pub(crate) async fn staged_checkpoint(
+    df: &DataFusion,
+    dataset: &str,
+    signal: OtlpSignal,
+    name: &str,
+) -> std::result::Result<u64, String> {
+    let store = match staging_store(df, dataset, Some(signal)).await {
+        Ok(store) => store,
+        Err(
+            StoreLookup::NotLoaded(cause)
+            | StoreLookup::Unsupported(cause)
+            | StoreLookup::Replaced(cause),
+        ) => return Err(cause),
+    };
+    store_checkpoint(store.as_ref(), name).await
+}
+
+/// Read the checkpoint on the same store that supplied the ingest log.
+/// A second lookup by name could follow a concurrent dataset replacement.
+pub(crate) async fn store_checkpoint(
+    store: &dyn AcceleratedStore,
+    name: &str,
+) -> std::result::Result<u64, String> {
+    let positions = store
+        .staged_checkpoints()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(positions
+        .into_iter()
+        .find_map(|(source, position)| (source == name).then_some(position))
+        .unwrap_or(0))
 }
 
 /// Send the staged batch `batch` of `dataset` to the instance that publishes
@@ -1078,7 +1523,97 @@ async fn send_to(
     .map(|answer| answer.sent)
 }
 
+/// Rows of OpenTelemetry signals this instance forwarded to the instance that
+/// writes their dataset, and that committed there.
+static FORWARDED_RECORDS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    global::meter("otlp")
+        .u64_counter("otlp_forwarded_records")
+        .with_description(
+            "Cumulative number of OpenTelemetry records this instance forwarded to the instance that writes their dataset, and that were stored there.",
+        )
+        .build()
+});
+
+static FORWARD_DURATION_MS: LazyLock<Histogram<f64>> = LazyLock::new(|| {
+    global::meter("otlp")
+        .f64_histogram("otlp_forward_duration_ms")
+        .with_description(
+            "Time from sending OpenTelemetry records to the instance that writes their dataset until its answer, per request.",
+        )
+        .with_unit("ms")
+        .with_boundaries(telemetry::DURATION_MS_HISTOGRAM_BUCKETS.to_vec())
+        .build()
+});
+
+/// The `outcome` label of [`FORWARD_DURATION_MS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForwardOutcome {
+    Stored,
+    NotStored,
+    Unknown,
+}
+
+impl ForwardOutcome {
+    fn of(result: &Result<Answer>) -> Self {
+        match result {
+            Ok(answer) => match answer.sent {
+                Sent::Committed { .. } | Sent::AlreadyCommitted { .. } => Self::Stored,
+                Sent::Refused { .. } | Sent::OutOfOrder { .. } | Sent::Conflict { .. } => {
+                    Self::NotStored
+                }
+            },
+            Err(Error::NotSent { .. } | Error::ClusterChannelRequired { .. }) => Self::NotStored,
+            Err(Error::OutcomeUnknown { .. }) => Self::Unknown,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Stored => "stored",
+            Self::NotStored => "not_stored",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Count `rows` of `signal` that another instance stored in `dataset` for
+/// this one: once for each batch, when its commit is known.
+pub(crate) fn count_forwarded(dataset: &str, signal: OtlpSignal, rows: u64) {
+    FORWARDED_RECORDS.add(
+        rows,
+        &[
+            KeyValue::new("dataset", dataset.to_string()),
+            KeyValue::new("signal", signal.name()),
+        ],
+    );
+}
+
+/// Send `change` of `dataset` to instance `id` at `url` ([`request_change`]),
+/// and record how long it took and how it ended.
 async fn send_change_to(
+    dataset: &str,
+    id: &str,
+    url: &str,
+    tls: Option<tonic::transport::ClientTlsConfig>,
+    change: Change,
+    signal: Option<OtlpSignal>,
+) -> Result<Answer> {
+    let started = std::time::Instant::now();
+    let result = request_change(dataset, id, url, tls, change, signal).await;
+    if let Some(signal) = signal {
+        FORWARD_DURATION_MS.record(
+            started.elapsed().as_secs_f64() * 1000.0,
+            &[
+                KeyValue::new("dataset", dataset.to_string()),
+                KeyValue::new("signal", signal.name()),
+                KeyValue::new("outcome", ForwardOutcome::of(&result).name()),
+            ],
+        );
+    }
+    result
+}
+
+async fn request_change(
     dataset: &str,
     id: &str,
     url: &str,
@@ -1107,6 +1642,7 @@ async fn send_change_to(
     classify_reply(reply, dataset, id).map(|sent| Answer {
         sent,
         publisher_takes_no_rows,
+        forwarded: true,
     })
 }
 
@@ -1535,7 +2071,7 @@ async fn test_hook_stage(
             .execute_stream()
             .await
             .map_err(|error| error.to_string())?;
-        stage_as(df, &request.dataset, data, slice, number, form, None).await
+        stage_as(df, &request.dataset, data, slice, number, form, None, None).await
     };
     let form = request.stage_as();
     let staged = stage(form).await;
@@ -1796,7 +2332,10 @@ pub(crate) mod tests {
                 matches!(find_publisher(&df, name), Ok(Destination::At { ref id, .. }) if id == "w"),
                 "{name}: a staged batch goes to the writer"
             );
-            assert_eq!(writer_elsewhere(&df, name).as_deref(), Some("w"), "{name}");
+            assert!(
+                matches!(append_to(&df, name), AppendTo::Instance(ref id) if id == "w"),
+                "{name}: an append goes to the writer"
+            );
             // The stale entry naming this instance does not make it the publisher: an inline
             // append is not written here.
             assert!(
@@ -2423,7 +2962,14 @@ pub(crate) mod tests {
             Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])) as arrow::array::ArrayRef,
         )])
         .expect("batch");
-        let outcome = append_at(&sender, "ev", "publisher-rows", &batch, None).await;
+        let outcome = append_elsewhere(
+            &sender,
+            "ev",
+            std::slice::from_ref(&batch),
+            None,
+            tokio::time::Instant::now(),
+        )
+        .await;
         assert_eq!(
             outcome,
             Err(
@@ -2432,6 +2978,294 @@ pub(crate) mod tests {
             )
         );
         shutdown.cancel();
+    }
+
+    /// While as many rows wait for a new writer as this instance holds, one
+    /// more append fails at once; with room, it waits until its deadline.
+    #[tokio::test]
+    async fn an_append_waits_for_a_new_writer_only_while_there_is_room() {
+        assert_eq!(waiting_mib(1), 1);
+        assert_eq!(waiting_mib(3 * 1024 * 1024 + 1), 4);
+        assert_eq!(waiting_mib(usize::MAX), MAX_WAITING_MIB);
+
+        // A closed port: nothing is ever sent.
+        let gone = quiet_listener().await;
+        let endpoint = format!("http://{}", gone.local_addr().expect("listener address"));
+        drop(gone);
+        let sender = instance(
+            &["--allow-insecure-connections"],
+            "publisher-gone",
+            &endpoint,
+        )
+        .await;
+        let batch = RecordBatch::try_from_iter([(
+            "n",
+            Arc::new(arrow::array::Int64Array::from(vec![1])) as ArrayRef,
+        )])
+        .expect("batch");
+        let append = async |wait: Duration| {
+            let started = std::time::Instant::now();
+            let cause = append_elsewhere(
+                &sender,
+                "ev",
+                std::slice::from_ref(&batch),
+                None,
+                tokio::time::Instant::now() + wait,
+            )
+            .await
+            .expect_err("no writer takes the rows");
+            (cause, started.elapsed())
+        };
+
+        let wait = Duration::from_secs(1);
+        let (cause, took) = append(wait).await;
+        assert!(cause.starts_with("the rows were not sent: "), "{cause}");
+        assert!(took >= wait, "{took:?}");
+
+        let full = WAITING_MIB
+            .acquire_many(MAX_WAITING_MIB)
+            .await
+            .expect("the semaphore is open");
+        let (cause, took) = append(Duration::from_secs(20)).await;
+        assert!(
+            cause.contains("already holds 512 MiB of rows that wait"),
+            "{cause}"
+        );
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        drop(full);
+        assert_eq!(
+            WAITING_MIB.available_permits(),
+            MAX_WAITING_MIB as usize,
+            "an append that ended gives its share back"
+        );
+    }
+
+    /// An append holding a record no request can carry sends none of its
+    /// records, so its retries do not store the others again.
+    #[tokio::test]
+    async fn an_append_with_a_record_too_large_to_send_sends_nothing() {
+        let quiet = quiet_listener().await;
+        let endpoint = format!("http://{}", quiet.local_addr().expect("listener address"));
+        let sender = instance(
+            &["--allow-insecure-connections"],
+            "publisher-large",
+            &endpoint,
+        )
+        .await;
+        let large = "x".repeat(MAX_INLINE_RECORD_BYTES);
+        let batch = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(arrow::array::StringArray::from(vec!["small", &large])) as ArrayRef,
+        )])
+        .expect("batch");
+        let refused = append_elsewhere(
+            &sender,
+            "ev",
+            std::slice::from_ref(&batch),
+            None,
+            tokio::time::Instant::now(),
+        )
+        .await
+        .expect_err("the append is refused");
+        assert!(
+            refused.starts_with("nothing was sent: one record takes "),
+            "{refused}"
+        );
+        assert_no_connection(&quiet).await;
+    }
+
+    /// Requests split from a batch of view columns carry only their own rows'
+    /// text, not the whole batch's.
+    #[test]
+    fn inline_rows_of_view_columns_split_into_bounded_requests() {
+        let values: Vec<String> = (0..64).map(|i| format!("{i:0>10000}")).collect();
+        let bytes: Vec<&[u8]> = values.iter().map(String::as_bytes).collect();
+        let batch = RecordBatch::try_from_iter([
+            (
+                "s",
+                Arc::new(arrow::array::StringViewArray::from_iter_values(&values)) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(arrow::array::BinaryViewArray::from_iter_values(bytes)) as ArrayRef,
+            ),
+        ])
+        .expect("batch");
+        let max = encode_inline_rows(&batch, usize::MAX).expect("encode")[0].len() / 4 + 4096;
+        let requests = encode_inline_rows(&batch, max).expect("encode");
+        assert_eq!(requests.len(), 4);
+        let mut read = Vec::new();
+        for request in &requests {
+            assert!(request.len() <= max, "{} > {max}", request.len());
+            read.extend(decode_inline_rows(request).expect("decode").1);
+        }
+        assert_eq!(
+            arrow::compute::concat_batches(batch.schema_ref(), &read).expect("concat"),
+            batch
+        );
+    }
+
+    /// Text that many rows of a view column share is sent once, as the
+    /// profiles store builds it, not once for each row.
+    #[test]
+    fn inline_rows_that_share_text_send_it_once() {
+        let shared = "x".repeat(64 * 1024);
+        let mut builder = arrow::array::StringViewBuilder::new().with_deduplicate_strings();
+        for _ in 0..2048 {
+            builder.append_value(&shared);
+        }
+        let batch = RecordBatch::try_from_iter([("s", Arc::new(builder.finish()) as ArrayRef)])
+            .expect("batch");
+        let requests = encode_inline_rows(&batch, MAX_INLINE_ROWS_BYTES).expect("encode");
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].len() < 1024 * 1024, "{}", requests[0].len());
+        let (_, rows) = decode_inline_rows(&requests[0]).expect("decode");
+        assert!(rows == [batch], "the rows read back differ");
+    }
+
+    /// Texts that neighbouring rows share, as profiles share stacks, take
+    /// their bytes once in each request they are split into.
+    #[test]
+    fn inline_rows_that_share_texts_split_without_a_copy_for_each_row() {
+        let texts: Vec<String> = (0..64).map(|i| format!("{i:0>16384}")).collect();
+        let distinct: usize = texts.iter().map(String::len).sum();
+        let mut builder = arrow::array::StringViewBuilder::new().with_deduplicate_strings();
+        for text in &texts {
+            for _ in 0..16 {
+                builder.append_value(text);
+            }
+        }
+        builder.append_null();
+        let batch = RecordBatch::try_from_iter_with_nullable([(
+            "s",
+            Arc::new(builder.finish()) as _,
+            true,
+        )])
+        .expect("batch");
+        let max = 256 * 1024;
+        let requests = encode_inline_rows(&batch, max).expect("encode");
+        assert!(requests.len() > 1);
+        assert!(requests.iter().all(|request| request.len() <= max));
+        let sent: usize = requests.iter().map(Vec::len).sum();
+        assert!(sent < 2 * distinct, "{sent} bytes sent for {distinct}");
+        let read: Vec<RecordBatch> = requests
+            .iter()
+            .flat_map(|request| decode_inline_rows(request).expect("decode").1)
+            .collect();
+        let read = arrow::compute::concat_batches(batch.schema_ref(), &read).expect("concat");
+        assert!(read == batch, "the rows read back differ");
+    }
+
+    /// Every kind of value reads back as it was after its batch, itself a
+    /// slice, is split down to single rows: NULLs, empty and inline texts,
+    /// shared and distinct ones, and parts that hold NULLs alone.
+    #[test]
+    fn inline_rows_of_every_kind_read_back_from_split_view_columns() {
+        let long = "y".repeat(500);
+        let texts = [
+            Some("before the slice, and long"),
+            Some(""),
+            None,
+            Some("twelve bytes"),
+            Some("thirteen byte"),
+            Some(long.as_str()),
+            Some(long.as_str()),
+            None,
+            Some("thirteen byte"),
+            None,
+            None,
+            None,
+            None,
+        ];
+        let mut text = arrow::array::StringViewBuilder::new().with_deduplicate_strings();
+        let mut bytes = arrow::array::BinaryViewBuilder::new();
+        for value in texts {
+            text.append_option(value);
+            bytes.append_option(value.map(str::as_bytes));
+        }
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("s", Arc::new(text.finish()) as ArrayRef, true),
+            ("b", Arc::new(bytes.finish()) as ArrayRef, true),
+        ])
+        .expect("batch")
+        .slice(1, texts.len() - 1);
+        for (max, one_per_row) in [(1, true), (1500, false), (usize::MAX, false)] {
+            let requests = encode_inline_rows(&batch, max).expect("encode");
+            assert_eq!(requests.len() == batch.num_rows(), one_per_row);
+            let read: Vec<RecordBatch> = requests
+                .iter()
+                .flat_map(|request| decode_inline_rows(request).expect("decode").1)
+                .collect();
+            let read = arrow::compute::concat_batches(batch.schema_ref(), &read).expect("concat");
+            assert_eq!(read, batch, "requests of at most {max} bytes");
+        }
+    }
+
+    /// A NULL row of a compacted column points at no text, whatever the rows
+    /// around it hold.
+    #[test]
+    fn null_rows_of_a_compacted_view_column_point_at_no_text() {
+        let one = arrow::array::StringViewArray::from(vec!["z".repeat(4096)]);
+        // `take` leaves its NULL rows pointing at the first text.
+        let rows = UInt32Array::from(vec![Some(0), None, None]);
+        let column = arrow::compute::take(&one, &rows, None).expect("take");
+        assert_ne!(column.as_string_view().views()[1], 0);
+        let batch = RecordBatch::try_from_iter_with_nullable([("s", column, true)]).expect("batch");
+        for part in [false, true] {
+            let compacted = compact_views(&batch, part).expect("compact");
+            assert_eq!(compacted, batch);
+            let views = compacted.column(0).as_string_view().views().to_vec();
+            assert_ne!(views[0], 0);
+            assert_eq!(views[1..], [0, 0], "part: {part}");
+        }
+    }
+
+    /// A text shared by many rows is read once for each split, however many
+    /// rows share it: 8,192 rows of one 16 MiB text are 128 GiB of values.
+    #[test]
+    fn splitting_rows_that_share_a_large_text_does_not_read_it_for_each_row() {
+        let shared = "x".repeat(16 * 1024 * 1024);
+        let mut texts = arrow::array::StringViewBuilder::new();
+        let block = texts.append_block(Buffer::from(shared.into_bytes()));
+        texts
+            .try_append_view(block, 0, 16 * 1024 * 1024)
+            .expect("the shared text");
+        let one = texts.finish();
+        let rows = UInt32Array::from(vec![0; 8192]);
+        let texts = arrow::compute::take(&one, &rows, None).expect("take");
+        let own: ArrayRef = Arc::new(arrow::array::StringArray::from_iter_values(
+            (0..8192).map(|i| format!("{i:0>2560}")),
+        ));
+        let batch = RecordBatch::try_from_iter([("s", texts), ("own", own)]).expect("batch");
+        let started = std::time::Instant::now();
+        let requests = encode_inline_rows(&batch, MAX_INLINE_ROWS_BYTES).expect("encode");
+        assert_eq!(requests.len(), 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Rows that would take more than one append sends are refused, not held.
+    #[test]
+    fn inline_rows_past_what_one_append_sends_are_refused() {
+        // One 40 MiB text shared by 32 rows: over a request's bound together,
+        // so each row would carry its own copy.
+        let shared = "x".repeat(40 * 1024 * 1024);
+        let mut builder = arrow::array::StringViewBuilder::new().with_deduplicate_strings();
+        for _ in 0..32 {
+            builder.append_value(&shared);
+        }
+        let batch = RecordBatch::try_from_iter([("s", Arc::new(builder.finish()) as ArrayRef)])
+            .expect("batch");
+        let error = encode_inline_rows(&batch, MAX_INLINE_ROWS_BYTES)
+            .map(|requests| requests.len())
+            .expect_err("32 copies of 40 MiB are refused");
+        assert!(
+            error.to_string().contains("they take more than 512 MiB"),
+            "{error}"
+        );
     }
 
     /// Rows too large for one inline append request are split into several,

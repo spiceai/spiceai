@@ -143,13 +143,10 @@ pub(crate) async fn loaded_checkpoint_schema(dataset: &Dataset) -> Option<Schema
 /// engine keeps the wait-for-first-write behavior.
 pub(crate) fn registers_from_acceleration(
     acceleration: Option<&Acceleration>,
-    source: &dyn DataConnector,
+    source: &SinkConnector,
 ) -> bool {
     acceleration.is_some_and(|settings| settings.engine == Engine::Cayenne)
-        && source
-            .as_any()
-            .downcast_ref::<SinkConnector>()
-            .is_some_and(SinkConnector::has_known_schema)
+        && source.has_known_schema()
 }
 
 /// What the connector a dataset of `spec` loads with stores ([`SinkConnector::stores`]): the
@@ -193,6 +190,8 @@ pub struct SinkConnector {
     /// already stores for this dataset, or a fixed schema such as the OTLP logs store's, rather
     /// than the bare [`placeholder_schema`]. Read by [`registers_from_acceleration`].
     schema_known: bool,
+    /// Whether the dataset's first write registers it through this connector.
+    from_first_write: bool,
     /// The OpenTelemetry signal the dataset stores, as it loaded. Exports are routed by it
     /// to the table serving the dataset, even after an edit its connector refused.
     stores: Option<LoadedStore>,
@@ -205,6 +204,7 @@ impl SinkConnector {
             schema,
             table_constraints: Constraints::new_unverified(vec![]),
             schema_known: false,
+            from_first_write: false,
             stores: None,
         }
     }
@@ -214,6 +214,22 @@ impl SinkConnector {
     pub(crate) fn storing(mut self, store: impl Into<Option<LoadedStore>>) -> Self {
         self.stores = store.into();
         self
+    }
+
+    /// The connector through which the first write to a dataset registers it, with the schema
+    /// of that write.
+    #[must_use]
+    pub(crate) fn from_first_write(schema: SchemaRef) -> Self {
+        Self {
+            from_first_write: true,
+            ..Self::new(schema)
+        }
+    }
+
+    /// Whether the dataset's first write registers it through this connector.
+    #[must_use]
+    pub(crate) fn is_from_first_write(&self) -> bool {
+        self.from_first_write
     }
 
     /// The OpenTelemetry signal the dataset stores, as it loaded.
@@ -326,8 +342,18 @@ impl DataConnectorFactory for SinkConnectorFactory {
                 ConnectorComponent::Catalog(_) => None,
             };
 
+            // The metrics store schema is fixed, so a deprecated `otlp_metrics: all` dataset
+            // with no checkpoint yet is registered at load and answers queries before its
+            // first export.
+            let stores_metrics = matches!(
+                &params.component,
+                ConnectorComponent::Dataset(spec) if sets_deprecated_metrics_param(spec)
+            );
             let mut connector = match checkpoint_schema {
                 Some(schema) => SinkConnector::with_known_schema(schema),
+                None if stores_metrics => SinkConnector::with_known_schema(Arc::clone(
+                    &crate::opentelemetry_store::METRICS_STORE_SCHEMA,
+                )),
                 None => SinkConnector::new(placeholder_schema()),
             };
             if let ConnectorComponent::Dataset(spec) = &params.component {

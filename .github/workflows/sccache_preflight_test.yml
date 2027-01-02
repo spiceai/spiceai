@@ -21,6 +21,9 @@ on:
     paths:
       - '.github/actions/setup-sccache/action.yml'
       - '.github/actions/setup-sccache/verify_compiler_cache.sh'
+      - '.github/actions/setup-sccache/show_compiler_cache_stats.sh'
+      - '.github/actions/setup-sccache/check_compiler_cache_round_trip.sh'
+      - '.github/store-policies/compiler-cache.json'
       - 'scripts/test_sccache_preflight.sh'
       - 'scripts/check_sccache_call_sites.py'
       # Any workflow or action manifest: a call site that omits the cache credentials is a
@@ -35,6 +38,9 @@ on:
     paths:
       - '.github/actions/setup-sccache/action.yml'
       - '.github/actions/setup-sccache/verify_compiler_cache.sh'
+      - '.github/actions/setup-sccache/show_compiler_cache_stats.sh'
+      - '.github/actions/setup-sccache/check_compiler_cache_round_trip.sh'
+      - '.github/store-policies/compiler-cache.json'
       - 'scripts/test_sccache_preflight.sh'
       - 'scripts/check_sccache_call_sites.py'
       # Any workflow or action manifest: a call site that omits the cache credentials is a
@@ -43,6 +49,9 @@ on:
       # endpoint to `setup-sccache` while dropping the credentials their callers passed.
       - '.github/workflows/*.yml'
       - '.github/actions/*/action.yml'
+  # The round trip alone: only a merge group has the prefix the merge queue's builds share.
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 concurrency:
@@ -56,6 +65,7 @@ jobs:
   test-sccache-preflight:
     environment: secret-free
     name: Unit tests for the compiler-cache pre-flight
+    if: github.event_name != 'merge_group'
     # GitHub-hosted on purpose: this is a sub-second check and must not queue
     # behind the self-hosted pool whose cache it is about.
     runs-on: ubuntu-24.04
@@ -78,3 +88,66 @@ jobs:
       # never supplied credentials for it to sign with; only the call sites show that.
       - name: Check every compiler-cache call site passes credentials
         run: python3 scripts/check_sccache_call_sites.py
+
+  compiler-cache-round-trip:
+    name: Compiler cache round trip
+    # What the stub above cannot show: that the store accepts the compiler cache's session policy,
+    # and that sccache stores an object with those credentials under this run's prefix and reads
+    # it back. In a merge group that prefix is the one the merge queue's builds share. Not on
+    # trunk, whose builds take nothing from the store's compiler cache, and not for a fork or
+    # Dependabot, whose runs get no OIDC token.
+    if: >-
+      vars.TEST_MINIO_ENDPOINT != '' && github.ref != 'refs/heads/trunk'
+      && github.actor != 'dependabot[bot]'
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    environment: secret-free
+    runs-on: spiceai-dev-runners
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # RustFS credentials over OIDC
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up cc
+        uses: $/.github/actions/setup-cc
+
+      - name: Get RustFS credentials for the compiler cache
+        id: compiler-cache
+        uses: $/.github/actions/rustfs-credentials
+        with:
+          endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          session-policy: compiler-cache
+          export-env: 'false'
+
+      - name: Set up sccache
+        uses: $/.github/actions/setup-sccache
+        with:
+          minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          minio_access_key: ${{ steps.compiler-cache.outputs.access-key-id }}
+          minio_secret_key: ${{ steps.compiler-cache.outputs.secret-access-key }}
+          minio_session_token: ${{ steps.compiler-cache.outputs.session-token }}
+
+      - name: Store an object and read it back
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          if [[ "${SCCACHE_SETUP:-}" != "true" ]]; then
+            echo "::error::The compiler cache was not set up, so there is nothing to check."
+            exit 1
+          fi
+          # From the event, not from what setup-sccache chose: a merge group of trunk must be on
+          # the prefix the merge queue's builds share, and any other run on its own ref's.
+          if [[ "${GITHUB_EVENT_NAME}" == merge_group && "${GITHUB_REF}" == refs/heads/gh-readonly-queue/trunk/* ]]; then
+            prefix="untrusted/${GITHUB_REPOSITORY_ID}/merge-queue-v1/"
+          else
+            prefix="untrusted/${GITHUB_REPOSITORY_ID}/${GITHUB_REF}/"
+          fi
+          COMPILER_CACHE_LOCATION="s3, name: sccache, prefix: /${prefix}" \
+            bash .github/actions/setup-sccache/check_compiler_cache_round_trip.sh
+
+      - name: Show sccache stats
+        if: always() && env.SCCACHE_SETUP == 'true'
+        run: bash .github/actions/setup-sccache/show_compiler_cache_stats.sh

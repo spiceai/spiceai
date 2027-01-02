@@ -35,7 +35,7 @@ limitations under the License.
 use crate::catalog::MetadataCatalog;
 use crate::provider::Error;
 use crate::provider::retention::extract_retention_column_and_threshold;
-use crate::provider::table::CayenneTableProvider;
+use crate::provider::table::{CayenneTableProvider, DeletionRequestSource};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use data_components::delete::DeletionSink;
@@ -50,7 +50,6 @@ use datafusion_expr::Expr;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::Mutex as TokioMutex;
 
 /// Result from file-based deletion, including metadata for post-delete cleanup.
 #[derive(Debug)]
@@ -71,6 +70,8 @@ struct DeletionCheckScanResult {
     files: Vec<(ObjectMeta, Option<usize>)>,
     /// `true` when every file in the table matched — the table is fully expired.
     all_matched: bool,
+    /// Whether the table held no file at all.
+    no_files: bool,
 }
 
 /// Whether a file's statistics for the retention column prove that retention
@@ -133,8 +134,6 @@ pub struct FileBasedDeletionSink {
     table_path: String,
     /// Shared runtime environment for cache invalidation after file deletion.
     runtime_env: Arc<RuntimeEnv>,
-    /// Shared write lock to prevent concurrent writes/refreshes from racing with deletions.
-    write_lock: Arc<TokioMutex<()>>,
     /// Shared listing fence. Acquired in write mode during physical file
     /// deletion so concurrent scans cannot begin plan-build against a
     /// listing that includes a file we are about to unlink. Without this,
@@ -142,6 +141,8 @@ pub struct FileBasedDeletionSink {
     /// fence, and then fail with `NotFound` when its plan executes against
     /// a file retention just removed.
     listing_fence: Arc<tokio::sync::RwLock<()>>,
+    /// Who asked for the delete.
+    source: DeletionRequestSource,
 }
 
 impl FileBasedDeletionSink {
@@ -159,8 +160,9 @@ impl FileBasedDeletionSink {
     ///   used for orphaned-DV cleanup (current-snapshot lookup + deletion-index prune).
     /// * `table_path` - Table base path for snapshot directory construction.
     /// * `runtime_env` - Shared runtime environment for cache invalidation.
+    /// * `source` - Who asked for the delete.
     #[expect(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         listing_table: Arc<ArcSwap<ListingTable>>,
         filter: Expr,
         table_name: String,
@@ -170,8 +172,8 @@ impl FileBasedDeletionSink {
         provider: CayenneTableProvider,
         table_path: String,
         runtime_env: Arc<RuntimeEnv>,
-        write_lock: Arc<TokioMutex<()>>,
         listing_fence: Arc<tokio::sync::RwLock<()>>,
+        source: DeletionRequestSource,
     ) -> Self {
         Self {
             listing_table,
@@ -183,8 +185,8 @@ impl FileBasedDeletionSink {
             provider,
             table_path,
             runtime_env,
-            write_lock,
             listing_fence,
+            source,
         }
     }
 
@@ -246,6 +248,7 @@ impl FileBasedDeletionSink {
 
         Ok(DeletionCheckScanResult {
             all_matched: !eligible.is_empty() && eligible.len() == total_files,
+            no_files: total_files == 0,
             files: eligible,
         })
     }
@@ -283,6 +286,7 @@ impl FileBasedDeletionSink {
                 break;
             };
             // Delete the file from the object store. This does not invalidate the listing table cache; cache invalidation is handled separately.
+            crate::provider::finish_when_dropped::commit_may_start();
             match object_store.delete(&meta.location).await {
                 Ok(()) => {
                     total_rows = total_rows.saturating_add(rows);
@@ -386,6 +390,42 @@ impl FileBasedDeletionSink {
         }
     }
 
+    /// The expired files of each protected snapshot, and the snapshots that removing
+    /// them empties. Registers an empty snapshot if none would be left and the main
+    /// snapshot keeps files ([`Self::replace_last_protected_snapshot`]).
+    async fn plan_protected_deletions(
+        &self,
+        ctx: &SessionContext,
+        retention_col: &str,
+        threshold: &ScalarValue,
+        main_keeps_files: bool,
+    ) -> crate::provider::Result<(
+        Vec<(Arc<ListingTable>, DeletionCheckScanResult)>,
+        Vec<String>,
+    )> {
+        let snapshot_tables = if self.provider.is_position_based() {
+            Vec::new()
+        } else {
+            self.provider.build_protected_snapshot_listing_tables()?
+        };
+        let mut emptied = Vec::new();
+        let mut scans = Vec::with_capacity(snapshot_tables.len());
+        for (snapshot_id, _, snapshot_table) in snapshot_tables {
+            let scan = self
+                .retention_eligible_files(ctx, &snapshot_table, retention_col, threshold)
+                .await?;
+            // One that holds no file only hides superseded rows of the main snapshot.
+            if scan.all_matched || (scan.no_files && !main_keeps_files) {
+                emptied.push(snapshot_id);
+            }
+            scans.push((snapshot_table, scan));
+        }
+        if main_keeps_files {
+            self.replace_last_protected_snapshot(&emptied).await?;
+        }
+        Ok((scans, emptied))
+    }
+
     /// Internal implementation that returns structured deletion results
     /// including cleanup metadata for post-delete operations.
     pub(crate) async fn delete_from_internal(
@@ -436,11 +476,34 @@ impl FileBasedDeletionSink {
         let mut total_deleted_rows: u64 = 0;
         let mut invalidated_snapshot_urls = Vec::new();
 
-        // 1. Discover and delete eligible files from the main listing table
+        // 1. Discover eligible files in the main listing table and in the protected
+        // snapshot tables. Resolve listings here, inside `write_lock`, so a snapshot
+        // published after plan build is not invisible to this delete (#14217).
         let main_scan = self
             .retention_eligible_files(&ctx, &listing_table, &col_name, &threshold)
             .await?;
+        let main_keeps_files = !(main_scan.all_matched || main_scan.no_files);
+        let protected = self
+            .plan_protected_deletions(&ctx, &col_name, &threshold, main_keeps_files)
+            .await;
+        let (protected_scans, emptied_snapshot_ids) = match protected {
+            Ok(planned) => planned,
+            // The main snapshot's files go without the rest, which frees space on a
+            // full volume.
+            Err(error)
+                if matches!(self.source, DeletionRequestSource::TimeRetention)
+                    && !main_scan.files.is_empty() =>
+            {
+                tracing::warn!(
+                    "Failed to remove some expired files of dataset '{}' (cayenne), so they keep using disk space until a later retention check removes them. Cause: {error}",
+                    self.table_name
+                );
+                (Vec::new(), Vec::new())
+            }
+            Err(error) => return Err(error),
+        };
 
+        // 2. Delete them.
         if !main_scan.files.is_empty() {
             let rows = self
                 .delete_eligible_files(&main_scan.files, object_store.as_ref(), "main")
@@ -451,51 +514,18 @@ impl FileBasedDeletionSink {
                 invalidated_snapshot_urls.push(url.as_str().to_string());
             }
         }
-
-        // 2. Discover and delete eligible files from protected snapshot tables.
-        // Resolve listings here, inside `write_lock`, so a snapshot published
-        // after plan build is not invisible to this delete (#14217).
-        let mut emptied_snapshot_ids = Vec::new();
-        let protected_snapshot_tables = if self.provider.is_position_based() {
-            None
-        } else {
-            Some(
-                self.provider
-                    .build_protected_snapshot_listing_tables()?
-                    .into_iter()
-                    .map(|(snapshot_id, _, table)| (snapshot_id, table))
-                    .collect::<Vec<_>>(),
-            )
-        };
-
-        for (idx, (snapshot_id, snapshot_table)) in
-            protected_snapshot_tables.iter().flatten().enumerate()
-        {
-            let scan_result = self
-                .retention_eligible_files(&ctx, snapshot_table, &col_name, &threshold)
-                .await?;
-
-            if scan_result.files.is_empty() {
+        for (idx, (snapshot_table, scan)) in protected_scans.iter().enumerate() {
+            if scan.files.is_empty() {
                 continue;
             }
-
             let source = format!("snapshot[{idx}]");
             let rows = self
-                .delete_eligible_files(&scan_result.files, object_store.as_ref(), &source)
+                .delete_eligible_files(&scan.files, object_store.as_ref(), &source)
                 .await?;
             total_deleted_rows = total_deleted_rows.saturating_add(rows);
 
             if let Some(url) = snapshot_table.table_paths().first() {
                 invalidated_snapshot_urls.push(url.as_str().to_string());
-            }
-
-            if scan_result.all_matched {
-                tracing::debug!(
-                    table = %self.table_name,
-                    snapshot_id,
-                    "Protected snapshot fully emptied by file-based retention"
-                );
-                emptied_snapshot_ids.push(snapshot_id.clone());
             }
         }
 
@@ -520,20 +550,22 @@ impl DeletionSink for FileBasedDeletionSink {
         &self,
         _context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        // Acquire write lock to prevent racing with concurrent inserts or catalog refreshes.
+        // Prevents racing with concurrent inserts or catalog refreshes.
         let _write_guard = if crate::provider::write_lock_held::is_held() {
             None
         } else {
-            Some(self.write_lock.lock().await)
+            Some(self.lock_write().await?)
         };
         self.provider.ensure_publication_outcome_known()?;
         // The delete runs until this drops (`crate::provider::hand_over`).
         let _permit = self.provider.admit_write()?;
         // Materialize pending inline rows in THIS hold so retention sees the
         // same files the later listing scan will delete (#14217).
-        self.provider
-            .checkpoint_inlined_data_if_present_for_delete()
-            .await?;
+        if !self.leaves_inline_rows() {
+            self.provider
+                .checkpoint_inlined_data_if_present_for_delete()
+                .await?;
+        }
         // Acquire the listing fence in write mode so new scan plan-builds
         // cannot resolve a file listing while we are physically unlinking
         // files. In-flight scans that already released their read fence
@@ -574,6 +606,67 @@ impl DeletionSink for FileBasedDeletionSink {
 }
 
 impl FileBasedDeletionSink {
+    /// Whether this delete leaves the inline rows to a later pass: scheduled
+    /// retention does while a staged write replaces one of them. Reads hide the
+    /// expired rows meanwhile, and the files it removes hold no inline row.
+    fn leaves_inline_rows(&self) -> bool {
+        matches!(self.source, DeletionRequestSource::TimeRetention)
+            && self.provider.pending_inline_tombstones() > 0
+    }
+
+    /// `write_lock`. A client's delete takes it once no staged write replaces an
+    /// inline row, because it must reach the inline rows.
+    async fn lock_write(&self) -> crate::provider::Result<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = self.provider.write_lock_arc().lock_owned().await;
+        if self.provider.pending_inline_tombstones() == 0 || self.leaves_inline_rows() {
+            return Ok(guard);
+        }
+        drop(guard);
+        self.provider
+            .lock_write_for_retention("the delete")
+            .await?
+            .ok_or_else(|| Error::DataFusion {
+                source: datafusion_common::DataFusionError::Execution(format!(
+                    "Failed to delete from dataset '{}' (cayenne): an earlier change to the dataset did not finish, so the delete was not applied. Restart Spice to complete that change, then retry the delete",
+                    self.table_name
+                )),
+            })
+    }
+
+    /// Adds an empty protected snapshot when `emptied` names every one there is,
+    /// before their files are deleted.
+    ///
+    /// A scan hides the main snapshot's superseded rows only beside a protected
+    /// snapshot: with none left it takes a key's re-insert to be in the main
+    /// snapshot, and would show the version that the expired row replaced.
+    /// Compaction folds the empty snapshot with the rest. It is a new one because a
+    /// rewrite that read an emptied snapshot aborts only if that snapshot is gone.
+    async fn replace_last_protected_snapshot(
+        &self,
+        emptied: &[String],
+    ) -> crate::provider::Result<()> {
+        let protected = self.protected_snapshots.load_full();
+        if protected.keys().any(|id| !emptied.contains(id)) {
+            return Ok(());
+        }
+        let Some(sequence) = protected.values().min().copied() else {
+            return Ok(());
+        };
+        let snapshot_id = uuid::Uuid::now_v7().to_string();
+        self.provider
+            .ensure_local_snapshot_dir(&snapshot_id)
+            .await?;
+        self.catalog
+            .set_snapshot_sequence(&self.table_id, &snapshot_id, sequence, None)
+            .await?;
+        self.protected_snapshots.rcu(|current| {
+            let mut with_empty = (**current).clone();
+            with_empty.insert(snapshot_id.clone(), sequence);
+            Arc::new(with_empty)
+        });
+        Ok(())
+    }
+
     /// Clean up protected snapshots that were fully emptied by file-based retention.
     ///
     /// For each emptied snapshot:
