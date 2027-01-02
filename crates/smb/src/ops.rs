@@ -17,15 +17,17 @@ limitations under the License.
 //! High-level SMB file operations.
 
 use std::io;
-use std::sync::Arc;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 
-use crate::client::SmbClient;
+use crate::client::{SmbClient, is_connection_lost};
 use crate::pool::SmbPool;
 use crate::protocol::{
-    CREATE_OPTION_DELETE_ON_CLOSE, CreateDisposition, CreateOptions, DesiredAccess, ShareAccess,
+    CREATE_OPTION_DELETE_ON_CLOSE, CloseResponse, CreateDisposition, CreateOptions, CreateResponse,
+    DesiredAccess, DirectoryEntry, ShareAccess,
 };
 
 /// Maximum size for a single `get_object` / `copy_object` buffered read.
@@ -130,6 +132,40 @@ impl ShareSession {
                 "all SMB pool connections poisoned and reconnect failed",
             )
         }))
+    }
+
+    /// Run a read on a picked connection, and again on another one while the server
+    /// has closed the picked one. A server closes idle connections without notice,
+    /// so every connection of the pool can turn out closed before one reconnects.
+    ///
+    /// The read runs in a task of its own. A caller that stops waiting (a cancelled
+    /// query) would otherwise cut it off between a request and its response, and
+    /// close a connection that other reads share. The task sees that nobody waits
+    /// through [`Caller`], and still closes the file it opened.
+    async fn read_with_retry<T, Fut>(
+        &self,
+        read: impl Fn(Arc<SmbClient>, u32, Caller) -> Fut + Send + Sync,
+    ) -> io::Result<T>
+    where
+        Fut: Future<Output = io::Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let waiting = Arc::new(());
+        let mut retries = self.pool.size();
+        loop {
+            let (client, tree_id) = self.pick().await?;
+            let read = tokio::spawn(read(client, tree_id, Caller(Arc::downgrade(&waiting))));
+            let result = read
+                .await
+                .unwrap_or_else(|e| Err(io::Error::other(format!("SMB read task failed: {e}"))));
+            match result {
+                Err(e) if retries > 0 && is_connection_lost(&e) => {
+                    tracing::debug!(target: "smb", "reading again on another connection: {e}");
+                    retries -= 1;
+                }
+                result => return result,
+            }
+        }
     }
 
     #[must_use]
@@ -304,24 +340,12 @@ impl ShareSession {
         &self,
         dir_path: &str,
     ) -> io::Result<(Vec<ObjectInfo>, Vec<String>)> {
-        let (client, tree_id) = self.pick().await?;
-        let smb_path = to_smb_path(dir_path);
-
-        let dir = client
-            .create(
-                tree_id,
-                &smb_path,
-                DesiredAccess::GenericRead as u32 | DesiredAccess::ReadAttributes as u32,
-                ShareAccess::All as u32,
-                CreateDisposition::Open as u32,
-                CreateOptions::DirectoryFile as u32,
-            )
+        let smb_path: Arc<str> = to_smb_path(dir_path).into();
+        let entries = self
+            .read_with_retry(|client, tree_id, caller| {
+                read_directory(client, tree_id, Arc::clone(&smb_path), caller)
+            })
             .await?;
-
-        let entries = client.query_directory(tree_id, &dir.file_id, "*").await;
-        let _ = client.close(tree_id, &dir.file_id).await;
-
-        let entries = entries?;
 
         let prefix = dir_path.trim_end_matches('/');
 
@@ -438,53 +462,13 @@ impl ShareSession {
             return Ok(Vec::new());
         }
 
-        let (client, tree_id) = self.pick().await?;
-        let smb_path = to_smb_path(key);
+        let smb_path: Arc<str> = to_smb_path(key).into();
         let max_read = self.pool.max_read_size;
-
-        let file = client
-            .create(
-                tree_id,
-                &smb_path,
-                DesiredAccess::GenericRead as u32,
-                ShareAccess::All as u32,
-                CreateDisposition::Open as u32,
-                CreateOptions::NonDirectoryFile as u32,
-            )
-            .await?;
-
-        let total = end - start;
-        let mut data = Vec::with_capacity(total as usize);
-        let mut offset = start;
-        while offset < end {
-            let remaining = end - offset;
-            let request = u32::try_from(remaining.min(u64::from(max_read))).unwrap_or(max_read);
-            let chunk = client.read(tree_id, &file.file_id, offset, request).await?;
-            if chunk.is_empty() {
-                break;
-            }
-            offset += chunk.len() as u64;
-            data.extend_from_slice(&chunk);
-        }
-
-        let _ = client.close(tree_id, &file.file_id).await;
-
-        // The caller asked for `[start, end)` and the object-store contract
-        // requires returning exactly that many bytes — surface a short read
-        // as `UnexpectedEof` instead of returning the partial buffer (which
-        // would silently truncate query results if the file shrinks during
-        // the read).
-        if (data.len() as u64) < total {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!(
-                    "SMB object {smb_path}: range read returned {} of {total} requested bytes",
-                    data.len()
-                ),
-            ));
-        }
-
-        Ok(data)
+        self.read_with_retry(|client, tree_id, caller| {
+            let smb_path = Arc::clone(&smb_path);
+            read_range(client, tree_id, smb_path, start..end, max_read, caller)
+        })
+        .await
     }
 
     /// Put object (write file). Uses compound Create+Write+Close for small
@@ -606,17 +590,11 @@ impl ShareSession {
 
     /// Head object (metadata only). Compound Create+Close in 1 round trip.
     pub async fn head_object(&self, key: &str) -> io::Result<ObjectMeta> {
-        let (client, tree_id) = self.pick().await?;
-        let smb_path = to_smb_path(key);
-        let (cr, _) = client
-            .create_close(
-                tree_id,
-                &smb_path,
-                DesiredAccess::ReadAttributes as u32,
-                ShareAccess::All as u32,
-                CreateDisposition::Open as u32,
-                CreateOptions::NonDirectoryFile as u32,
-            )
+        let smb_path: Arc<str> = to_smb_path(key).into();
+        let (cr, _) = self
+            .read_with_retry(|client, tree_id, _| {
+                read_attributes(client, tree_id, Arc::clone(&smb_path))
+            })
             .await?;
 
         Ok(ObjectMeta {
@@ -825,6 +803,112 @@ impl ShareSession {
 
         client.ensure_dirs(tree_id, &dirs).await
     }
+}
+
+/// Whoever waits for a read; gone once the caller stopped waiting.
+struct Caller(Weak<()>);
+
+impl Caller {
+    fn is_gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
+
+async fn read_attributes(
+    client: Arc<SmbClient>,
+    tree_id: u32,
+    smb_path: Arc<str>,
+) -> io::Result<(CreateResponse, CloseResponse)> {
+    client
+        .create_close(
+            tree_id,
+            &smb_path,
+            DesiredAccess::ReadAttributes as u32,
+            ShareAccess::All as u32,
+            CreateDisposition::Open as u32,
+            CreateOptions::NonDirectoryFile as u32,
+        )
+        .await
+}
+
+async fn read_directory(
+    client: Arc<SmbClient>,
+    tree_id: u32,
+    smb_path: Arc<str>,
+    caller: Caller,
+) -> io::Result<Vec<DirectoryEntry>> {
+    let dir = client
+        .create(
+            tree_id,
+            &smb_path,
+            DesiredAccess::GenericRead as u32 | DesiredAccess::ReadAttributes as u32,
+            ShareAccess::All as u32,
+            CreateDisposition::Open as u32,
+            CreateOptions::DirectoryFile as u32,
+        )
+        .await?;
+    let entries = client
+        .query_directory_while(tree_id, &dir.file_id, "*", || !caller.is_gone())
+        .await;
+    let _ = client.close(tree_id, &dir.file_id).await;
+    entries
+}
+
+async fn read_range(
+    client: Arc<SmbClient>,
+    tree_id: u32,
+    smb_path: Arc<str>,
+    range: Range<u64>,
+    max_read: u32,
+    caller: Caller,
+) -> io::Result<Vec<u8>> {
+    let Range { start, end } = range;
+    let file = client
+        .create(
+            tree_id,
+            &smb_path,
+            DesiredAccess::GenericRead as u32,
+            ShareAccess::All as u32,
+            CreateDisposition::Open as u32,
+            CreateOptions::NonDirectoryFile as u32,
+        )
+        .await?;
+
+    let total = end - start;
+    let mut data = Vec::with_capacity(total as usize);
+    let mut offset = start;
+    while offset < end {
+        if caller.is_gone() {
+            break;
+        }
+        let remaining = end - offset;
+        let request = u32::try_from(remaining.min(u64::from(max_read))).unwrap_or(max_read);
+        let chunk = client.read(tree_id, &file.file_id, offset, request).await?;
+        if chunk.is_empty() {
+            break;
+        }
+        offset += chunk.len() as u64;
+        data.extend_from_slice(&chunk);
+    }
+
+    let _ = client.close(tree_id, &file.file_id).await;
+
+    // The caller asked for `[start, end)` and the object-store contract
+    // requires returning exactly that many bytes — surface a short read
+    // as `UnexpectedEof` instead of returning the partial buffer (which
+    // would silently truncate query results if the file shrinks during
+    // the read).
+    if (data.len() as u64) < total {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "SMB object {smb_path}: range read returned {} of {total} requested bytes",
+                data.len()
+            ),
+        ));
+    }
+
+    Ok(data)
 }
 
 const PIPELINE_DEPTH: usize = 64;

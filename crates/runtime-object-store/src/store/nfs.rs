@@ -33,9 +33,9 @@ use object_store::{
 };
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, directory_and_ancestors, generic_error,
-    mount_order, path_below, process_directory_entries, process_directory_entries_shallow,
-    read_full, resolve_range,
+    DirEntry, build_byte_range, build_object_meta, directory_and_ancestors, ensure_distinct,
+    generic_error, mount_order, path_below, process_directory_entries,
+    process_directory_entries_shallow, read_full, resolve_range,
 };
 
 const STORE_NAME: &str = "NFS";
@@ -245,7 +245,7 @@ impl NFSObjectStore {
                 queue.extend(dirs);
             }
 
-            Ok(results)
+            ensure_distinct(STORE_NAME, results)
         })
         .await
         .map_err(|e| generic_error(STORE_NAME, e))?
@@ -262,7 +262,7 @@ impl NFSObjectStore {
         tokio::task::spawn_blocking(move || {
             let mount = config.connect(&format!("/{prefix_str}"))?;
             let entries = Self::list_directory_blocking(&mount, &prefix_str)?;
-            Ok(process_directory_entries_shallow(&prefix_str, entries))
+            process_directory_entries_shallow(STORE_NAME, &prefix_str, entries)
         })
         .await
         .map_err(|e| generic_error(STORE_NAME, e))?

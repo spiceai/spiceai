@@ -35,6 +35,7 @@ impl Postgres {
             name: format!("spicescript-{run_id}-{name}"),
             image: super::image("postgres", version)?,
             env: vec![("POSTGRES_PASSWORD".into(), PASSWORD.into())],
+            entrypoint: None,
             command: Some(
                 [
                     "postgres",

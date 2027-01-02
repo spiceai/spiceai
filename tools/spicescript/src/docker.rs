@@ -42,6 +42,8 @@ pub struct ContainerSpec {
     pub name: String,
     pub image: String,
     pub env: Vec<(String, String)>,
+    /// Replaces the image's entrypoint, when set.
+    pub entrypoint: Option<Vec<String>>,
     pub command: Option<Vec<String>>,
     /// Container ports to publish; each gets a free host port.
     pub ports: Vec<u16>,
@@ -191,6 +193,7 @@ impl Container {
                     .collect(),
             ),
             env: Some(spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
+            entrypoint: spec.entrypoint.clone(),
             cmd: spec.command.clone(),
             exposed_ports: Some(exposed),
             healthcheck: spec.healthcheck.clone(),
@@ -1210,6 +1213,7 @@ mod pin_tests {
             name: "spicescript-pin-test".into(),
             image: image.into(),
             env: Vec::new(),
+            entrypoint: None,
             command: None,
             ports: Vec::new(),
             healthcheck: None,
@@ -1368,6 +1372,7 @@ mod detached_create_tests {
             name: "src".into(),
             image: "img".into(),
             env: Vec::new(),
+            entrypoint: None,
             command: None,
             ports: Vec::new(),
             healthcheck: None,

@@ -54,6 +54,7 @@ impl Mysql {
             name: format!("spicescript-{run_id}-{name}"),
             image: super::image("mysql", version)?,
             env: vec![("MYSQL_ROOT_PASSWORD".into(), PASSWORD.into())],
+            entrypoint: None,
             command: Some(
                 [
                     "--gtid-mode=ON",

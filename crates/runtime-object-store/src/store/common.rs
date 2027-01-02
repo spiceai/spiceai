@@ -19,6 +19,7 @@ limitations under the License.
 //! This module provides shared functionality to reduce code duplication across
 //! network filesystem connectors.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use chrono::{DateTime, Utc};
@@ -84,12 +85,56 @@ pub fn build_full_path(parent: &str, name: &str) -> String {
     }
 }
 
+/// The location of a listed file or directory, spelled as the server names it.
+///
+/// `Path::from` percent-encodes characters such as `#`, `%`, `[`, `~` and all
+/// non-ASCII ones, and the server has no file by the encoded name. A name `Path`
+/// cannot hold as it is (one with a control character) stays encoded, so opening it
+/// fails instead of leaving the file out; [`ensure_distinct`] refuses a listing where
+/// another file has that encoded name.
+#[must_use]
+pub fn listed_location(full_path: &str) -> Path {
+    let trimmed = full_path.trim_start_matches('/');
+    Path::parse(trimmed).unwrap_or_else(|_| Path::from(trimmed))
+}
+
+/// Refuse a listing in which two files share a location: both would be read as one.
+///
+/// # Errors
+///
+/// Returns an error naming the shared location.
+pub fn ensure_distinct(
+    store: &'static str,
+    files: Vec<ObjectMeta>,
+) -> object_store::Result<Vec<ObjectMeta>> {
+    ensure_distinct_locations(store, files.iter().map(|file| &file.location))?;
+    Ok(files)
+}
+
+fn ensure_distinct_locations<'a>(
+    store: &'static str,
+    locations: impl Iterator<Item = &'a Path>,
+) -> object_store::Result<()> {
+    let mut seen = HashSet::new();
+    for location in locations {
+        if !seen.insert(location) {
+            return Err(generic_error(
+                store,
+                format!(
+                    "two files or folders are listed as '{location}', because a name holds a control character or is not valid Unicode. Rename that one"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Convert a `DirEntry` to an `ObjectMeta` for files.
 #[inline]
 #[must_use]
-pub fn entry_to_object_meta(full_path: String, entry: &DirEntry) -> ObjectMeta {
+pub fn entry_to_object_meta(full_path: &str, entry: &DirEntry) -> ObjectMeta {
     ObjectMeta {
-        location: Path::from(full_path),
+        location: listed_location(full_path),
         size: entry.size,
         last_modified: entry.last_modified,
         e_tag: None,
@@ -125,7 +170,7 @@ pub fn process_directory_entries(
         if entry.is_dir {
             dirs.push(full_path);
         } else {
-            files.push(entry_to_object_meta(full_path, &entry));
+            files.push(entry_to_object_meta(&full_path, &entry));
         }
     }
 
@@ -134,10 +179,15 @@ pub fn process_directory_entries(
 
 /// Process directory entries for a shallow listing (`list_with_delimiter`).
 /// Returns a `ListResult` with objects (files) and `common_prefixes` (directories).
+///
+/// # Errors
+///
+/// Returns an error when two files, or two directories, share a location.
 pub fn process_directory_entries_shallow(
+    store: &'static str,
     prefix: &str,
     entries: impl IntoIterator<Item = DirEntry>,
-) -> ListResult {
+) -> object_store::Result<ListResult> {
     let mut objects = Vec::new();
     let mut common_prefixes = Vec::new();
 
@@ -150,17 +200,19 @@ pub fn process_directory_entries_shallow(
 
         if entry.is_dir {
             // Directory paths are stored without trailing slashes (Path normalizes them)
-            common_prefixes.push(Path::from(full_path));
+            common_prefixes.push(listed_location(&full_path));
         } else {
-            objects.push(entry_to_object_meta(full_path, &entry));
+            objects.push(entry_to_object_meta(&full_path, &entry));
         }
     }
 
-    ListResult {
+    ensure_distinct_locations(store, objects.iter().map(|object| &object.location))?;
+    ensure_distinct_locations(store, common_prefixes.iter())?;
+    Ok(ListResult {
         common_prefixes,
         objects,
         extensions: object_store::Extensions::default(),
-    }
+    })
 }
 
 /// Resolve a `GetRange` option to a concrete byte range given the total file size.
@@ -298,6 +350,63 @@ mod tests {
         assert_eq!(build_full_path("", "file.txt"), "file.txt");
         assert_eq!(build_full_path("dir", "file.txt"), "dir/file.txt");
         assert_eq!(build_full_path("a/b/c", "file.txt"), "a/b/c/file.txt");
+    }
+
+    #[test]
+    fn a_listed_location_is_the_name_the_server_uses() {
+        for name in [
+            "100% [final]/report #2.csv",
+            "budget~1 {draft}.csv",
+            "a\u{f1}o 2026/donn\u{e9}es.csv",
+            "already%20encoded.csv",
+        ] {
+            assert_eq!(listed_location(name).as_ref(), name);
+            assert_eq!(listed_location(&format!("//{name}")).as_ref(), name);
+        }
+        assert_eq!(listed_location("bell\u{7}.csv").as_ref(), "bell%07.csv");
+    }
+
+    #[test]
+    fn two_files_with_one_location_are_refused() {
+        let list = |names: &[&str]| {
+            let entries = names
+                .iter()
+                .map(|name| DirEntry::file((*name).to_string(), 1, Utc::now()));
+            ensure_distinct("SMB", process_directory_entries("d", entries).0)
+        };
+        assert_eq!(
+            list(&["Icon\r", "bell%07.csv", "a.csv"])
+                .expect("three locations")
+                .len(),
+            3
+        );
+        let names = ["bell\u{7}", "bell%07"].map(ToString::to_string);
+        let files = names
+            .clone()
+            .map(|name| DirEntry::file(name, 1, Utc::now()));
+        let folders = names.map(DirEntry::directory);
+        for shallow in [files, folders] {
+            let err = process_directory_entries_shallow("SMB", "d", shallow)
+                .expect_err("one location for two entries");
+            assert!(
+                err.to_string()
+                    .contains("two files or folders are listed as 'd/bell%07'"),
+                "{err}"
+            );
+        }
+
+        // A store decodes a name that is not valid Unicode to U+FFFD.
+        for (names, shared) in [
+            (["bell\u{7}.csv", "bell%07.csv"], "bell%07.csv"),
+            (["row\u{fffd}.csv", "row\u{fffd}.csv"], "row\u{fffd}.csv"),
+        ] {
+            let err = list(&names).expect_err("one location for two files");
+            assert!(
+                err.to_string()
+                    .contains(&format!("two files or folders are listed as 'd/{shared}'")),
+                "{err}"
+            );
+        }
     }
 
     #[test]
@@ -468,7 +577,8 @@ mod tests {
             DirEntry::directory("..".to_string()),
         ];
 
-        let result = process_directory_entries_shallow("data", entries);
+        let result = process_directory_entries_shallow("SMB", "data", entries)
+            .expect("the files have distinct locations");
 
         assert_debug_snapshot!(result);
     }

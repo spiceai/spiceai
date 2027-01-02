@@ -39,8 +39,8 @@ use smb::{ShareSession, SmbConfig, SmbPool, WalWriter};
 use tokio::sync::{Mutex as TokioMutex, OnceCell};
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, generic_error, process_directory_entries,
-    process_directory_entries_shallow, resolve_range,
+    DirEntry, build_byte_range, build_object_meta, ensure_distinct, generic_error,
+    process_directory_entries, process_directory_entries_shallow, resolve_range,
 };
 
 const STORE_NAME: &str = "SMB";
@@ -182,7 +182,7 @@ fn reroot_meta(share: &str, meta: ObjectMeta) -> ObjectMeta {
 }
 
 fn reroot(share: &str, location: &Path) -> Path {
-    std::iter::once(PathPart::from(share))
+    std::iter::once(PathPart::parse(share).unwrap_or_else(|_| PathPart::from(share)))
         .chain(location.parts())
         .collect()
 }
@@ -381,7 +381,7 @@ impl SMBObjectStore {
             queue.extend(dirs);
         }
 
-        Ok(results)
+        ensure_distinct(STORE_NAME, results)
     }
 
     async fn list_directory_shallow(
@@ -396,7 +396,7 @@ impl SMBObjectStore {
         let entries = Self::list_dir_entries(&session, config, share, path).await?;
         Ok(reroot_listing(
             share,
-            process_directory_entries_shallow(path, entries),
+            process_directory_entries_shallow(STORE_NAME, path, entries)?,
         ))
     }
 
@@ -907,12 +907,14 @@ mod tests {
         let listing = reroot_listing(
             share,
             process_directory_entries_shallow(
+                STORE_NAME,
                 path,
                 vec![
                     DirEntry::file("sales.parquet".to_string(), 10, modified),
                     DirEntry::directory("sub".to_string()),
                 ],
-            ),
+            )
+            .expect("the files have distinct locations"),
         );
         let requested = Path::from("data/sales");
         assert_eq!(
