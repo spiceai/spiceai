@@ -689,6 +689,7 @@ async fn an_unreachable_endpoint_is_a_connection_error() {
     match model.chat_request(hi()).await {
         Err(OpenAIError::Reqwest(error)) => {
             assert!(error.is_connect(), "{error}");
+            assert!(!error.is_timeout(), "{error}");
             assert!(!error.to_string().contains("127.0.0.1"), "{error}");
         }
         other => panic!("expected a connection error, got {other:?}"),
