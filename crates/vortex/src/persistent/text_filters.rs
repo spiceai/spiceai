@@ -208,14 +208,26 @@ async fn filters_and_projections_match_datafusion(#[case] dtype: DataType) -> an
     )
     .await?;
 
-    let sql = r#"SELECT "RowId", lower("Body") AS l, strpos("Body", "Needle") AS p,
-        contains("Body", '') AS c, ends_with("Body", 'x') AS e,
-        strpos(coalesce("Body", ''), 'x') AS cp, lower(coalesce("Body", '')) AS filled
-        FROM file_rows ORDER BY "RowId""#;
-    assert_eq!(
-        rows(&session, sql).await?,
-        rows(&session, &sql.replace("file_rows", "memory_rows")).await?
-    );
+    // `lower` leaves the whole projection to DataFusion, so the scan computes only the second one.
+    for first in [r#"lower("Body")"#, r#""Body""#] {
+        let sql = format!(
+            r#"SELECT "RowId", {first} AS f, strpos("Body", "Needle") AS p,
+            contains("Body", 'x') AS c, ends_with("Body", 'x') AS e,
+            strpos(coalesce("Body", ''), 'x') AS cp FROM file_rows ORDER BY "RowId""#
+        );
+        let plan = physical_plan_display(&session, &sql).await?;
+        // Several casts of one dictionary column are computed once, above the scan.
+        assert_eq!(
+            plan.contains("ProjectionExec"),
+            matches!(dtype, DataType::Dictionary(..)),
+            "{plan}"
+        );
+        assert_eq!(
+            rows(&session, &sql).await?,
+            rows(&session, &sql.replace("file_rows", "memory_rows")).await?,
+            "{sql}"
+        );
+    }
     Ok(())
 }
 
