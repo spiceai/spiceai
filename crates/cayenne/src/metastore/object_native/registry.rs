@@ -613,6 +613,16 @@ impl ObjectNativeCatalog {
             .map(|domain| self.datasets.clone().join(domain.folder.as_str()))
     }
 
+    /// The log has switched to serving replica state. Closing the table's
+    /// write gate alone does not establish this: the outgoing writer can
+    /// still be committing its last batch.
+    pub(crate) fn serves_replica_state(&self, table_id: &str) -> bool {
+        self.for_table(table_id)
+            .inner
+            .replica
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) async fn follow_replica_view(
         &self,
         table_id: &str,

@@ -13180,6 +13180,54 @@ async fn a_scan_is_refused_when_held_rows_were_released_past_what_the_table_publ
     );
 }
 
+/// A writer that waits for its lease renewal reloads what another table of its
+/// dataset committed from the ingest log. It serves each of those rows once,
+/// beside the writes still held, and again once the renewal lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_writer_serves_the_held_rows_another_table_committed_once() {
+    const NAME: &str = "held_rows_followed";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let (_, held) = provider
+        .ingest_log()
+        .expect("the table keeps an ingest log");
+    let held = held.rows();
+    held.hold(1, held_write(&[10, 11]));
+    held.hold(2, held_write(&[12]));
+    let other = CayenneTableProviderBuilder::new(Arc::clone(provider.catalog()), ctx.runtime_env())
+        .with_object_store(ObjectStoreConfig {
+            url: url::Url::from_directory_path(&disk.data).expect("the data directory as a URL"),
+            store: crate::dataset_storage::local_directory_store(),
+        })
+        .open(NAME)
+        .await
+        .expect("open a second table of the dataset");
+    let batch = holding(
+        stage_as(&other, &[10, 11], "a", 1).await,
+        INGEST_LOG_CHECKPOINT,
+        0,
+        1,
+    );
+    assert_eq!(
+        commit_encoded(&other, &batch.encode())
+            .await
+            .expect("commit through the second table"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert!(
+        !provider.write_admission.is_replaced(),
+        "precondition: the first table may write again"
+    );
+
+    provider.table_writes.hold_until_boot_ns(0);
+    let all = rows_of([1, 10, 11, 12]);
+    assert_eq!(collect_id_value_pairs(&ctx, provider, NAME).await, all);
+    provider.table_writes.hold_until_boot_ns(u64::MAX);
+    assert_eq!(collect_id_value_pairs(&ctx, provider, NAME).await, all);
+}
+
 /// The features that the heads of the catalog's logs list, read from the objects the store
 /// holds: what any build reads before it opens a dataset.
 async fn listed_head_features(disk: &OnDisk) -> Vec<String> {

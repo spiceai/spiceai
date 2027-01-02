@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use arrow::array::Int64Array;
 use cayenne::lookup_index::IndexPersistence;
-use cayenne::metadata::{CreateTableOptions, InlinedData, ObjectStoreConfig, VortexConfig};
+use cayenne::metadata::{
+    CreateTableOptions, DeletionMode, InlinedData, ObjectStoreConfig, VortexConfig,
+};
 use cayenne::metastore::object_native::{
     Access, LeaseSettings, NativeCatalogConfig, ObjectNativeCatalog,
 };
@@ -34,6 +36,9 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::TableProvider;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::prelude::SessionContext;
+use datafusion_table_providers::util::{
+    column_reference::ColumnReference, on_conflict::OnConflict,
+};
 use futures::TryStreamExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -1032,6 +1037,155 @@ async fn inline_writes_after_a_late_renewal_are_served() {
         .expect("inline stats");
     assert_eq!(inlined.record_count, 0);
     assert_eq!(a.count_and_sum().await, expected(1..=200));
+}
+
+/// Upserts after a late renewal must keep every loaded key visible with
+/// its new value, both before and after reopening the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_upserts_after_a_late_renewal_keep_loaded_keys() {
+    let lease = Duration::from_secs(3);
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", lease).await;
+    let table = a
+        .builder(&a.data_url)
+        .create(CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: schema(),
+            primary_key: vec!["id".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            base_path: a.data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                deletion_mode: DeletionMode::Key,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create keyed table");
+    let data_url = a.data_url.clone();
+    a.ctx
+        .register_table(TABLE, Arc::new(table))
+        .expect("register");
+
+    let n_loaded: i64 = 100;
+    a.insert(1, n_loaded).await.expect("initial load");
+    let provider = a.ctx.table_provider(TABLE).await.expect("A's table");
+    let table = provider
+        .downcast_ref::<CayenneTableProvider>()
+        .expect("a Cayenne table");
+    assert_eq!(
+        table.checkpoint_inlined_data().await.expect("flush loaded"),
+        u64::try_from(n_loaded).expect("u64"),
+        "loaded keys flushed into data files"
+    );
+    assert_eq!(a.count_and_sum().await, expected(1..=n_loaded));
+
+    // Hold lease renewals until the lease lapses, then run a query to reload the head.
+    a.requests
+        .gate_reads(|path| path.as_ref().ends_with("/leases/writer.json"));
+    tokio::time::timeout(lease * 2, a.requests.wait_gated(1))
+        .await
+        .expect("a renewal reads the lease");
+    tokio::time::sleep(lease).await;
+    let refused = a
+        .insert(101, 105)
+        .await
+        .expect_err("past its lease's deadline, A sends no write");
+    assert!(table.refused_until_renewal(&refused), "{refused}");
+    assert_eq!(a.count_and_sum().await, expected(1..=n_loaded));
+
+    // Release the lease read and wait for the late renewal to land.
+    a.requests.open_reads();
+    let deadline = Instant::now() + lease;
+    while let Err(error) = table.ensure_writes_allowed() {
+        assert!(Instant::now() < deadline, "A never wrote again: {error}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Upsert 20 loaded keys (key delete + inline row) and insert 20 new keys in two batches,
+    // with a read between batches (mirroring continuous query polling after a late renewal):
+    // batch 1 populates the materialized inline cache through the reloaded watermark; batch 2
+    // extends it incrementally above that watermark, so any post-renewal write that reuses a
+    // sequence below the watermark hides the loaded keys behind its file delete vector while
+    // dropping its own replacement rows until reopen.
+    for (batch_idx, (u_lo, u_hi, i_lo, i_hi)) in [(1, 10, 101, 110), (11, 20, 111, 120)]
+        .into_iter()
+        .enumerate()
+    {
+        a.ctx
+            .sql(&format!(
+                "INSERT INTO {TABLE}                  SELECT value AS id, value * 10 + 1 AS v FROM generate_series({u_lo}, {u_hi})                  UNION ALL                  SELECT value AS id, value * 10 AS v FROM generate_series({i_lo}, {i_hi})"
+            ))
+            .await
+            .expect("plan upsert")
+            .collect()
+            .await
+            .expect("execute upsert");
+        if batch_idx == 0 {
+            let _ = a.count_and_sum().await;
+        }
+    }
+
+    let snapshot = |ctx: &SessionContext| {
+        let ctx = ctx.clone();
+        async move {
+            let batches = ctx
+                .sql(&format!(
+                    "SELECT                        count(DISTINCT id) FILTER (WHERE id <= {n_loaded}) AS loaded_distinct,                        count(*) FILTER (WHERE id BETWEEN 1 AND 20 AND v = id * 10 + 1) AS updated_visible,                        count(DISTINCT id) FILTER (WHERE id > {n_loaded}) AS new_distinct,                        count(*) AS total_rows,                        coalesce(sum(v), 0) AS sum_v                      FROM {TABLE}"
+                ))
+                .await
+                .expect("plan check")
+                .collect()
+                .await
+                .expect("execute check");
+            let val = |col: usize| {
+                batches[0]
+                    .column(col)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+                    .value(0)
+            };
+            (val(0), val(1), val(2), val(3), val(4))
+        }
+    };
+
+    let expected_sum = expected(1..=120).1 + 20;
+    let live = snapshot(&a.ctx).await;
+    a.open_table(&data_url).await;
+    let reopened = snapshot(&a.ctx).await;
+
+    eprintln!(
+        "KEYED_LATE_RENEWAL live=(loaded={}, updated={}, new={}, total={}, sum={})          reopened=(loaded={}, updated={}, new={}, total={}, sum={})          expected=(loaded={n_loaded}, updated=20, new=20, total=120, sum={expected_sum})",
+        live.0,
+        live.1,
+        live.2,
+        live.3,
+        live.4,
+        reopened.0,
+        reopened.1,
+        reopened.2,
+        reopened.3,
+        reopened.4,
+    );
+
+    assert_eq!(
+        reopened,
+        (n_loaded, 20, 20, 120, expected_sum),
+        "reopened table must hold all loaded keys with new versions and new inserts"
+    );
+    assert_eq!(
+        live.0, n_loaded,
+        "loaded keys vanished before reopen (reopened restored all {} loaded keys): live={live:?}",
+        reopened.0
+    );
+    assert_eq!(
+        live,
+        (n_loaded, 20, 20, 120, expected_sum),
+        "live table must show all updated versions and new inserts before reopen"
+    );
 }
 
 /// A writer table that follows the dataset head reloads what it caches from

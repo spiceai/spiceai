@@ -1123,3 +1123,32 @@ async fn a_late_renewal_that_found_its_own_delete_buffered_serves_the_rows_it_le
     written.table_writes.set(true);
     assert_each_once(&ids(&writer).await, 15, "after the renewal lands");
 }
+
+/// As [`a_write_after_a_late_renewal_outlives_a_follow_that_found_an_index_run`],
+/// for a table whose first head read comes while its lease is late, so that the
+/// revision it finds is new to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_after_a_late_renewal_outlives_a_first_follow() {
+    let indexed = IndexedTable::create().await;
+    let table = &indexed.table;
+    indexed.save_gated_run().await;
+    assert!(table.table_writes.suspend(), "the gate was open");
+    let follower = Arc::clone(table);
+    let follow = tokio::spawn(async move { follower.follow_committed_revision().await });
+    tokio::time::timeout(LOAD_LIMIT, async {
+        while !follow.is_finished() && table.replica_index_load.lock().is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the follow ends or loads the run");
+    table.table_writes.set(true);
+    insert_versions(&indexed.queries, 11, 20).await;
+    indexed.requests.open_reads();
+    tokio::time::timeout(LOAD_LIMIT, follow)
+        .await
+        .expect("the follow ends in time")
+        .expect("join")
+        .expect("follow");
+    assert_each_once(&ids(&indexed.queries).await, 20, "after the write");
+}

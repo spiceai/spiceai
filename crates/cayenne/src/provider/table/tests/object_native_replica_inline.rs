@@ -231,10 +231,11 @@ async fn a_replica_keeps_the_decoded_rows_a_followed_flush_left() {
     );
 }
 
-/// A query that comes while the replica takes a followed commit over waits for
-/// it, however young the view it could reuse, and serves the commit's rows.
+/// While the replica takes a followed commit over, a query serves one whole
+/// commit: the one before, from a view young enough to reuse, or the followed
+/// one, which a query that accepts no lag waits for.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_query_during_a_replicas_reload_serves_the_followed_commit() {
+async fn a_query_during_a_replicas_reload_serves_a_whole_commit() {
     let Pair {
         writer,
         replica,
@@ -261,6 +262,11 @@ async fn a_query_during_a_replicas_reload_serves_the_followed_commit() {
     let table = Arc::clone(&followed);
     let reload = tokio::spawn(async move { table.follow_committed_revision().await });
     reached.notified().await;
+    let reused = tokio::time::timeout(Duration::from_secs(30), ids(&replica))
+        .await
+        .expect("a view within its lag needs no reload");
+    assert_eq!(reused, Vec::from_iter(1..=30), "the commit before, whole");
+    followed.set_replica_view_lag(Duration::ZERO);
     let query = tokio::spawn(async move { ids(&replica).await });
     tokio::time::sleep(Duration::from_millis(500)).await;
     let waited = !query.is_finished();
@@ -269,4 +275,52 @@ async fn a_query_during_a_replicas_reload_serves_the_followed_commit() {
     let served = query.await.expect("join");
     assert!(waited, "the query waits for the reload");
     assert_eq!(served, Vec::from_iter(1..=40));
+}
+
+/// Several clients query a replica that may serve a view for a while. Once one
+/// of them has seen a followed commit, no query that starts later serves an
+/// older one, although a view of it is still within its lag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_never_goes_back_to_an_older_commit() {
+    const COMMITS: i64 = 25;
+    let Pair {
+        writer,
+        replica,
+        followed,
+        ..
+    } = writer_and_replica().await;
+    followed.set_replica_view_lag(Duration::from_millis(40));
+    let (seen, done) = (
+        Arc::new(AtomicI64::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let clients: Vec<_> = (0..4)
+        .map(|_| {
+            let (replica, seen, done) = (replica.clone(), Arc::clone(&seen), Arc::clone(&done));
+            tokio::spawn(async move {
+                while !done.load(Ordering::Acquire) {
+                    let at_least = seen.load(Ordering::Acquire);
+                    let served = ids(&replica).await;
+                    let last = i64::try_from(served.len()).expect("count");
+                    assert_eq!(served, Vec::from_iter(1..=last), "one whole commit");
+                    assert!(last >= at_least, "{last} rows after a query saw {at_least}");
+                    seen.fetch_max(last, Ordering::AcqRel);
+                }
+            })
+        })
+        .collect();
+    for commit in 3..3 + COMMITS {
+        insert(&writer, commit * 10 + 1, (commit + 1) * 10).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    done.store(true, Ordering::Release);
+    for client in clients {
+        client.await.expect("a client never goes back");
+    }
+    followed.set_replica_view_lag(Duration::ZERO);
+    assert_eq!(
+        ids(&replica).await,
+        Vec::from_iter(1..=(3 + COMMITS) * 10),
+        "every commit"
+    );
 }

@@ -244,7 +244,7 @@ enum Follower {
     Index,
 }
 
-/// How its reload ends, between the files and the inline rows.
+/// How its reload ends, before it changes the table.
 #[derive(Clone, Copy, PartialEq)]
 enum End {
     FollowerDropped,
@@ -279,7 +279,6 @@ async fn resumed_after_a_late_reload(follower: Follower, end: End) -> Tables {
         .await
         .expect("the reload reaches the inline rows in time")
         .expect("the reload reaches the inline rows");
-    assert!(unfinished(&t.table), "the reload is part way");
     if end == End::FollowerDropped {
         following.abort();
         assert!(
@@ -287,6 +286,7 @@ async fn resumed_after_a_late_reload(follower: Follower, end: End) -> Tables {
                 .await
                 .is_err_and(|error| error.is_cancelled())
         );
+        assert!(unfinished(&t.table), "the reload was dropped part way");
         t.table.table_writes.set(true);
         // Nothing waits for this if dropping the follower dropped its reload.
         let _ = go_on.send(());
@@ -331,8 +331,7 @@ async fn a_reload_that_failed_part_way_serves_each_row_once() {
     serves_each_row_once_after_the_renewal(Follower::Query, End::Fails).await;
 }
 
-/// The store fails the reload's read of the schema, which follows the swap of the
-/// table's files.
+/// The store fails the reload's read of the schema.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reload_whose_read_the_store_failed_serves_each_row_once() {
     let t = tables().await;
@@ -595,16 +594,30 @@ async fn a_writer_whose_late_reload_ended_part_way_serves_each_row_once() {
     }
 }
 
-/// The same table, once a replacement of it failed to open.
+/// The same table, once a replacement of it failed to open. The last view still
+/// answers when nothing was written since. Any other query needs the reload, and
+/// fails while the store does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_reload_that_ended_part_way_serves_each_row_once_after_a_failed_open() {
     for wrote in [Wrote::Inline, Wrote::File, Wrote::Both] {
         let (original, rows) =
             writer_resumed_after_a_late_reload(wrote, End::FollowerDropped).await;
         failed_to_open(&original).await;
-        assert_eq!(ids(&original.session).await, rows, "{wrote:?}: meanwhile");
+        if matches!(wrote, Wrote::Inline) {
+            assert_eq!(ids(&original.session).await, rows, "{wrote:?}: meanwhile");
+        } else {
+            let meanwhile = query(&original.session).await;
+            let error = meanwhile.expect_err("the reload cannot finish");
+            assert!(error.to_string().contains("failed before I/O"), "{error}");
+        }
         original.requests.clear_rules();
         assert_eq!(ids(&original.session).await, rows, "{wrote:?}: afterwards");
+        if !matches!(wrote, Wrote::Inline) {
+            assert!(
+                !unfinished(&original.table),
+                "{wrote:?}: the reload finished"
+            );
+        }
     }
 }
 

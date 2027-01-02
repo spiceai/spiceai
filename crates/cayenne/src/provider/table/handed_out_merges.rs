@@ -836,6 +836,10 @@ impl CayenneTableProvider {
         snapshot_at_capture: &str,
     ) -> Result<bool> {
         let table_id = self.table_id();
+        let _unpublished = self.hold_until_published();
+        if self.reload_incomplete() {
+            return Ok(false);
+        }
         let guard = CommitOutcomeGuard::arm(self);
         // Receipts of its own, so a write's commit carries the swap but no write
         // fails with it.

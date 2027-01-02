@@ -1897,6 +1897,39 @@ mod tests {
         );
     }
 
+    /// A take-over can still be cancelled after the last write it waits for has
+    /// ended: the instance it closed writes again, and only one that opens
+    /// replaces it.
+    #[tokio::test]
+    async fn a_take_over_cancelled_after_the_last_write_ended_replaces_nothing() {
+        let hand_over = Arc::new(HandOver::default());
+        let first = admission();
+        drop(hand_over.take_over(&first).await);
+        let running = first.admit("t").expect("the first instance writes");
+        let taking = spawn_take_over(&hand_over, &admission());
+        eventually("the take-over closes the first admission", || {
+            first.is_closed()
+        })
+        .await;
+        drop(running);
+        let replaced_while_waiting = first.is_replaced();
+        taking.abort();
+        let aborted = taking.await.is_err_and(|error| error.is_cancelled());
+        let admits_again = first.admit("t").is_ok();
+        let replaced_after_the_cancel = first.is_replaced();
+        hand_over.take_over(&admission()).await.completed();
+        assert_eq!(
+            (
+                aborted,
+                replaced_while_waiting,
+                admits_again,
+                replaced_after_the_cancel,
+                first.is_replaced()
+            ),
+            (true, false, true, false, true)
+        );
+    }
+
     /// Opens over the same pins take turns: a take-over waits until the open
     /// before it returns, without closing the instance that open makes, and
     /// then takes over from it.

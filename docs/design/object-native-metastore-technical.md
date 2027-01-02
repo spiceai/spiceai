@@ -645,7 +645,17 @@ same way; see
   statement's reads always do, so a write never reads a view older than a
   commit acknowledged before it started. A replica reuses a view only at its
   own current state, so an instance whose writer lease lapsed still serves its
-  own acknowledged writes. A confirmation is a conditional GET
+  own acknowledged writes. During a late renewal a table with a pending
+  write serves its published state if the head still names this writer.
+  Otherwise it checks the committed state as well as its revision, since
+  another provider can commit a buffered write at the same revision.
+  Once the log becomes a replica, the committed state determines whether
+  a deferred inline write took effect. A reload waits for any publication
+  already in progress and prevents a later callback from applying the
+  same change again.
+  The reload reads the state beside the table's caches and replaces them in
+  one step. If a commit of the table ran meanwhile, it starts over. Merges
+  wait while a reload that was cut short is incomplete. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
   writer never polls its own datasets. A table that a reload of the dataset
