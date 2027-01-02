@@ -912,6 +912,7 @@ async fn providers_under_different_urls_share_files_and_ownership() {
     let older = std::mem::replace(&mut fixture.state, newer);
     fixture.settled().await;
     let registered = fixture.names().await;
+    assert_ne!(registered.len(), 0);
 
     older.reconcile("snapshot", FileSetVersion::default(), std::iter::empty());
     let newer = std::mem::replace(&mut fixture.state, older);
