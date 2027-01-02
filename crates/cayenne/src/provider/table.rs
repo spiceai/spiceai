@@ -130,7 +130,7 @@ use datafusion::datasource::listing::{
 };
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::execution::context::SessionContext;
-use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -3960,6 +3960,78 @@ pub(crate) struct StagedFullTextRun {
     pub(crate) files: Vec<(String, u64)>,
 }
 
+/// Encode and upload observed full-text groups within `parallelism`, returning
+/// their results in file order. The run reservation remains held by `process`
+/// through upload.
+pub(crate) async fn admit_full_text_groups<T, F, Fut>(
+    groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>>,
+    pool: &Arc<dyn MemoryPool>,
+    parallelism: usize,
+    table: &str,
+    process: F,
+) -> Result<Vec<T>>
+where
+    F: Fn(Vec<(String, Arc<crate::full_text_index::ObservedFile>)>, MemoryReservation) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    ensure!(
+        parallelism > 0,
+        InternalSnafu {
+            table: table.to_owned(),
+            message: "Full-text run parallelism must be positive".to_owned(),
+        }
+    );
+    let total = groups.len();
+    let mut pending = groups.into_iter().enumerate().peekable();
+    let mut active = futures::stream::FuturesUnordered::new();
+    let mut completed = Vec::with_capacity(total);
+
+    while pending.peek().is_some() || !active.is_empty() {
+        while active.len() < parallelism {
+            let Some((_, group)) = pending.peek() else {
+                break;
+            };
+            let memory = match crate::full_text_index::reserve_observed(group, pool) {
+                Ok(memory) => memory,
+                Err(crate::full_text_index::FullTextError::OutOfMemory(_))
+                    if !active.is_empty() =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error.into_table_error(table)),
+            };
+            let Some((index, group)) = pending.next() else {
+                return Err(Error::Internal {
+                    table: table.to_owned(),
+                    message: "Full-text run group disappeared after admission".to_owned(),
+                });
+            };
+            let task = process(group, memory);
+            active.push(async move { (index, task.await) });
+        }
+        let Some((index, result)) = active.next().await else {
+            return Err(Error::Internal {
+                table: table.to_owned(),
+                message: "Full-text run tasks stopped before completion".to_owned(),
+            });
+        };
+        completed.push((index, result?));
+    }
+
+    ensure!(
+        completed.len() == total,
+        InternalSnafu {
+            table: table.to_owned(),
+            message: format!(
+                "Full-text run tasks completed {} of {total} groups",
+                completed.len()
+            ),
+        }
+    );
+    completed.sort_unstable_by_key(|(index, _)| *index);
+    Ok(completed.into_iter().map(|(_, result)| result).collect())
+}
+
 /// `ListingTables` (one per virtual file) and union their results for better control
 /// over file-level operations.
 #[expect(
@@ -5872,6 +5944,10 @@ pub enum IndexPersistence {
     Disabled,
     #[default]
     Enabled,
+    /// Enabled, with runs paged out: only a directory of their pages stays in
+    /// memory. Applies to tables on a local disk outside the object-native
+    /// location.
+    Paged(super::lookup_index::IndexPaging),
 }
 
 /// Whether a table in the object-native location carries a small deletion
@@ -15538,6 +15614,27 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
     ) -> Result<Vec<StagedFullTextRun>> {
+        let parallelism = cpu_budget::cpu_budget()
+            .cayenne_write_concurrency_ceiling()
+            .min(config.search_config().run_max_parallel.get());
+        self.stage_observed_full_text_runs_with_parallelism(
+            config,
+            write_key,
+            snapshot_id,
+            files,
+            parallelism,
+        )
+        .await
+    }
+
+    async fn stage_observed_full_text_runs_with_parallelism(
+        &self,
+        config: &Arc<crate::full_text_index::FullTextWrite>,
+        write_key: &str,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+        parallelism: usize,
+    ) -> Result<Vec<StagedFullTextRun>> {
         let table = self.table_name();
         let inputs = files
             .iter()
@@ -15608,8 +15705,8 @@ impl CayenneTableProvider {
         ))?;
         let store = self.context.runtime_env().object_store(&url)?;
         let encode_and_upload =
-            |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>| {
-                let pool = Arc::clone(&self.context.runtime_env().memory_pool);
+            |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>,
+             memory: MemoryReservation| {
                 let store = Arc::clone(&store);
                 let prefix = url.prefix().clone();
                 let table_id = self.table_id().to_owned();
@@ -15622,11 +15719,12 @@ impl CayenneTableProvider {
                     let (send, receive) = tokio::sync::oneshot::channel();
                     rayon::spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::full_text_index::encode_observed(&group, &pool)
+                            crate::full_text_index::encode_observed(&group, memory)
                         }))
                         .unwrap_or_else(|_| {
                             Err("Full-text index encoding task panicked".to_owned().into())
                         });
+                        drop(group);
                         let _ = send.send(result);
                     });
                     let (run, run_memory) = receive
@@ -15657,14 +15755,14 @@ impl CayenneTableProvider {
                     Ok::<_, Error>(StagedFullTextRun { record, files })
                 }
             };
-        let parallelism = cpu_budget::cpu_budget()
-            .cayenne_write_concurrency_ceiling()
-            .min(search_config.run_max_parallel.get());
-        let grouped: Vec<_> = futures::stream::iter(groups)
-            .map(encode_and_upload)
-            .buffered(parallelism)
-            .try_collect()
-            .await?;
+        let grouped = admit_full_text_groups(
+            groups,
+            &self.context.runtime_env().memory_pool,
+            parallelism,
+            table,
+            encode_and_upload,
+        )
+        .await?;
         records.extend(grouped);
         Ok(records)
     }
@@ -19079,7 +19177,7 @@ impl CayenneTableProvider {
         if table_writes.is_read_only() {
             options.automatic_primary_key_index = PrimaryKeyIndex::Declared;
         }
-        let replica_view = if options.index_persistence == IndexPersistence::Enabled
+        let replica_view = if options.index_persistence != IndexPersistence::Disabled
             && !metadata.vortex_config.memory_mode
             && crate::metastore_layout::is_object_native_data_path(&metadata.path)
             && !table_writes.allows()
@@ -20181,8 +20279,12 @@ impl CayenneTableProvider {
         // deduplicates concurrent scans on it). The first scan therefore pays one
         // build; every subsequent scan of the same state hits `latest_complete`.
 
-        if index_persistence == IndexPersistence::Enabled {
-            provider.open_persisted_lookup_index().await;
+        if index_persistence != IndexPersistence::Disabled {
+            let paging = match index_persistence {
+                IndexPersistence::Paged(paging) => Some(paging),
+                IndexPersistence::Disabled | IndexPersistence::Enabled => None,
+            };
+            provider.open_persisted_lookup_index(paging).await;
         } else if provider.table_writes.allows()
             && let Ok(url) = ListingTableUrl::parse(Self::snapshot_dir_url(
                 provider.data_root(),
@@ -20201,7 +20303,7 @@ impl CayenneTableProvider {
     /// Loads the secondary index runs persisted beside the table, and persists
     /// every later change to them. Best-effort: the files no loaded run covers
     /// are indexed as usual.
-    async fn open_persisted_lookup_index(&self) {
+    async fn open_persisted_lookup_index(&self, paging: Option<super::lookup_index::IndexPaging>) {
         let Ok(url) = ListingTableUrl::parse(Self::snapshot_dir_url(
             self.data_root(),
             &self.table_metadata.table_id,
@@ -20220,6 +20322,13 @@ impl CayenneTableProvider {
             table_id: self.table_metadata.table_id.clone(),
             in_flight: Arc::clone(&self.uncommitted_files),
             writes: self.table_writes.clone(),
+            paging: paging.filter(|_| {
+                let shared = self
+                    .catalog
+                    .as_any()
+                    .is::<crate::metastore::object_native::ObjectNativeCatalog>();
+                url.scheme() == "file" && !shared
+            }),
         };
         let Some(state) = &self.lookup_index else {
             if !self.table_writes.allows() {
@@ -21601,6 +21710,21 @@ impl CayenneTableProvider {
             let commit_key = (lookup_runs == super::delta_encoding::LookupRunCommit::WithData)
                 .then_some(snapshot_id);
             state.finish_write(&observer, commit_key).await;
+            if state.settling_due() {
+                // A provider that was never registered has no weak handle.
+                let registered = self.weak_self.get().cloned();
+                let unregistered = registered.is_none().then(|| self.shared_handle());
+                state.settle_later(move || {
+                    let provider = (registered.as_ref())
+                        .and_then(std::sync::Weak::upgrade)
+                        .or_else(|| unregistered.clone());
+                    async move {
+                        if let Some(provider) = provider {
+                            provider.reconcile_lookup_index_now(true).await;
+                        }
+                    }
+                });
+            }
         }
 
         Ok((total_rows, writer_ops, stats_accumulator))
@@ -33590,10 +33714,15 @@ impl CayenneTableProvider {
         // A table `auto` put on position deletes takes no guards: its rewrite runs
         // alongside writers (see `position_rewrites_exclude_writers`).
         let position_guards = if self.position_rewrites_exclude_writers() {
-            Some(PositionRewriteGuards {
-                _write: self.write_lock_arc().lock_owned().await,
-                _visibility: self.visibility_lock_arc().lock_owned().await,
-            })
+            let Some(guards) = self.hold_writers_for_position_rewrite().await else {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::SubsetCurrent,
+                    CompactionOutcome::DeclinedStagingInflight,
+                );
+                return Ok(false);
+            };
+            Some(guards)
         } else {
             None
         };
@@ -42540,10 +42669,17 @@ impl CayenneTableProvider {
             // current writer instead, then exclude writers for the rest of the
             // rewrite. Deadlock-safe: every other caller holds `compaction_lock`
             // and never `write_lock`, so this can't re-enter the lock.
-            None if uses_position_deletes => Some(PositionRewriteGuards {
-                _write: self.write_lock_arc().lock_owned().await,
-                _visibility: self.visibility_lock_arc().lock_owned().await,
-            }),
+            None if uses_position_deletes => {
+                let Some(guards) = self.hold_writers_for_position_rewrite().await else {
+                    maintenance_metrics::track_compaction(
+                        table_name,
+                        CompactionKind::Full,
+                        CompactionOutcome::DeclinedStagingInflight,
+                    );
+                    return Ok(false);
+                };
+                Some(guards)
+            }
             None => None,
         };
 
@@ -49426,11 +49562,15 @@ impl CayenneTableProvider {
         )
     }
 
-    /// `write_lock` for a retention pass, taken as a `DELETE` takes it: on a table
-    /// whose deletes hide whole keys, once the appends staged before the pass have
-    /// published ([`Self::key_tombstones_wait_for_staged_appends`]). The pass sees
+    /// `write_lock` for a retention pass or a client's whole-file delete, taken as a
+    /// `DELETE` takes it: on a table whose deletes hide whole keys, once the
+    /// appends staged before it have published
+    /// ([`Self::key_tombstones_wait_for_staged_appends`]). A retention pass sees
     /// only the published version of a key, so its tombstone would hide a staged
-    /// newer version that no longer matches `retention_sql`.
+    /// newer version that no longer matches `retention_sql`. A whole-file delete
+    /// first moves the inline rows to a file, where the tombstone a staged write
+    /// holds for one of them no longer reaches it. `write` names the waiting
+    /// write in the timeout error.
     ///
     /// `None` when an update ended unpublished and left a tombstone pending
     /// ([`StagedInlineTombstones::abandoned`]). The wait keeps new appends out, so it
@@ -49440,26 +49580,57 @@ impl CayenneTableProvider {
     ///
     /// Returns an error when those appends have not committed within the drain
     /// timeout.
-    async fn lock_write_for_retention(&self) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+    pub(crate) async fn lock_write_for_retention(
+        &self,
+        write: &str,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
         if !self.key_tombstones_wait_for_staged_appends() {
             return Ok(Some(self.write_lock_arc().lock_owned().await));
         }
-        let abandoned = async {
-            while self
-                .staged_inline_tombstones
-                .load()
-                .abandoned
-                .load(Ordering::Acquire)
-                == 0
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
         tokio::select! {
             biased;
-            () = abandoned => Ok(None),
-            guard = self.lock_write_after_staged_appends("the retention pass") => guard.map(Some),
+            () = self.staged_inline_tombstone_abandoned() => Ok(None),
+            guard = self.lock_write_after_staged_appends(write) => guard.map(Some),
         }
+    }
+
+    /// Ends once a staged write left an inline tombstone that no write will publish
+    /// ([`StagedInlineTombstones::abandoned`]).
+    async fn staged_inline_tombstone_abandoned(&self) {
+        while self
+            .staged_inline_tombstones
+            .load()
+            .abandoned
+            .load(Ordering::Acquire)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The locks of a rewrite that applies position deletes. On a table that
+    /// upserts they are taken once the staged writes have published: a staged
+    /// write's delete names a row of a file the rewrite replaces, or an inline
+    /// row it moves to a file, and would not reach the row's new copy.
+    ///
+    /// `None` when those writes did not publish within the drain timeout, one ended
+    /// unpublished, or maintenance closes meanwhile: the pass must decline.
+    async fn hold_writers_for_position_rewrite(&self) -> Option<PositionRewriteGuards> {
+        let write = if self.upsert_bloom_eligible() {
+            let mut closed = self.maintenance_close.subscribe();
+            tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => return None,
+                () = self.staged_inline_tombstone_abandoned() => return None,
+                write = self.lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT) => write?,
+            }
+        } else {
+            self.write_lock_arc().lock_owned().await
+        };
+        Some(PositionRewriteGuards {
+            _write: write,
+            _visibility: self.visibility_lock_arc().lock_owned().await,
+        })
     }
 
     /// Apply retention filters by running the configured delete sink against
@@ -49518,7 +49689,7 @@ impl CayenneTableProvider {
         // and never queues for the exclusive lock the sink is about to take.
         if self.cached_inlined_row_count() > 0 {
             let guard = self
-                .lock_write_for_retention()
+                .lock_write_for_retention("the retention pass")
                 .await
                 .map_err(|err| retention_failed(Box::new(err)))?;
             let checkpoint_guard = self.mem_checkpoint_lock_for_writer().lock_owned().await;
@@ -49646,7 +49817,7 @@ impl CayenneTableProvider {
         // immediately — there the tier is the permanent store, with no durable tier to
         // checkpoint into — and the mem-tier arm below reaches it under this same hold.
         let Some(write_guard) = self
-            .lock_write_for_retention()
+            .lock_write_for_retention("the retention pass")
             .await
             .map_err(|err| retention_failed(Box::new(err)))?
         else {
@@ -51366,29 +51537,39 @@ impl CayenneTableProvider {
             return;
         };
         let provider = self.shared_handle();
-        handle.spawn(async move {
-            let Some(state) = &provider.lookup_index else {
-                return;
-            };
-            let _fence = provider.listing_fence.read().await;
-            let snapshot_id = provider.get_current_snapshot_id();
-            let protected_map = provider.protected_snapshots.load_full();
-            let listed = match provider.capture_warm_files(&snapshot_id).await {
-                Ok(files) => provider
-                    .lookup_index_protected_files(&protected_map)
-                    .await
-                    .map(|protected| (files, protected)),
-                Err(error) => Err(error),
-            };
-            match listed {
-                Ok((files, (protected, protected_files))) => {
-                    reconcile_lookup_index(state, &snapshot_id, &files, protected, &protected_files);
-                }
-                Err(error) => {
-                    tracing::debug!(table = %provider.table_metadata.table_name, %error, "Secondary index runs were not reconciled after a snapshot change; the next scan does it");
-                }
+        handle.spawn(async move { provider.reconcile_lookup_index_now(false).await });
+    }
+
+    /// Reconciles the secondary index with the files a scan would read, or only
+    /// `settle`s the runs over them, which leaves those of writes that are not
+    /// visible yet as they are.
+    async fn reconcile_lookup_index_now(&self, settle: bool) {
+        let Some(state) = &self.lookup_index else {
+            return;
+        };
+        let _fence = self.listing_fence.read().await;
+        let snapshot_id = self.get_current_snapshot_id();
+        let protected_map = self.protected_snapshots.load_full();
+        let listed = match self.capture_warm_files(&snapshot_id).await {
+            Ok(files) => self
+                .lookup_index_protected_files(&protected_map)
+                .await
+                .map(|protected| (files, protected)),
+            Err(error) => Err(error),
+        };
+        match listed {
+            Ok((files, (_, protected_files))) if settle => {
+                let files = files.files.iter().map(|file| &file.object_meta);
+                let files = files.chain(&protected_files);
+                state.settle_visible(files.map(|file| file.location.as_ref()));
             }
-        });
+            Ok((files, (protected, protected_files))) => {
+                reconcile_lookup_index(state, &snapshot_id, &files, protected, &protected_files);
+            }
+            Err(error) => {
+                tracing::debug!(table = %self.table_metadata.table_name, %error, "Secondary index runs were not reconciled; the next scan does it");
+            }
+        }
     }
 
     /// Fire (and consume) the test-only post-keyset-capture hook, if one is
@@ -54931,7 +55112,7 @@ impl CayenneTableProvider {
     }
 
     /// How many staged inline tombstones wait for their publish.
-    fn pending_inline_tombstones(&self) -> u64 {
+    pub(crate) fn pending_inline_tombstones(&self) -> u64 {
         self.staged_inline_tombstones
             .load()
             .pending
@@ -64934,14 +65115,8 @@ impl CayenneTableProvider {
         // resurfacing the old version once the replacement publishes. Deferring is
         // safe and self-healing: the memtable pressure stays high, the in-flight
         // finalize publishes and decrements the counter within ms, and the next
-        // inline insert reschedules this checkpoint. (The user-DELETE checkpoint
-        // path — `checkpoint_inlined_data_if_present_for_delete` — needs no such
-        // defer not because of locking, but by MUTUAL EXCLUSIVITY: the only
-        // deletes that reach it are file-based retention (which requires a
-        // `time_retention_filter_builder`, i.e. `has_retention_delete_filters()`,
-        // which BLOCKS inline upserts at `mutation_writer.rs`) and position-based
-        // deletes (whose tables don't support upserts) — so a staged inline-
-        // conflict tombstone can never coexist with that path.)
+        // inline insert reschedules this checkpoint. (A delete cannot defer, so
+        // `checkpoint_inlined_data_if_present_for_delete` refuses instead.)
         if self.inline_changes_unpublished() {
             tracing::debug!(
                 table = %self.table_metadata.table_name,
@@ -65078,21 +65253,11 @@ impl CayenneTableProvider {
     ///
     /// Callers must hold `write_lock` while calling this helper.
     ///
-    /// Unlike `checkpoint_inlined_data_if_memtable_pressure_exceeded`, this does
-    /// NOT defer on `pending_inline_tombstones`, and is safe to do so by MUTUAL
-    /// EXCLUSIVITY rather than locking (the staged-tombstone finalize runs
-    /// WITHOUT `write_lock`, so the lock is not what protects it): the two DELETE
-    /// callers — the file-based retention delete (gated by
-    /// `file_based_deletes_preferred`, which requires a `time_retention_filter_builder`,
-    /// i.e. `has_retention_delete_filters()`, which BLOCKS inline upserts in
-    /// `mutation_writer::write_all_append`) and the `MERGE` key-probe delete of a table
-    /// with no primary key (whose tables don't support upserts) — cannot coexist with a
-    /// staged inline-conflict tombstone on the same table.
-    ///
-    /// That argument does NOT extend to the third caller, the background retention pass
-    /// (`apply_retention_filters`): the pipelined CDC path inlines without consulting
-    /// `InlineMutationPolicy`, so its table can hold one. That caller checks
-    /// `pending_inline_tombstones` itself, under `write_lock`, and defers instead.
+    /// A flush moves the old version of a row that a staged write replaces to a
+    /// file and drops the tombstone that hides it, so the row would stay beside
+    /// its replacement. A caller on a table that upserts therefore takes
+    /// `write_lock` once the staged writes have published
+    /// ([`Self::lock_write_for_retention`]), or leaves the rows inline.
     ///
     /// A no-op under `mode: memory`, where `inlined_row_count` nets in the RAM tier
     /// rather than tracking a catalog inline corpus this mode never writes (the
@@ -65100,6 +65265,11 @@ impl CayenneTableProvider {
     /// `checkpoint_inlined_data`'s no-batches arm re-syncs that counter from the empty
     /// corpus and stores `0` over a populated tier — the clobber
     /// `delete_mem_tier_rows_matching` separately documents having to defend against.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and flushes nothing, while a staged inline tombstone is
+    /// unpublished, or when the flush fails.
     pub(crate) async fn checkpoint_inlined_data_if_present_for_delete(
         &self,
     ) -> datafusion_common::Result<()> {
@@ -65109,6 +65279,12 @@ impl CayenneTableProvider {
         let inlined_count = self.cached_inlined_row_count();
 
         if inlined_count > 0 {
+            if self.pending_inline_tombstones() > 0 {
+                return Err(datafusion_common::DataFusionError::Execution(format!(
+                    "Failed to delete from dataset '{}' (cayenne): an earlier change to the dataset is not complete, so the delete was not applied; retry it",
+                    self.table_metadata.table_name
+                )));
+            }
             self.checkpoint_inlined_data().await.map_err(|e| {
                 datafusion_common::DataFusionError::Execution(format!(
                     "Failed to checkpoint inlined data before delete: {e}"
@@ -66630,7 +66806,7 @@ impl CayenneTableProvider {
             }
             let indexed_candidate_rows = explain
                 .candidate_rows
-                .filter(|_| !uncovered)
+                .filter(|_| explain.uncovered_files.is_none_or(|files| files == 0))
                 .and_then(|rows| usize::try_from(rows).ok());
             partitioned_file_lists = restricted_files;
             lookup_plan_provider = provider;
@@ -69294,7 +69470,7 @@ impl CayenneTableProvider {
             .into_iter()
             .chain(protected_files)
             .filter(|file| {
-                !view.covers(file.location.as_ref()) && seen.insert(file.location.clone())
+                !view.indexes(file.location.as_ref()) && seen.insert(file.location.clone())
             })
             .collect();
         Some((store, uncovered))
@@ -69343,7 +69519,7 @@ impl CayenneTableProvider {
     /// file to the file list the plan resolves. The outer `None` means the
     /// table declares no file-mode index; an indexed table always returns an
     /// explain decision.
-    fn resolve_lookup_index_selection(
+    async fn resolve_lookup_index_selection(
         &self,
         filters: &[Expr],
         pinned_index: Option<&Arc<super::lookup_index::LookupIndexView>>,
@@ -69354,13 +69530,25 @@ impl CayenneTableProvider {
         let index_state = self.lookup_index.as_ref()?;
         // An indexed table's scan always pins its published view.
         let pinned_index = pinned_index?;
-        let column_type = |column: &str| self.lookup_column_type(column);
-        let values_for = |column: &str| {
-            filters
-                .iter()
-                .find_map(|filter| bare_column_values_for(filter, column, column_type(column)))
+        let keys = {
+            let column_type = |column: &str| self.lookup_column_type(column);
+            let values_for = |column: &str| {
+                filters
+                    .iter()
+                    .find_map(|filter| bare_column_values_for(filter, column, column_type(column)))
+            };
+            index_state.pinned_keys(pinned_index, &values_for)
         };
-        let (selection, explain) = match index_state.probe(pinned_index, &values_for) {
+        let keys = match keys {
+            Ok(keys) => keys,
+            Err(explain) => return Some((None, *explain)),
+        };
+        let pages = if pinned_index.has_paged(keys.shape) {
+            Box::pin(index_state.probe_pages(pinned_index, keys.shape, &keys.encoded)).await
+        } else {
+            None
+        };
+        let (selection, explain) = match index_state.probe(pinned_index, &keys, pages.as_ref()) {
             super::lookup_index::LookupProbe::Selection(selection) => {
                 let explain = super::lookup_index::LookupIndexExplain::not_applicable(Some(
                     selection.shape().to_string(),
@@ -69498,6 +69686,61 @@ impl CayenneTableProvider {
     }
 }
 
+/// Whether a scan can present every value of a `from` column as `to` unchanged, or fail on
+/// the values it can't.
+fn reshapes_exactly(from: &DataType, to: &DataType) -> bool {
+    from == to
+        || (from.is_integer() && to.is_integer())
+        || (!from.is_nested()
+            && !to.is_nested()
+            && arrow_tools::schema_evolution::is_widening_cast(from, to))
+        || matches!(
+            (from, to),
+            (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8View)
+                | (
+                    DataType::Binary | DataType::LargeBinary,
+                    DataType::BinaryView
+                )
+        )
+}
+
+/// The error of a scan planned with `field`, whose column has since changed.
+fn scan_schema_changed(
+    provider: &CayenneTableProvider,
+    planned: &SchemaRef,
+    captured: &SchemaRef,
+    field: &Field,
+    new_type: &DataType,
+    new_nullable: bool,
+) -> DataFusionError {
+    let origin = provider.weak_self.get().map(|weak| {
+        let erased: std::sync::Weak<dyn TableProvider> =
+            std::sync::Weak::<CayenneTableProvider>::clone(weak);
+        erased
+    });
+    DataFusionError::External(Box::new(runtime_datafusion::error::ScanSchemaChanged {
+        table: provider.table_metadata.table_name.clone(),
+        column: field.name().clone(),
+        old_type: field.data_type().clone(),
+        new_type: new_type.clone(),
+        old_nullable: field.is_nullable(),
+        new_nullable,
+        planned: Arc::clone(planned),
+        captured: Arc::new(arrow_schema::Schema::new(
+            planned
+                .fields()
+                .iter()
+                .map(|planned| {
+                    captured
+                        .field_with_name(planned.name())
+                        .map_or_else(|_| planned.as_ref().clone(), Clone::clone)
+                })
+                .collect::<Vec<_>>(),
+        )),
+        origin,
+    }))
+}
+
 /// A scan built after its table took up a wider schema, projected back to the
 /// schema the query was planned against: each planned column by name, cast to
 /// its planned type. A value the planned type cannot hold fails the query
@@ -69523,19 +69766,7 @@ fn conform_scan_to_planned_schema(
         // Precision-reducing casts must never reshape a newly committed value.
         let from = built.data_type();
         let to = field.data_type();
-        let exact_type = from == to
-            || (from.is_integer() && to.is_integer())
-            || (!from.is_nested()
-                && !to.is_nested()
-                && arrow_tools::schema_evolution::is_widening_cast(from, to))
-            || matches!(
-                (from, to),
-                (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8View)
-                    | (
-                        DataType::Binary | DataType::LargeBinary,
-                        DataType::BinaryView
-                    )
-            );
+        let exact_type = reshapes_exactly(from, to);
         // A JSON key column the scan appends after the table's columns is not
         // in the table's schema, and widening the table does not change it.
         let captured_nullable = captured
@@ -69543,34 +69774,14 @@ fn conform_scan_to_planned_schema(
             .map_or(field.is_nullable(), Field::is_nullable);
         let check_decimals = !exact_type && from.is_decimal() && to.is_decimal();
         if (!exact_type && !check_decimals) || (captured_nullable && !field.is_nullable()) {
-            let origin = provider.weak_self.get().map(|weak| {
-                let erased: std::sync::Weak<dyn TableProvider> =
-                    std::sync::Weak::<CayenneTableProvider>::clone(weak);
-                erased
-            });
-            return Err(DataFusionError::External(Box::new(
-                runtime_datafusion::error::ScanSchemaChanged {
-                    table: provider.table_metadata.table_name.clone(),
-                    column: field.name().clone(),
-                    old_type: to.clone(),
-                    new_type: from.clone(),
-                    old_nullable: field.is_nullable(),
-                    new_nullable: captured_nullable,
-                    planned: Arc::clone(planned),
-                    captured: Arc::new(arrow_schema::Schema::new(
-                        planned
-                            .fields()
-                            .iter()
-                            .map(|planned| {
-                                captured
-                                    .field_with_name(planned.name())
-                                    .map_or_else(|_| planned.as_ref().clone(), Clone::clone)
-                            })
-                            .collect::<Vec<_>>(),
-                    )),
-                    origin,
-                },
-            )));
+            return Err(scan_schema_changed(
+                provider,
+                planned,
+                captured,
+                field,
+                from,
+                captured_nullable,
+            ));
         }
         let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
         let expr: Arc<dyn PhysicalExpr> = if built.data_type() == field.data_type() {
@@ -70363,8 +70574,9 @@ impl CayenneTableProvider {
         // Secondary index: candidate row addresses for an exact equality key
         // over indexed columns. `None` keeps the ordinary scan, which is what a
         // table without `indexes` and every other predicate shape resolve to.
-        let lookup_resolution =
-            self.resolve_lookup_index_selection(scan_filters, pinned_lookup_index.as_ref());
+        let lookup_resolution = self
+            .resolve_lookup_index_selection(scan_filters, pinned_lookup_index.as_ref())
+            .await;
 
         // A PK point lookup (e.g. `WHERE pk_col = K`), small IN / tight BETWEEN,
         // or an index-restricted file set is selective: each file that survives
@@ -70943,11 +71155,14 @@ impl CayenneTableProvider {
                         None,
                     )?;
                     let batches = stream.collect::<std::result::Result<Vec<_>, _>>()?;
-                    Ok((id, batches))
+                    Ok((
+                        id,
+                        arrow_tools::batch_bytes::RetainedBatches::from_ipc_decoded(batches),
+                    ))
                 })
                 .collect::<datafusion_common::Result<Vec<_>>>()?;
             for (id, batches) in exports {
-                rows.hold(id, batches);
+                rows.hold_replayed(id, batches);
             }
             Ok(())
         })
@@ -71494,6 +71709,15 @@ impl TableProvider for CayenneTableProvider {
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         self.ensure_writes_allowed()?;
         self.commit_held_rows_first().await?;
+        let source = if state
+            .config()
+            .get_extension::<util::session_state::TimeRetentionDelete>()
+            .is_some()
+        {
+            DeletionRequestSource::TimeRetention
+        } else {
+            DeletionRequestSource::User
+        };
         if self.file_based_deletes_preferred(&filters) {
             // Inline checkpoint and protected-snapshot listings are resolved
             // inside `FileBasedDeletionSink::delete_from`'s `write_lock` hold —
@@ -71503,7 +71727,7 @@ impl TableProvider for CayenneTableProvider {
                 "Table '{}': using file-based retention delete path",
                 self.table_metadata.table_name,
             );
-            return self.delete_using_files(&filters);
+            return self.delete_using_files(&filters, source);
         }
 
         // Deletion-vector path, for key and position deletes alike. Inline rows
@@ -71529,15 +71753,6 @@ impl TableProvider for CayenneTableProvider {
         // `InlineAwareDeletionSink::delete_from` rather than done here — a plan is
         // built and executed as two steps, and an apply landing between them was
         // invisible to sources frozen at build (#13828). See [`DeletionSinkSource`].
-        let source = if state
-            .config()
-            .get_extension::<util::session_state::TimeRetentionDelete>()
-            .is_some()
-        {
-            DeletionRequestSource::TimeRetention
-        } else {
-            DeletionRequestSource::User
-        };
         Ok(Arc::new(DeletionExec::new(self.user_delete_sink(
             Arc::new(InlineAwareDeletionSink {
                 table: self.clone_for_write(),
@@ -72557,6 +72772,7 @@ impl CayenneTableProvider {
     fn delete_using_files(
         &self,
         filters: &[Expr],
+        source: DeletionRequestSource,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         if filters.len() != 1 {
             return Err(datafusion_common::DataFusionError::Internal(format!(
@@ -72576,8 +72792,8 @@ impl CayenneTableProvider {
             self.clone_for_write(),
             self.table_metadata.path.clone(),
             Arc::clone(self.context.runtime_env()),
-            Arc::clone(&self.write_lock),
             Arc::clone(&self.listing_fence),
+            source,
         ));
         Ok(Arc::new(DeletionExec::new(self.user_delete_sink(
             Arc::new(PkKeysetInvalidatingDeletionSink {
@@ -123875,6 +124091,7 @@ mod tests {
     mod datalake_merge_during_manifest_read;
     mod deleted_key_conflicts;
     mod failed_bake;
+    mod file_delete_staged_writes;
     mod final_key_append_compaction;
     mod full_rewrite_statistics;
     mod grouped_inline_checkpoint;

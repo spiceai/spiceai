@@ -190,6 +190,8 @@ pub struct SinkConnector {
     /// already stores for this dataset, or a fixed schema such as the OTLP logs store's, rather
     /// than the bare [`placeholder_schema`]. Read by [`registers_from_acceleration`].
     schema_known: bool,
+    /// Whether the dataset's first write registers it through this connector.
+    from_first_write: bool,
     /// The OpenTelemetry signal the dataset stores, as it loaded. Exports are routed by it
     /// to the table serving the dataset, even after an edit its connector refused.
     stores: Option<LoadedStore>,
@@ -202,6 +204,7 @@ impl SinkConnector {
             schema,
             table_constraints: Constraints::new_unverified(vec![]),
             schema_known: false,
+            from_first_write: false,
             stores: None,
         }
     }
@@ -211,6 +214,22 @@ impl SinkConnector {
     pub(crate) fn storing(mut self, store: impl Into<Option<LoadedStore>>) -> Self {
         self.stores = store.into();
         self
+    }
+
+    /// The connector through which the first write to a dataset registers it, with the schema
+    /// of that write.
+    #[must_use]
+    pub(crate) fn from_first_write(schema: SchemaRef) -> Self {
+        Self {
+            from_first_write: true,
+            ..Self::new(schema)
+        }
+    }
+
+    /// Whether the dataset's first write registers it through this connector.
+    #[must_use]
+    pub(crate) fn is_from_first_write(&self) -> bool {
+        self.from_first_write
     }
 
     /// The OpenTelemetry signal the dataset stores, as it loaded.

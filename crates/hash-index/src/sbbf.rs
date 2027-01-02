@@ -121,6 +121,25 @@ impl SplitBlockBloomFilter {
         self.blocks.len() * 256 / BITS_PER_ITEM
     }
 
+    /// The bit array, a block at a time, for storing the filter.
+    pub fn block_words(&self) -> impl Iterator<Item = [u32; 8]> + '_ {
+        self.blocks
+            .iter()
+            .map(|block| array::from_fn(|i| block.0[i].load(Ordering::Relaxed)))
+    }
+
+    /// The filter whose [`Self::block_words`] are `blocks`, or `None` for no
+    /// blocks: a filter always has one.
+    #[must_use]
+    pub fn from_block_words(blocks: Vec<[u32; 8]>) -> Option<Self> {
+        (!blocks.is_empty()).then(|| Self {
+            blocks: blocks
+                .into_iter()
+                .map(|words| Block(words.map(AtomicU32::new)))
+                .collect(),
+        })
+    }
+
     /// Memory used by the bit array, in bytes.
     #[must_use]
     pub fn memory_usage_bytes(&self) -> usize {

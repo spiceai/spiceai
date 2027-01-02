@@ -68,6 +68,7 @@ use std::sync::{Arc, LazyLock};
 
 use arrow::array::{ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::DataType;
+use cayenne_bloom_filter::FilteredTable;
 
 use vortex::VortexSessionDefault;
 use vortex::array::arrays::{VarBin, VarBinView};
@@ -335,7 +336,13 @@ pub fn write_strategy_for<'a>(
     compression: &CompressionStrategy,
     stored_columns: impl IntoIterator<Item = &'a str>,
 ) -> Option<WriteStrategyBuilder> {
-    write_strategy_for_columns(level, compression, stored_columns, [])
+    let mut columns = stored_columns.into_iter().peekable();
+    let strategy = strategy_builder_for_level(level);
+    if columns.peek().is_none() {
+        return strategy;
+    }
+    let strategy = strategy.unwrap_or_else(|| full_strategy_builder_for(compression));
+    Some(with_stored_json_columns(strategy, columns))
 }
 
 /// [`write_strategy_for`] for a write whose top-level string columns of few
@@ -349,27 +356,31 @@ pub fn write_strategy_for<'a>(
 /// over as an Arrow dictionary (`JsonKeyColumn::table_column_dictionary`). The
 /// other levels keep their own string schemes: below it a level asks for less
 /// work than a dictionary, and above it every level already tries one.
+///
+/// The table's own columns get zone filters where they are worth storing
+/// ([`cayenne_bloom_filter::with_zone_filters`]).
 #[must_use]
-pub fn write_strategy_for_columns<'a>(
+pub(crate) fn write_strategy_for_columns<'a>(
     level: u8,
     compression: &CompressionStrategy,
     stored_columns: impl IntoIterator<Item = &'a str>,
     string_columns: impl IntoIterator<Item = &'a str>,
-) -> Option<WriteStrategyBuilder> {
-    let mut columns = stored_columns
+) -> Option<FilteredTable> {
+    let stored = stored_columns.into_iter().map(|column| (column, None));
+    let strings = string_columns
         .into_iter()
-        .chain(
-            string_columns
-                .into_iter()
-                .filter(|_| level == AUTO_LIGHT_LEVEL),
-        )
-        .peekable();
-    let strategy = strategy_builder_for_level(level);
-    if columns.peek().is_none() {
-        return strategy;
-    }
-    let strategy = strategy.unwrap_or_else(|| full_strategy_builder_for(compression));
-    Some(with_stored_json_columns(strategy, columns))
+        .filter(|_| level == AUTO_LIGHT_LEVEL)
+        .map(|column| (column, Some(Arc::clone(&STORED_JSON_COLUMN_STRATEGY))));
+    let own: Vec<_> = stored.chain(strings).collect();
+    let strategy = write_strategy_for(level, compression, own.iter().map(|(column, _)| *column))?;
+    Some(cayenne_bloom_filter::with_zone_filters(strategy, own))
+}
+
+/// The FULL tier's write strategy ([`full_strategy_builder_for`]), with zone filters
+/// for the columns they are worth storing for.
+#[must_use]
+pub(crate) fn full_write_strategy(compression: &CompressionStrategy) -> FilteredTable {
+    cayenne_bloom_filter::with_zone_filters(full_strategy_builder_for(compression), [])
 }
 
 /// Rows of a write's head [`repeating_string_columns`] reads per column.

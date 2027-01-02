@@ -3732,6 +3732,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "cayenne-bloom-filter",
  "cayenne-metastore-actions",
  "cayenne-metastore-model",
  "cayenne-text-search",
@@ -3820,6 +3821,19 @@ dependencies = [
  "vortex-session",
  "write-retry",
  "zstd 0.13.6",
+]
+
+[[package]]
+name = "cayenne-bloom-filter"
+version = "2.5.0-unstable"
+dependencies = [
+ "async-trait",
+ "futures",
+ "parking_lot 0.12.5",
+ "parquet",
+ "tokio",
+ "twox-hash",
+ "vortex",
 ]
 
 [[package]]
@@ -11826,6 +11840,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-schema",
  "hash-index",
+ "lru 0.16.4",
  "parking_lot 0.12.5",
  "rand 0.10.4",
  "snafu",
@@ -25110,6 +25125,7 @@ dependencies = [
  "arrow_tools",
  "async-trait",
  "bytes",
+ "cayenne-bloom-filter",
  "cpu-budget",
  "criterion 0.7.0",
  "datafusion",

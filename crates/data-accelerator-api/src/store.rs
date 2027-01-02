@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
+use arrow_tools::batch_bytes::RetainedBatches;
 use arrow_tools::schema_evolution::WideningPlan;
 use async_trait::async_trait;
 use datafusion::catalog::TableProvider;
@@ -188,6 +189,10 @@ pub trait HeldRows: std::fmt::Debug + Send + Sync {
 
     /// Holds `rows`, acknowledged at `position` of the log.
     fn hold(&self, position: u64, rows: Vec<RecordBatch>);
+
+    /// Holds an export decoded directly from its IPC log record. Its columns
+    /// can share the same allocation. Wrappers must forward this distinction.
+    fn hold_replayed(&self, position: u64, rows: RetainedBatches);
 
     /// The table committed every write through `position` and reads it from
     /// its own rows: the held rows give them up, if they have not already.
