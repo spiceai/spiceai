@@ -25,6 +25,7 @@ limitations under the License.
 //! Google's own description of the API, its
 //! [discovery document](https://aiplatform.googleapis.com/$discovery/rest?version=v1).
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use async_openai::error::OpenAIError;
@@ -37,6 +38,7 @@ use llms::google::Google;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use token_provider::StaticTokenProvider;
+use tokio::net::{TcpListener, TcpSocket};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -675,10 +677,24 @@ async fn a_refusal_keeps_its_status_and_message() {
 /// endpoint's address.
 #[tokio::test]
 async fn an_unreachable_endpoint_is_a_connection_error() {
-    let model = model_at("http://127.0.0.1:1".to_string());
+    // The client end of an open connection holds its port and does not listen on it.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a free port");
+    let held = TcpSocket::new_v4().expect("a socket");
+    // Linux may give a port that `connect` chose to the request too, which then reaches itself.
+    held.bind((Ipv4Addr::LOCALHOST, 0).into())
+        .expect("a second free port");
+    let held = held
+        .connect(listener.local_addr().expect("the listener's address"))
+        .await
+        .expect("a connection");
+    let address = held.local_addr().expect("the client's address");
+    let model = model_at(format!("http://{address}"));
     match model.chat_request(hi()).await {
         Err(OpenAIError::Reqwest(error)) => {
             assert!(error.is_connect(), "{error}");
+            assert!(!error.is_timeout(), "{error}");
             assert!(!error.to_string().contains("127.0.0.1"), "{error}");
         }
         other => panic!("expected a connection error, got {other:?}"),

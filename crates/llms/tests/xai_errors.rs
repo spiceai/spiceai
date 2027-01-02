@@ -128,6 +128,19 @@ async fn responses_request_reads_xai_error() {
     assert_temperature_refusal(error);
 }
 
+/// A refusal in no shape xAI sends, such as a proxy's, keeps its status and text.
+#[tokio::test]
+async fn a_plain_text_refusal_keeps_its_status() {
+    let (_server, xai) = xai_answering("/responses", 429, "Too many requests").await;
+    let error = api_error(
+        xai.responses_request(responses_request())
+            .await
+            .expect_err("the server refuses"),
+    );
+    assert_eq!(ApiErrorKind::of(&error), Some(ApiErrorKind::RateLimited));
+    assert_eq!(error.message, "Too many requests");
+}
+
 #[tokio::test]
 async fn responses_stream_reads_xai_error() {
     let body = xai_error("invalid-argument", TEMPERATURE_MESSAGE);
@@ -237,7 +250,7 @@ async fn health_reports_a_model_xai_does_not_have() {
     );
 }
 
-/// A body in the `OpenAI` shape is still read by `async-openai`, as before.
+/// A body in the `OpenAI` shape keeps its fields.
 #[tokio::test]
 async fn openai_error_body_is_unchanged() {
     let body = r#"{"error":{"message":"Bad temperature","type":"invalid_request_error","param":"temperature","code":"decimal_above_max_value"}}"#;
