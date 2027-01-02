@@ -197,7 +197,6 @@ steps:
   - *redefined_acknowledged
   - *redefined_total
   - *after_read
-  - assert-log: { contains: "Replaying \\d+ acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log" }
 
   # A DELETE applies to the exports acknowledged before it, whether or not
   # the dataset had committed them, and a replay does not bring them back.

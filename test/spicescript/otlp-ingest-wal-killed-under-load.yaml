@@ -1,0 +1,59 @@
+name: otlp-ingest-wal-killed-under-load
+duration: 12s
+tags: []
+description: >
+  An instance is killed (SIGKILL) while it takes OTLP log exports and has
+  committed none of them: the commit of its first batch is held. The next
+  start replays them from the ingest log, and reads every record of every
+  acknowledged export, each once.
+
+variants:
+  held:
+    env:
+      SPICE_TEST_STAGED_INGEST_HOOK: enabled
+      SPICE_TEST_STAGED_BATCH_PAUSE: 'before_publish:1:300'
+      SPICED_LOG: 'info,runtime::otlp_staging=debug'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-ingest-wal-killed-under-load
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${instance.dir}/state/' }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+defaults:
+  single-node: a cluster scheduler refuses OTLP exports
+
+steps:
+  - start: {}
+  # Acknowledged, and its commit is held: so is every commit after it.
+  - background: { id: first, otlp-logs: { exports: 1, records: 20 } }
+  - stop-background: first
+  - assert-log: { contains: "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish" }
+    eventually: 30s
+  # Far more than the instance can take before the kill.
+  - background: { id: load, otlp-logs: { exports: 200000, records: 20 }, concurrency: 8 }
+  - sleep: 1s
+  - kill-spiced: {}
+  - stop-background: { id: load, allow: ['got no answer', 'connection lost', 'error sending request'] }
+  - start: {}
+  # From the first record: the killed instance had committed nothing.
+  - assert-log: { contains: "Replaying [1-9]\\d* acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log, after record 0" }
+  - query: >
+      SELECT count(*) FILTER (WHERE split_part(body, '/', 2) = 'first') AS first,
+        count(*) FILTER (
+          WHERE split_part(body, '/', 2) = 'load'
+            AND CAST(split_part(body, '/', 3) AS BIGINT) IN (${captured.load_acked_exports})
+        ) = ${captured.load_acked_records} AS acknowledged_read,
+        count(*) = count(DISTINCT body) AS each_once
+      FROM otel_logs
+    protocols: [flight, http]
+    expect: { rows: [['20', 'true', 'true']] }
