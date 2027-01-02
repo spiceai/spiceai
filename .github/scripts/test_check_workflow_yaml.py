@@ -3142,6 +3142,21 @@ cp "$EXPECTED_KEY" "$4"
         )
         self.assertEqual(step["env"]["DRY_RUN"], "${{ inputs.dry_run && '--dry-run' || '' }}")
 
+    # Any command of a tool that can compile, whichever one it is.
+    BUILD_COMMAND = re.compile(r"(?:^|[\s;&|(`'\"/])(?:cargo|make|rustc|\$[({]?MAKE[)}]?)(?:[\s;&|)`'\"]|$)")
+
+    def build_lines(self, step):
+        lines = [re.sub(r'\becho\s+"[^"$`]*"', "", line).strip() for line in str(step.get("run", "")).splitlines()]
+        return [i for i, line in enumerate(lines) if not line.startswith("#") and self.BUILD_COMMAND.search(line)]
+
+    def test_build_lines_sees_every_way_to_start_a_compile(self):
+        for line in ("cargo build", "cargo +stable test --no-run", "  env A=1 cargo rustc -p spice", "cargo \\", "make", "make -C . install",
+                     "$(MAKE) install", "$MAKE install", "${MAKE} install", 'echo "x"; cargo check', 'echo "$(cargo build)"',
+                     'echo "$(make)"', 'echo "`make`"', "cd x&&make&&cd ..", '"$HOME/.cargo/bin/cargo" build', "rustc x.rs"):
+            self.assertEqual(self.build_lines({"run": "set -e\n" + line}), [1], line)
+        for line in ("# cargo build", 'echo "run cargo build yourself"', 'cp "$HOME/.cargo/config" x', "makedir x", "cmake-version", "ls target"):
+            self.assertEqual(self.build_lines({"run": line}), [], line)
+
     def test_merge_queue_binary_handoffs(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
         jobs = yaml.safe_load((workflows / "e2e_test_ci.yml").read_text())["jobs"]
@@ -3158,17 +3173,10 @@ cp "$EXPECTED_KEY" "$4"
 
         unset = "unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL"
 
-        # Any command of a tool that can compile, whichever one it is.
-        build_command = re.compile(r"(?:^|[\s;&|(`'\"/])(?:cargo|make|rustc|\$[({]?MAKE[)}]?)(?:[\s;'\"]|$)")
-
-        def build_lines(step):
-            lines = [re.sub(r'\becho\s+"[^"$`]*"', "", line).strip() for line in str(step.get("run", "")).splitlines()]
-            return [i for i, line in enumerate(lines) if not line.startswith("#") and build_command.search(line)]
-
         def unset_before(step):
             lines = [line.strip() for line in step["run"].splitlines()]
             self.assertIn(unset, lines, step["name"])
-            self.assertLess(lines.index(unset), build_lines(step)[0], step["name"])
+            self.assertLess(lines.index(unset), self.build_lines(step)[0], step["name"])
 
         for build in ("linux", "linux_cli"):
             push = jobs["build_" + build]
@@ -3214,7 +3222,7 @@ cp "$EXPECTED_KEY" "$4"
             self.assertLess(steps.index(exchange), steps.index(cache))
             # Every step that compiles comes after the cache, and drops the token's request
             # variables before its first compile.
-            compiles = [s for s in steps if build_lines(s)]
+            compiles = [s for s in steps if self.build_lines(s)]
             self.assertEqual(len(compiles), 1, [s.get("name") for s in compiles])
             actions = [s for s in steps if s.get("uses") == "$/.github/actions/build-spiced"]
             self.assertEqual(len(actions), build == "linux")
@@ -3224,7 +3232,7 @@ cp "$EXPECTED_KEY" "$4"
                 unset_before(step)
             self.assertFalse([s for s in steps if "rust-cache" in str(s.get("uses", ""))])
         action = yaml.safe_load((workflows.parent / "actions" / "build-spiced" / "action.yml").read_text())
-        compiles = [s for s in action["runs"]["steps"] if build_lines(s)]
+        compiles = [s for s in action["runs"]["steps"] if self.build_lines(s)]
         self.assertEqual(len(compiles), 3, [s.get("name") for s in compiles])
         for step in compiles:
             unset_before(step)
