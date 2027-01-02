@@ -3198,6 +3198,11 @@ cp "$EXPECTED_KEY" "$4"
                 "session-policy": "compiler-cache", "export-env": "false",
             })
             self.assertGreaterEqual(int(exchange["with"]["duration-seconds"]), queue["timeout-minutes"] * 60)
+            # Room for a compile without the cache, cut by the step before the job's own bound.
+            [compile_step] = [s for s in steps if s.get("id") == "build"]
+            self.assertEqual(
+                (compile_step["timeout-minutes"], queue["timeout-minutes"], push["timeout-minutes"]), (210, 260, 260)
+            )
             [cache] = [s for s in steps if s.get("uses") == "$/.github/actions/setup-sccache"]
             self.assertEqual(cache["if"], "github.event_name == 'merge_group' && steps.compiler-cache.outcome == 'success'")
             self.assertEqual(cache["with"], {
