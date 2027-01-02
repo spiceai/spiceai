@@ -56,7 +56,25 @@ fn pack(out: &mut Vec<u8>, values: &[u64], bits: u8) {
     debug_assert_eq!(filled, 0);
 }
 
-fn unpack(input: &mut Input<'_>, bits: u8) -> Result<Vec<u64>> {
+// Eight narrow values occupy exactly BITS bytes. Splitting on that
+// boundary removes the refill loop and gives each lane a constant shift.
+fn unpack_narrow<const BITS: usize>(bytes: &[u8], out: &mut [u64; POSTING_BLOCK]) {
+    for (group, values) in bytes
+        .as_chunks::<BITS>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<8>().0)
+    {
+        let mut word = [0_u8; 8];
+        word[..BITS].copy_from_slice(group);
+        let word = u64::from_le_bytes(word);
+        for (lane, value) in values.iter_mut().enumerate() {
+            *value = (word >> (lane * BITS)) & ((1 << BITS) - 1);
+        }
+    }
+}
+
+fn unpack(input: &mut Input<'_>, bits: u8, out: &mut [u64; POSTING_BLOCK]) -> Result<()> {
     ensure!(
         bits <= 64,
         InvalidRunSnafu {
@@ -64,16 +82,31 @@ fn unpack(input: &mut Input<'_>, bits: u8) -> Result<Vec<u64>> {
         }
     );
     let bytes = input.take(PACKED_BYTES_PER_BIT as u64 * u64::from(bits))?;
+    match bits {
+        0 => out.fill(0),
+        1 => unpack_narrow::<1>(bytes, out),
+        2 => unpack_narrow::<2>(bytes, out),
+        3 => unpack_narrow::<3>(bytes, out),
+        4 => unpack_narrow::<4>(bytes, out),
+        5 => unpack_narrow::<5>(bytes, out),
+        6 => unpack_narrow::<6>(bytes, out),
+        7 => unpack_narrow::<7>(bytes, out),
+        8 => unpack_narrow::<8>(bytes, out),
+        _ => return unpack_wide(bytes, bits, out),
+    }
+    Ok(())
+}
+
+fn unpack_wide(bytes: &[u8], bits: u8, out: &mut [u64; POSTING_BLOCK]) -> Result<()> {
     let mask = if bits == 64 {
         u128::from(u64::MAX)
     } else {
         (1_u128 << bits) - 1
     };
-    let mut values = Vec::with_capacity(POSTING_BLOCK);
     let mut bytes = bytes.iter();
     let mut buffer: u128 = 0;
     let mut filled = 0_u32;
-    for _ in 0..POSTING_BLOCK {
+    for value in out {
         while filled < u32::from(bits) {
             let byte = bytes.next().context(InvalidRunSnafu {
                 reason: "truncated bit-packed block",
@@ -81,13 +114,13 @@ fn unpack(input: &mut Input<'_>, bits: u8) -> Result<Vec<u64>> {
             buffer |= u128::from(*byte) << filled;
             filled += 8;
         }
-        values.push(u64::try_from(buffer & mask).ok().context(InvalidRunSnafu {
+        *value = u64::try_from(buffer & mask).ok().context(InvalidRunSnafu {
             reason: "bit-packed value overflow",
-        })?);
+        })?;
         buffer >>= bits;
         filled -= u32::from(bits);
     }
-    Ok(values)
+    Ok(())
 }
 
 /// The two slices of an encoded listing.
@@ -314,12 +347,14 @@ impl<'a> ListingReader<'a> {
             })?;
         let mut input = Input(bytes);
         let len = POSTING_BLOCK.min(self.count - block * POSTING_BLOCK);
-        let (gaps, block_frequencies) = if len == POSTING_BLOCK {
+        let mut gaps = [0_u64; POSTING_BLOCK];
+        let mut block_frequencies = [0_u64; POSTING_BLOCK];
+        if len == POSTING_BLOCK {
             let row_bits = input.byte()?;
             let frequency_bits = input.byte()?;
-            let gaps = unpack(&mut input, row_bits)?;
+            unpack(&mut input, row_bits, &mut gaps)?;
             if frequencies.is_some() {
-                (gaps, Some(unpack(&mut input, frequency_bits)?))
+                unpack(&mut input, frequency_bits, &mut block_frequencies)?;
             } else {
                 ensure!(
                     frequency_bits <= 64,
@@ -328,17 +363,13 @@ impl<'a> ListingReader<'a> {
                     }
                 );
                 input.take(PACKED_BYTES_PER_BIT as u64 * u64::from(frequency_bits))?;
-                (gaps, None)
             }
         } else {
-            let mut gaps = Vec::with_capacity(len);
-            let mut block_frequencies = Vec::with_capacity(len);
-            for _ in 0..len {
-                gaps.push(input.varint()?);
-                block_frequencies.push(input.varint()?);
+            for index in 0..len {
+                gaps[index] = input.varint()?;
+                block_frequencies[index] = input.varint()?;
             }
-            (gaps, Some(block_frequencies))
-        };
+        }
         ensure!(
             input.0.is_empty(),
             InvalidRunSnafu {
@@ -346,7 +377,7 @@ impl<'a> ListingReader<'a> {
             }
         );
         let mut previous_row = previous.map(|skip| skip.last_row);
-        for gap in gaps {
+        for &gap in &gaps[..len] {
             let row = match previous_row {
                 None => Some(gap),
                 Some(previous) => previous.checked_add(gap).and_then(|row| row.checked_add(1)),
@@ -366,8 +397,8 @@ impl<'a> ListingReader<'a> {
                 reason: "skip table disagrees with its blocks"
             }
         );
-        if let (Some(frequencies), Some(block_frequencies)) = (frequencies, block_frequencies) {
-            for frequency in block_frequencies {
+        if let Some(frequencies) = frequencies {
+            for &frequency in &block_frequencies[..len] {
                 frequencies.push(frequency.checked_add(1).context(InvalidRunSnafu {
                     reason: "term frequency overflow",
                 })?);
@@ -377,14 +408,20 @@ impl<'a> ListingReader<'a> {
     }
 }
 
-/// Decode one block of a POSITIONS slice: the positions of each posting, for postings with
-/// `frequencies`. The block must hold exactly those positions.
-pub(crate) fn decode_positions_block(bytes: &[u8], frequencies: &[u64]) -> Result<Vec<Vec<u64>>> {
+/// Walk the whole block, including validation of non-candidate gaps. Only
+/// append values and offsets for postings selected by the ordinal mask.
+pub(crate) fn decode_positions_block(
+    bytes: &[u8],
+    frequencies: &[u64],
+    selected: u128,
+    out: &mut Vec<u64>,
+    spans: &mut Vec<std::ops::Range<usize>>,
+) -> Result<()> {
+    const _: () = assert!(POSTING_BLOCK == u128::BITS as usize);
     let mut input = Input(bytes);
-    let mut out = Vec::with_capacity(frequencies.len());
-    for &frequency in frequencies {
-        let mut positions =
-            Vec::with_capacity(usize::try_from(frequency).unwrap_or(0).min(bytes.len()));
+    for (index, &frequency) in frequencies.iter().enumerate() {
+        let keep = selected & (1 << index) != 0;
+        let start = out.len();
         let mut previous: Option<u64> = None;
         for _ in 0..frequency {
             let value = input.varint()?;
@@ -397,10 +434,14 @@ pub(crate) fn decode_positions_block(bytes: &[u8], frequencies: &[u64]) -> Resul
             .context(InvalidRunSnafu {
                 reason: "position overflow",
             })?;
-            positions.push(position);
+            if keep {
+                out.push(position);
+            }
             previous = Some(position);
         }
-        out.push(positions);
+        if keep {
+            spans.push(start..out.len());
+        }
     }
     ensure!(
         input.0.is_empty(),
@@ -408,7 +449,7 @@ pub(crate) fn decode_positions_block(bytes: &[u8], frequencies: &[u64]) -> Resul
             reason: "positions block size disagrees with its frequencies"
         }
     );
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -427,6 +468,53 @@ mod tests {
             docs.push((row, positions.len()));
         }
         (docs, positions)
+    }
+
+    #[test]
+    fn unpack_agrees_with_little_endian_bits_at_every_width() {
+        // Read each bit by its absolute position, independently of the
+        // encoder and the byte groups in the optimized decoder.
+        for bits in 0_u8..=64 {
+            let bytes = (0..=255_u8)
+                .map(|byte| byte.wrapping_mul(37).wrapping_add(41))
+                .cycle()
+                .take(usize::from(bits) * PACKED_BYTES_PER_BIT)
+                .collect::<Vec<_>>();
+            let mut values = [u64::MAX; POSTING_BLOCK];
+            let mut input = Input(&bytes);
+            unpack(&mut input, bits, &mut values).expect("decode full block");
+            assert_eq!(input.0, &[0_u8; 0]);
+            for (index, actual) in values.into_iter().enumerate() {
+                let mut expected = 0;
+                for bit in 0..usize::from(bits) {
+                    let offset = index * usize::from(bits) + bit;
+                    expected |= u64::from((bytes[offset / 8] >> (offset % 8)) & 1) << bit;
+                }
+                assert_eq!(actual, expected, "width {bits}, ordinal {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_positions_skip_output_but_still_validate_other_ordinals() {
+        let mut values = Vec::new();
+        let mut spans = Vec::new();
+        decode_positions_block(&[4, 0, 1, 2, 7], &[2, 2, 1], 0b010, &mut values, &mut spans)
+            .expect("decode one selected posting");
+        assert_eq!(values, [1, 4]);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0], 0..2);
+
+        // The unselected posting's first position is the maximum; even
+        // the smallest delta for a second position would overflow.
+        let mut corrupt = vec![0xff; 9];
+        corrupt.extend([1, 0, 2]);
+        assert!(matches!(
+            decode_positions_block(&corrupt, &[2, 1], 0b10, &mut values, &mut spans),
+            Err(crate::Error::InvalidRun {
+                reason: "position overflow"
+            })
+        ));
     }
 
     #[test]
@@ -460,12 +548,21 @@ mod tests {
                 let offset = usize::try_from(offset).expect("offset");
                 let first = block * POSTING_BLOCK;
                 let last = (first + POSTING_BLOCK).min(count);
+                let mut values = Vec::new();
+                let mut spans = Vec::new();
+                decode_positions_block(
+                    &encoded.positions[offset..end],
+                    &decoded.frequencies[first..last],
+                    u128::MAX,
+                    &mut values,
+                    &mut spans,
+                )
+                .expect("decode positions");
                 assert_eq!(
-                    decode_positions_block(
-                        &encoded.positions[offset..end],
-                        &decoded.frequencies[first..last]
-                    )
-                    .expect("decode positions"),
+                    spans
+                        .into_iter()
+                        .map(|span| &values[span])
+                        .collect::<Vec<_>>(),
                     expected_positions[first..last],
                     "{count}, block {block}"
                 );

@@ -262,7 +262,7 @@ impl MatchTopK {
         let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
         let tx = builder.tx();
         builder.spawn(async move {
-            let Some(plan) = &inputs.plan else {
+            let super::MatchRead::Rows(Some(plan)) = &inputs.read else {
                 return Ok(());
             };
             let mut heap = heap;
