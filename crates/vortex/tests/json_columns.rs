@@ -268,7 +268,8 @@ async fn reads_as(
 /// batches have the table's nullability.
 ///
 /// Vortex cannot cast plain text inside a struct to the JSON type, so a labelled child is stored
-/// with the table's nullability, unless the file stores the JSON type.
+/// with the table's nullability, unless the file stores the JSON type. For the same reason a
+/// pushed-down read of the whole struct is an error when only the struct's nullability differs.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_non_nullable_file_column_reads_as_the_nullable_table_column(
@@ -294,18 +295,31 @@ async fn a_non_nullable_file_column_reads_as_the_nullable_table_column(
             vec![ids, text, Arc::new(outer)],
         )?)
     };
+    let whole_struct = [r#"SELECT "Outer" FROM t"#, "SELECT * FROM t"];
+    let mut queries = vec![
+        r#"SELECT "Doc" FROM t"#,
+        r#"SELECT "Doc" AS alias, "Id" FROM t WHERE "Doc" = 'b'"#,
+        r#"SELECT "Doc" FROM t WHERE "Doc" LIKE 'a%'"#,
+        r#"SELECT "Outer"['Doc'] AS child FROM t"#,
+    ];
+    if child_nullable && matches!(pushdown, ProjectionPushdown::On) {
+        for sql in whole_struct {
+            let stored = batch(false, stored_as_json)?;
+            let read = reads_as(stored, batch(true, labelled)?, pushdown, &[sql]).await;
+            let error = read.expect_err(sql).to_string();
+            assert!(
+                error.contains("Cannot cast utf8? to vortex.json(utf8?)"),
+                "{sql}: {error}"
+            );
+        }
+    } else {
+        queries.extend(whole_struct);
+    }
     reads_as(
         batch(false, stored_as_json)?,
         batch(true, labelled)?,
         pushdown,
-        &[
-            r#"SELECT "Doc" FROM t"#,
-            r#"SELECT "Doc" AS alias, "Id" FROM t WHERE "Doc" = 'b'"#,
-            r#"SELECT "Doc" FROM t WHERE "Doc" LIKE 'a%'"#,
-            r#"SELECT "Outer" FROM t"#,
-            r#"SELECT "Outer"['Doc'] AS child FROM t"#,
-            "SELECT * FROM t",
-        ],
+        &queries,
     )
     .await
 }
