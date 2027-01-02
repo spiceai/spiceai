@@ -27,25 +27,28 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::projection::{ProjectionMapping, ProjectionTargets};
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{EquivalenceProperties, OrderingRequirements};
 use datafusion::physical_plan::execution_plan::{
     CardinalityEffect, InvariantLevel, LimitBehavior, check_default_invariants,
 };
 use datafusion::physical_plan::filter_pushdown::{
-    ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
+    ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
+    FilterPushdownPropagation,
 };
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
-    InputDistributionRequirements, PhysicalExpr, PlanProperties, ReplaceChildrenOptions,
-    SortOrderPushdownResult, StatisticsArgs, StatisticsContext,
+    InputDistributionRequirements, Partitioning, PhysicalExpr, PlanProperties,
+    ReplaceChildrenOptions, SortOrderPushdownResult, StatisticsArgs, StatisticsContext,
     expressions::{Column, PhysicalSortExpr},
 };
 use futures::StreamExt;
 use std::any::Any;
 use std::clone::Clone;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -56,14 +59,66 @@ pub struct SchemaCastScanExec {
     /// The actual output schema (target schema with nullability adjustments from input)
     output_schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    holds_recast_columns: bool,
 }
 
 impl SchemaCastScanExec {
+    /// Keeps a filter or sort on a column that this casts to another type above the cast.
+    ///
+    /// Without this, both move below the cast as they are written, for the output's types. They can
+    /// mean something else there: as text, `10 days` comes before `2 days`, a narrower float rounds
+    /// a sum to another value, and `Utf8` cannot be compared with a `Utf8View` literal.
+    ///
+    /// The input's partitioning is not claimed either when a column is cast: equal values of two
+    /// types can have different hashes, so a join would miss matches.
+    #[must_use]
+    pub fn recast_columns_stay_above(mut self) -> Self {
+        self.holds_recast_columns = true;
+        if !self.held_columns().is_empty() {
+            let partitions = self.properties.output_partitioning().partition_count();
+            self.properties = Arc::new(
+                PlanProperties::clone(&self.properties)
+                    .with_partitioning(Partitioning::UnknownPartitioning(partitions)),
+            );
+        }
+        self
+    }
+
+    fn recast(&self, input: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Self {
+        let cast = Self::new(input, schema);
+        if self.holds_recast_columns {
+            cast.recast_columns_stay_above()
+        } else {
+            cast
+        }
+    }
+
+    /// The output columns that a filter or sort must stay above the cast for.
+    fn held_columns(&self) -> HashSet<usize> {
+        if !self.holds_recast_columns {
+            return HashSet::new();
+        }
+        let input = self.input.schema();
+        self.output_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| {
+                input
+                    .field_with_name(field.name())
+                    .is_ok_and(|column| column.data_type() != field.data_type())
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     fn with_input(&self, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
         let [input]: [Arc<dyn ExecutionPlan>; 1] = children.try_into().map_err(|_| {
             DataFusionError::Execution("SchemaCastScanExec expects exactly one input".to_string())
         })?;
-        Ok(Arc::new(Self::new(input, Arc::clone(&self.target_schema))))
+        Ok(Arc::new(
+            self.recast(input, Arc::clone(&self.target_schema)),
+        ))
     }
 
     pub fn new(input: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Self {
@@ -112,6 +167,7 @@ impl SchemaCastScanExec {
             target_schema: schema,
             output_schema,
             properties,
+            holds_recast_columns: false,
         }
     }
 
@@ -349,6 +405,7 @@ impl fmt::Debug for SchemaCastScanExec {
             .field("target_schema", &self.target_schema)
             .field("output_schema", &self.output_schema)
             .field("properties", &self.properties)
+            .field("holds_recast_columns", &self.holds_recast_columns)
             .finish()
     }
 }
@@ -558,9 +615,9 @@ impl ExecutionPlan for SchemaCastScanExec {
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let target_schema = Arc::clone(&self.target_schema);
-        self.input.with_fetch(limit).map(|plan| {
-            Arc::new(SchemaCastScanExec::new(plan, target_schema)) as Arc<dyn ExecutionPlan>
-        })
+        self.input
+            .with_fetch(limit)
+            .map(|plan| Arc::new(self.recast(plan, target_schema)) as Arc<dyn ExecutionPlan>)
     }
 
     fn fetch(&self) -> Option<usize> {
@@ -590,7 +647,7 @@ impl ExecutionPlan for SchemaCastScanExec {
         let Some(input) = self.input.try_swapping_with_projection(&input_projection)? else {
             return Ok(None);
         };
-        let swapped = SchemaCastScanExec::new(input, target_schema);
+        let swapped = self.recast(input, target_schema);
         if swapped.schema() != projection.schema() {
             return Ok(None);
         }
@@ -603,7 +660,32 @@ impl ExecutionPlan for SchemaCastScanExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> Result<FilterDescription> {
-        FilterDescription::from_children(parent_filters, &self.children())
+        let held = self.held_columns();
+        if held.is_empty() {
+            return FilterDescription::from_children(parent_filters, &self.children());
+        }
+        let input = self.input.schema();
+        let kept = self
+            .output_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(index, field)| {
+                !held.contains(index)
+                    && input
+                        .fields()
+                        .get(*index)
+                        .is_some_and(|column| column.name() == field.name())
+            })
+            .map(|(index, _)| (index, index))
+            .collect();
+        Ok(FilterDescription::new().with_child(
+            ChildFilterDescription::from_child_with_column_mapping(
+                &parent_filters,
+                kept,
+                &self.input,
+            )?,
+        ))
     }
 
     fn handle_child_pushdown_result(
@@ -623,11 +705,17 @@ impl ExecutionPlan for SchemaCastScanExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>, DataFusionError> {
+        let held = self.held_columns();
+        if order
+            .iter()
+            .flat_map(|sort| collect_columns(&sort.expr))
+            .any(|column| held.contains(&column.index()))
+        {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
         let target_schema = Arc::clone(&self.target_schema);
         let result = self.input.try_pushdown_sort(order)?;
-        Ok(result.map(|plan| {
-            Arc::new(SchemaCastScanExec::new(plan, target_schema)) as Arc<dyn ExecutionPlan>
-        }))
+        Ok(result.map(|plan| Arc::new(self.recast(plan, target_schema)) as Arc<dyn ExecutionPlan>))
     }
 
     /// Not serializable. Forwarding to the input would ship a plan without the

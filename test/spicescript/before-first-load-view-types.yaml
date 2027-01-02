@@ -1,0 +1,46 @@
+name: before-first-load-view-types
+duration: 10s
+description: >
+  A partitioned Parquet folder whose text the accelerator holds as a view type,
+  with `cayenne_force_view_types: true`, answers text filters before the first
+  load, when `ready_state: on_registration` reads the source: on the partition
+  column, on a column of the files, and on both.
+sources:
+  src: { kind: duckdb }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: before-first-load-view-types
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: 'file:${instance.dir}/h/'
+      name: h
+      ready_state: on_registration
+      params: { file_format: parquet, hive_partitioning_enabled: 'true' }
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: memory
+        # Fails, so the dataset keeps answering from the source.
+        refresh_sql: SELECT id, s, bad, region FROM h WHERE CAST(bad AS INT) > 0
+        params: { cayenne_force_view_types: 'true' }
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t AS SELECT * FROM (VALUES (1, 'open', 'x', 'east'), (2, 'closed', 'x', 'west'), (3, 'open', 'x', 'west'), (4, NULL, 'x', 'west')) AS v(id, s, bad, region);
+        COPY t TO '${instance.dir}/h' (FORMAT parquet, PARTITION_BY (region));
+  - start: { ready: false }
+  - query: SELECT id FROM h ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3'], ['4']] }
+    eventually: 15s
+  - query: SELECT DISTINCT arrow_typeof(region) AS r FROM h
+    expect: { rows: [[Utf8View]] }
+  - query: SELECT id FROM h WHERE region = 'east' OR id = 4 ORDER BY id
+    expect: { rows: [['1'], ['4']] }
+  - query: SELECT id FROM h WHERE region = 'west' AND s = 'open' ORDER BY id
+    expect: { rows: [['3']] }
+  - query: SELECT id FROM h WHERE region LIKE 'we%' AND s LIKE 'clo%' ORDER BY id
+    expect: { rows: [['2']] }
+  - query: SELECT id FROM h WHERE s IS NULL OR s = 'closed' ORDER BY id
+    expect: { rows: [['2'], ['4']] }

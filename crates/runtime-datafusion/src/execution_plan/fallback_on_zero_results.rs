@@ -41,6 +41,7 @@ use std::sync::Arc;
 use crate::execution_plan::schema_cast::SchemaCastScanExec;
 
 use super::TableScanParams;
+use super::source_scan::filter_support;
 
 /// [`FallbackAsyncTableProvider`] is a generic function type that allows the deferred construction of a [`TableProvider`].
 pub type FallbackAsyncTableProvider = Arc<
@@ -424,14 +425,7 @@ fn federated_projection(
 
 /// The filters `provider` accepts for pushdown, in their original order.
 fn pushdown_filters(provider: &dyn TableProvider, filters: &[Expr]) -> Result<Vec<Expr>> {
-    let support = provider.supports_filters_pushdown(&filters.iter().collect::<Vec<_>>())?;
-    if support.len() != filters.len() {
-        return Err(DataFusionError::Internal(format!(
-            "The source answered pushdown support for {} of {} fallback filters",
-            support.len(),
-            filters.len()
-        )));
-    }
+    let support = filter_support(provider, filters)?;
     Ok(filters
         .iter()
         .zip(support)

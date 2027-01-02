@@ -317,6 +317,24 @@
       "group": "other"
     }
   ],
+  "on-zero-results-view-types": [
+    {
+      "run": "on-zero-results-view-types",
+      "who": "default",
+      "key": "query: SELECT id FROM acc WHERE status = 'open' ORDER BY id",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"Arrow error: Invalid argument error: Invalid comparison operation: Utf8 == Utf8View\": code: 'Internal error', message: \"Arrow error: Invalid argument error: Invalid comparison operation: Utf8 == Utf8View\"",
+      "group": "other"
+    },
+    {
+      "run": "on-zero-results-view-types",
+      "who": "default",
+      "key": "query: SELECT id FROM acc WHERE status LIKE 'clo%' ORDER BY id",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"Internal error: Assertion failed: expr_type.eq(pattern_type) || can_like_type(expr_type): The type of Utf8 AND Utf8View of like physical should be same.\\nThis issue was likely caused by a bug in DataFusion's code. Please help u",
+      "group": "other"
+    }
+  ],
   "postgres-insert-column-defaults": [
     {
       "run": "postgres-insert-column-defaults",

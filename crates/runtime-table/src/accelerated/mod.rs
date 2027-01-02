@@ -52,7 +52,7 @@ use runtime_datafusion::execution_plan::fallback_on_zero_results::{
 };
 use runtime_datafusion::execution_plan::{
     TableScanParams, fallback_on_zero_results::FallbackOnZeroResultsScanExec,
-    schema_cast::SchemaCastScanExec, wrap_with_filter,
+    schema_cast::SchemaCastScanExec, source_scan::scan_source, wrap_with_filter,
 };
 use runtime_datafusion::is_spice_internal_dataset;
 use runtime_status as status;
@@ -3066,9 +3066,15 @@ impl AcceleratedTable {
             ScanReadiness::Scheduler => {
                 // Accelerated tables aren't accelerated on scheduler. Just scan the federated source.
                 let federated_provider = self.federated.table_provider().await;
-                return federated_provider
-                    .scan(state, projection, filters, limit)
-                    .await;
+                return scan_source(
+                    federated_provider.as_ref(),
+                    state,
+                    filters,
+                    limit,
+                    &self.schema(),
+                    self.scan_output_schema(projection),
+                )
+                .await;
             }
             ScanReadiness::NotReady => return Err(self.acceleration_not_ready_error()),
             ScanReadiness::ReadyStateFallback => {
@@ -3080,9 +3086,15 @@ impl AcceleratedTable {
                     1,
                     &[KeyValue::new("dataset_name", self.dataset_name.to_string())],
                 );
-                return federated_provider
-                    .scan(state, projection, filters, limit)
-                    .await;
+                return scan_source(
+                    federated_provider.as_ref(),
+                    state,
+                    filters,
+                    limit,
+                    &self.schema(),
+                    self.scan_output_schema(projection),
+                )
+                .await;
             }
         }
 
