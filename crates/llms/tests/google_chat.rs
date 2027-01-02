@@ -38,7 +38,7 @@ use llms::google::Google;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use token_provider::StaticTokenProvider;
-use tokio::net::TcpSocket;
+use tokio::net::{TcpListener, TcpStream};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -677,12 +677,14 @@ async fn a_refusal_keeps_its_status_and_message() {
 /// endpoint's address.
 #[tokio::test]
 async fn an_unreachable_endpoint_is_a_connection_error() {
-    // Bound and never listening, so connections are refused and no other process can take the port.
-    let closed = TcpSocket::new_v4().expect("a socket");
-    closed
-        .bind((Ipv4Addr::LOCALHOST, 0).into())
+    // The client end of an open connection holds its port and does not listen on it.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
         .expect("a free port");
-    let address = closed.local_addr().expect("the socket's address");
+    let held = TcpStream::connect(listener.local_addr().expect("the listener's address"))
+        .await
+        .expect("a connection");
+    let address = held.local_addr().expect("the client's address");
     let model = model_at(format!("http://{address}"));
     match model.chat_request(hi()).await {
         Err(OpenAIError::Reqwest(error)) => {
