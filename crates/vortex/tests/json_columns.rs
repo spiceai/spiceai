@@ -104,12 +104,7 @@ async fn query(ctx: &SessionContext, sql: &str) -> anyhow::Result<(SchemaRef, Re
     let planned = Arc::new(df.schema().as_arrow().clone());
     let batches = df.collect().await?;
     for batch in &batches {
-        for (returned, planned) in batch.schema().fields().iter().zip(planned.fields()) {
-            assert_eq!(returned.name(), planned.name(), "{sql}");
-            assert_eq!(returned.data_type(), planned.data_type(), "{sql}");
-            assert_eq!(returned.metadata(), planned.metadata(), "{sql}");
-        }
-        assert_eq!(batch.num_columns(), planned.fields().len(), "{sql}");
+        assert_eq!(batch.schema(), planned, "{sql}");
     }
     let rows = concat_batches(&planned, &batches)?;
     Ok((planned, rows))
@@ -236,4 +231,109 @@ async fn reordered_struct_children_keep_their_values(
     let (_, actual) = query(&ctx, r#"SELECT "Outer" FROM t"#).await?;
     assert_eq!(actual, expected);
     Ok(())
+}
+
+fn label(field: Field) -> Field {
+    field.with_metadata([("ARROW:extension:name".to_string(), "arrow.json".to_string())])
+}
+
+/// Stores `stored`, and checks that each query over a table of `table`'s schema returns what it
+/// returns over `table` in memory.
+async fn reads_as(
+    stored: RecordBatch,
+    table: RecordBatch,
+    pushdown: ProjectionPushdown,
+    queries: &[&str],
+) -> anyhow::Result<()> {
+    let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    write(&store, "data/1.vortex", stored).await?;
+    let ctx = SessionContext::new();
+    ctx.register_object_store(&Url::parse("mem://files")?, store);
+    register(&ctx, table.schema(), pushdown)?;
+    let in_memory = SessionContext::new();
+    in_memory.register_batch("t", table)?;
+    for sql in queries {
+        let expected = query(&in_memory, sql).await?;
+        assert_ne!(expected.1.num_rows(), 0, "{sql}");
+        assert_eq!(query(&ctx, sql).await?, expected, "{sql}");
+    }
+    Ok(())
+}
+
+/// A file can declare a column, or a struct's child, non-nullable where the table does not. The
+/// batches have the table's nullability.
+///
+/// Vortex cannot cast plain text inside a struct to the JSON type, so a labelled child is stored
+/// with the table's nullability.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_non_nullable_file_column_reads_as_the_nullable_table_column(
+    #[values(ProjectionPushdown::Off, ProjectionPushdown::On)] pushdown: ProjectionPushdown,
+    #[values(false, true)] labelled: bool,
+) -> anyhow::Result<()> {
+    let child_nullable = labelled;
+    let batch = |nullable: bool, labelled: bool| -> anyhow::Result<RecordBatch> {
+        let mut doc = Field::new("Doc", DataType::Utf8, nullable);
+        if labelled {
+            doc = label(doc);
+        }
+        let text: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+        let child = doc.clone().with_nullable(nullable || child_nullable);
+        let children = Fields::from(vec![child]);
+        let outer = StructArray::new(children.clone(), vec![Arc::clone(&text)], None);
+        let outer_field = Field::new("Outer", DataType::Struct(children), nullable);
+        let id = Field::new("Id", DataType::Int64, nullable);
+        let schema = Arc::new(Schema::new(vec![id, doc, outer_field]));
+        let ids = Arc::new(Int64Array::from(vec![1, 2]));
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![ids, text, Arc::new(outer)],
+        )?)
+    };
+    reads_as(
+        batch(false, false)?,
+        batch(true, labelled)?,
+        pushdown,
+        &[
+            r#"SELECT "Doc" FROM t"#,
+            r#"SELECT "Doc" AS alias, "Id" FROM t WHERE "Doc" = 'b'"#,
+            r#"SELECT "Doc" FROM t WHERE "Doc" LIKE 'a%'"#,
+            r#"SELECT "Outer" FROM t"#,
+            r#"SELECT "Outer"['Doc'] AS child FROM t"#,
+            "SELECT * FROM t",
+        ],
+    )
+    .await
+}
+
+/// A file can store the text as plain binary. It reads as text, with the table's label. Vortex
+/// compares binary with no text, so a filter on the text fails.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_binary_file_column_reads_as_labelled_text(
+    #[values(DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View)] data_type: DataType,
+    #[values(ProjectionPushdown::Off, ProjectionPushdown::On)] pushdown: ProjectionPushdown,
+) -> anyhow::Result<()> {
+    let batch = |field: Field| -> anyhow::Result<RecordBatch> {
+        let text = StringArray::from(vec![Some(r#"{"a":1}"#), None]);
+        let values = cast(&text, field.data_type())?;
+        let schema = Arc::new(Schema::new(vec![field]));
+        Ok(RecordBatch::try_new(schema, vec![values])?)
+    };
+    let mut queries = vec![
+        r#"SELECT "Doc" FROM t"#,
+        r#"SELECT "Doc" AS alias FROM t"#,
+        r#"SELECT upper("Doc") AS up FROM t"#,
+    ];
+    // A `Utf8View` table casts the column, and that filter cannot be pushed down.
+    if data_type != DataType::Utf8View {
+        queries.push(r#"SELECT "Doc" FROM t WHERE "Doc" IS NULL"#);
+    }
+    reads_as(
+        batch(Field::new("Doc", DataType::Binary, true))?,
+        batch(label(Field::new("Doc", data_type, true)))?,
+        pushdown,
+        &queries,
+    )
+    .await
 }

@@ -33,6 +33,22 @@ pub fn calculate_physical_schema(
     reference_logical_schema: &Schema,
     arrow_session: &ArrowSession,
 ) -> DFResult<Schema> {
+    reconcile_schema(
+        dtype,
+        reference_logical_schema,
+        arrow_session,
+        physical_field,
+    )
+}
+
+/// The fields of `dtype`, each built by `reconciled` from its reference field, its Arrow type and
+/// its own dtype.
+fn reconcile_schema(
+    dtype: &DType,
+    reference_logical_schema: &Schema,
+    arrow_session: &ArrowSession,
+    reconciled: impl Fn(&Field, DataType, &DType) -> Field,
+) -> DFResult<Schema> {
     let DType::Struct(struct_dtype, _) = dtype else {
         return Err(exec_datafusion_err!(
             "Expected struct dtype for schema conversion"
@@ -72,7 +88,7 @@ pub fn calculate_physical_schema(
             };
 
             Ok(match logical_field {
-                Some(lf) => physical_field(lf, arrow_type, &field_dtype),
+                Some(lf) => reconciled(lf, arrow_type, &field_dtype),
                 // FieldName's Display escapes control bytes (`\x08` → `\u{8}`),
                 // so `to_string` would rename the column. `as_ref` keeps the
                 // raw name. See spiraldb/vortex#9049.
@@ -89,34 +105,28 @@ pub fn calculate_physical_schema(
 
 /// The schema of the batches a scan of `scan_dtype` returns: `reference`, with the types the scan
 /// produces. Text the reference labels `arrow.json` is returned with its label, however the file
-/// stores it.
+/// stores it, and a column the reference declares nullable stays so when the file has no NULLs.
 pub fn calculate_stream_schema(
     scan_dtype: &DType,
     reference: &Schema,
     arrow_session: &ArrowSession,
 ) -> DFResult<Schema> {
-    let physical = calculate_physical_schema(scan_dtype, reference, arrow_session)?;
-    let fields = physical
-        .fields()
-        .iter()
-        .map(|field| {
-            let field = field.as_ref().clone();
-            let Ok(reference) = reference.field_with_name(field.name()) else {
-                return field;
-            };
-            let field = field.with_metadata(reference.metadata().clone());
-            if differ_only_in_metadata(reference.data_type(), field.data_type()) {
+    reconcile_schema(
+        scan_dtype,
+        reference,
+        arrow_session,
+        |reference, arrow_type, dtype| {
+            let field = reference
+                .clone()
+                .with_nullable(reference.is_nullable() || dtype.is_nullable());
+            if differ_only_in_metadata(reference.data_type(), &arrow_type) {
                 // The same type, with the labels of the children.
-                field.with_data_type(reference.data_type().clone())
-            } else {
                 field
+            } else {
+                field.with_data_type(arrow_type)
             }
-        })
-        .collect::<Vec<_>>();
-    Ok(Schema::new_with_metadata(
-        fields,
-        physical.metadata().clone(),
-    ))
+        },
+    )
 }
 
 /// Calculate the physical Arrow type for a field, preferring the logical type when the
@@ -350,14 +360,17 @@ fn is_labelled_text(dtype: &DType, logical_field: &Field, arrow_session: &ArrowS
             .is_ok_and(|labelled| labelled.eq_ignore_nullability(dtype))
 }
 
-/// `logical_field` as the file stores it. Plain text drops the logical field's extension label, so
-/// a label on a physical text field says the file stores the extension type.
+/// `logical_field` as the file stores it. A text field keeps its extension label only when the file
+/// stores an extension type, rather than plain text or binary.
 fn physical_field(logical_field: &Field, arrow_type: DataType, dtype: &DType) -> Field {
     let mut field = logical_field
         .clone()
         .with_data_type(arrow_type)
         .with_nullable(dtype.is_nullable());
-    if dtype.is_utf8() && field.extension_type_name().is_some() {
+    if field.data_type().is_string()
+        && dtype.as_extension_opt().is_none()
+        && field.extension_type_name().is_some()
+    {
         let mut metadata = field.metadata().clone();
         metadata.remove(EXTENSION_TYPE_NAME_KEY);
         metadata.remove(EXTENSION_TYPE_METADATA_KEY);
