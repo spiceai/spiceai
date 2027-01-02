@@ -2728,15 +2728,15 @@ impl Trio {
     /// Every append is a data file, and the writer runs a pass only where a test
     /// asks for one.
     async fn with_batches(name: &'static str, batches: u64) -> Self {
-        Self::laid_out(name, batches, Vec::new(), Vec::new()).await
+        Self::laid_out(name, batches, Vec::new(), VortexConfig::default()).await
     }
 
-    /// Partitioned by `key`, with the rows of each file in the order of `sorted`.
+    /// Partitioned by `key`, in the file layout of `config`.
     async fn laid_out(
         name: &'static str,
         batches: u64,
         key: Vec<PartitionKeyField>,
-        sorted: Vec<String>,
+        config: VortexConfig,
     ) -> Self {
         let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
         let bucket = Arc::clone(&faults) as Arc<dyn ObjectStore>;
@@ -2763,8 +2763,7 @@ impl Trio {
                     // Small files of a few rows are due once there are this many.
                     compaction_max_files_per_pick: 4,
                     compaction_background_interval_ms: 3_600_000,
-                    sort_columns: sorted,
-                    ..VortexConfig::default()
+                    ..config
                 },
             })
             .await
@@ -2814,6 +2813,34 @@ impl Trio {
                 .expect("commit the batch"),
             StagedCommit::Committed { rows: 10 }
         );
+    }
+
+    /// Writes one row through a transaction, which puts it in a snapshot of its own.
+    async fn write_in_a_transaction(&mut self) {
+        let table = Arc::clone(&self.writer.table);
+        let rows = RecordBatch::try_new(
+            keyless_schema(),
+            vec![
+                Arc::new(Int64Array::from(vec![-1])),
+                Arc::new(Int64Array::from(vec![5])),
+            ],
+        )
+        .expect("a batch");
+        let txn = crate::CayenneTransaction::new();
+        let token = table.transaction_write_token().await;
+        txn.register(
+            table.table_id().to_string(),
+            token.clone(),
+            table.clone_for_write_operations(),
+        );
+        let stream =
+            RecordBatchStreamAdapter::new(keyless_schema(), futures::stream::iter([Ok(rows)]));
+        let staged = table
+            .begin_staged_upsert_occ(token, Box::pin(stream), 1)
+            .await;
+        txn.set_staged(table.table_id(), staged.expect("stage the row"));
+        txn.commit().await.expect("commit");
+        self.expected.insert(0, (-1, 5));
     }
 
     /// The next batch, which the writer has yet to commit.
@@ -3445,8 +3472,12 @@ async fn small_files_another_instance_merged_are_recorded_as_the_writers_own() {
             vec!["v".to_string()],
         ),
     ] {
-        let theirs = Trio::laid_out(theirs, 4, key.clone(), sorted.clone()).await;
-        let own = Trio::laid_out(own, 4, key.clone(), sorted.clone()).await;
+        let config = || VortexConfig {
+            sort_columns: sorted.clone(),
+            ..VortexConfig::default()
+        };
+        let theirs = Trio::laid_out(theirs, 4, key.clone(), config()).await;
+        let own = Trio::laid_out(own, 4, key.clone(), config()).await;
         assert_eq!(theirs.records().await, own.records().await);
         let unmerged = own.files().await.len();
         let merge = theirs.hand_out().await.expect("a merge is due");
@@ -4116,29 +4147,8 @@ async fn a_pass_with_nobody_asking_holds_the_compaction_lock_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_writer_folds_a_transactions_files_while_others_ask() {
     let mut trio = Trio::with_batches("small_files_transaction", 0).await;
+    trio.write_in_a_transaction().await;
     let table = Arc::clone(&trio.writer.table);
-    let rows = RecordBatch::try_new(
-        keyless_schema(),
-        vec![
-            Arc::new(Int64Array::from(vec![-1])),
-            Arc::new(Int64Array::from(vec![5])),
-        ],
-    )
-    .expect("a batch");
-    let txn = crate::CayenneTransaction::new();
-    let token = table.transaction_write_token().await;
-    txn.register(
-        table.table_id().to_string(),
-        token.clone(),
-        table.clone_for_write_operations(),
-    );
-    let stream = RecordBatchStreamAdapter::new(keyless_schema(), futures::stream::iter([Ok(rows)]));
-    let staged = table
-        .begin_staged_upsert_occ(token, Box::pin(stream), 1)
-        .await;
-    txn.set_staged(table.table_id(), staged.expect("stage the row"));
-    txn.commit().await.expect("commit");
-    trio.expected.push((-1, 5));
     for _ in 0..8 {
         trio.append().await;
     }
@@ -4155,5 +4165,96 @@ async fn the_writer_folds_a_transactions_files_while_others_ask() {
     assert!(merged.expect("a pass"), "the full rewrite ran");
     assert!(table.protected_snapshots.load().is_empty());
     assert!(trio.files().await.len() < 8, "fewer files");
+    trio.assert_rows().await;
+}
+
+/// Two merges never read one file, and the files of one that ended are free again.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_a_merge_reads_are_held_from_every_other() {
+    let trio = Trio::with_batches("small_files_held", 0).await;
+    let table = &trio.writer.table;
+    let first = table.hold_current_files(&["a", "b"]).expect("free files");
+    assert!(
+        table.hold_current_files(&["b", "c"]).is_none(),
+        "`b` is held"
+    );
+    let other = table.hold_current_files(&["c"]).expect("`c` is still free");
+    drop(first);
+    assert!(table.hold_current_files(&["a", "b"]).is_some());
+    assert!(table.hold_current_files(&["c"]).is_none());
+    drop(other);
+}
+
+/// Only its writer merges a table whose layout takes a rewrite of all its files, or
+/// whose files also leave it for the cold tier.
+#[tokio::test(flavor = "multi_thread")]
+async fn clustered_and_cold_tier_tables_are_merged_by_their_writer_only() {
+    let config = VortexConfig {
+        cluster_by: vec!["id".to_string(), "v".to_string()],
+        ..VortexConfig::default()
+    };
+    let clustered = Trio::laid_out("small_files_clustered", 8, Vec::new(), config).await;
+    assert!(!clustered.writer.table.merges_on_other_instances());
+    assert!(clustered.hand_out().await.is_none());
+
+    let plain = Trio::with_batches("small_files_cold", 8).await;
+    assert!(plain.writer.table.merges_on_other_instances());
+    let mut cold = plain.writer.table.clone_for_write();
+    cold.table_metadata.vortex_config.cold_tier_location = Some("s3://bucket/cold".to_string());
+    assert!(!cold.merges_on_other_instances());
+    let merge = cold.hand_out_merge(None, true, true).await;
+    assert!(merge.expect("ask").is_none());
+}
+
+/// An instance merges nothing when it does not hold the files as they were handed
+/// out, and fails when it did not read all of the dataset's state.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_merges_only_the_state_that_was_handed_out() {
+    let mut trio = Trio::with_batches("small_files_other_state", 8).await;
+    let merge = trio.hand_out().await.expect("a merge is due");
+    let mut resized = merge.clone();
+    resized.inputs[0].files[0].size += 1;
+    assert_eq!(trio.merge(0, &resized).await.outputs.len(), 0);
+
+    let replica = Arc::clone(&trio.others[0].table);
+    let incomplete = &replica.replica_catalog_reload_incomplete;
+    incomplete.store(true, Ordering::Release);
+    let error = replica
+        .merge_small_files(&merge, RanOn::Replica)
+        .await
+        .expect_err("its state is incomplete");
+    assert!(error.to_string().contains("not read completely"), "{error}");
+    incomplete.store(false, Ordering::Release);
+
+    trio.write_in_a_transaction().await;
+    let merged = trio.merge(0, &merge).await;
+    assert_eq!(merged.outputs.len(), 0, "a snapshot beside the files");
+    let before = trio.files().await;
+    refused(&trio.commit(&merged).await);
+    assert_eq!(trio.files().await, before, "nothing was committed");
+    trio.assert_rows().await;
+}
+
+/// The writer runs one merge at a time beside those of other instances.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_writer_runs_one_merge_beside_others() {
+    let trio = Trio::with_batches("small_files_writer_once", 16).await;
+    let _theirs = trio.hand_out_four().await.expect("a merge is due");
+    let table = &trio.writer.table;
+    let second = Arc::new(parking_lot::Mutex::new(None));
+    *table.test_subset_rewrite_pre_scan_hook.lock() = Some(Box::new({
+        let table = Arc::clone(table);
+        let second = Arc::clone(&second);
+        move || {
+            Box::pin(async move {
+                let pass = table.merge_small_files_beside_others().await;
+                *second.lock() = Some(pass.expect("a pass"));
+            })
+        }
+    }));
+    let first = table.merge_small_files_beside_others().await;
+    assert_eq!(first.expect("a pass"), Some(true));
+    assert_eq!(*second.lock(), Some(Some(false)), "one runs");
+    assert_eq!(trio.outcomes(), [CompactionOutcome::Committed]);
     trio.assert_rows().await;
 }
