@@ -39,9 +39,12 @@ steps:
   - query: &search SELECT id FROM text_search(docs, 'apple', body, 10000) ORDER BY id
     expect: { oracle: pg }
     oracle-sql: &matches SELECT id FROM docs WHERE body LIKE '%apple%' ORDER BY id
+  - assert-files: { contains: '^\.spice/data/fts/docs/meta\.json$' }
 
+  # An index the older version reopened would miss what is written from here on.
   - stop: {}
   - upgrade: {}
+  - assert-files: { lacks: '^\.spice/data/fts/docs/meta\.json$' }
   - source-exec: { pg: "INSERT INTO docs SELECT g, 'title ' || g, 'apple ' || g FROM generate_series(21, 30) g; DELETE FROM docs WHERE id IN (2, 4); UPDATE docs SET body = 'apple 1' WHERE id = 1" }
   - refresh: docs
   - query: *search
