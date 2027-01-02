@@ -2267,6 +2267,7 @@ fn adopting_two_damaged_segments_leaves_room_to_continue() {
 
 fn test_cursor() -> crate::Cursor {
     crate::Cursor {
+        initialized: false,
         epoch: [7; 16],
         file: tempfile::tempfile().expect("create test cursor"),
         path: "test snapshot".into(),
@@ -2496,4 +2497,40 @@ fn a_failed_position_update_refuses_an_acknowledgement() {
         ack.blocking_recv().expect("answer"),
         Err(Error::Io { .. })
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_cursor_data_sync_refuses_the_acknowledgement() {
+    let dir = tempfile::tempdir().expect("log directory");
+    let storage = crate::storage::Directory::<false>(dir.path().to_path_buf());
+    let engine = Engine::open(storage, Options::default(), None, 1, &mut |_, _| {}).expect("open");
+    let mut cursor = crate::Cursor::open(dir.path()).expect("claim cursor");
+    cursor
+        .publish(engine.log_id(), 0)
+        .expect("initial publication");
+    // Linux accepts a seek and write to /dev/null but rejects the sync.
+    cursor.file = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .expect("open sink that fails to sync");
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    commands
+        .send(crate::Command::Append(payload(1, 100), reply))
+        .expect("queue export");
+    drop(commands);
+    crate::write(engine, &receiver, cursor);
+    let result = ack.blocking_recv().expect("writer reply");
+    assert!(
+        matches!(
+            &result,
+            Err(Error::Io {
+                action: "sync the acknowledged position in",
+                source,
+                ..
+            }) if source.kind() == std::io::ErrorKind::InvalidInput
+        ),
+        "{result:?}"
+    );
 }

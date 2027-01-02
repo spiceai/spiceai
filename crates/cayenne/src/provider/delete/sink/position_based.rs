@@ -559,8 +559,7 @@ impl CayenneDeletionSink {
         let row_count = vxf.row_count();
 
         // Build the scan with row_idx() projection only - no data columns read.
-        let mut scan_builder = vxf
-            .scan()
+        let mut scan_builder = cayenne_bloom_filter::scan(&vxf)
             .map_err(|e| Error::Vortex {
                 operation: "build vortex scan for deletion",
                 table: table_name.clone(),
@@ -766,8 +765,7 @@ impl CayenneDeletionSink {
             table: table_name.clone(),
             source: Box::new(e),
         })?;
-        let mut scan_builder = vxf
-            .scan()
+        let mut scan_builder = cayenne_bloom_filter::scan(&vxf)
             .map_err(|e| Error::Vortex {
                 operation: "build vortex scan for filtered deletion",
                 table: table_name.clone(),

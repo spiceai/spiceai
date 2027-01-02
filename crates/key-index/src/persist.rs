@@ -50,9 +50,13 @@ const MAGIC: u32 = u32::from_le_bytes(*b"CIDX");
 /// are named, so no release reads it as this layout and confirms the name.
 pub const VERSION: u32 = 2;
 pub(crate) const KIND_RUN: u32 = 2;
+/// A run whose words are read a page at a time ([`crate::tiered::PagedRun`]).
+/// It starts as a [`KIND_RUN`] file does.
+pub(crate) const KIND_PAGED_RUN: u32 = 4;
 
 /// Why persisted bytes were rejected.
 #[derive(Debug, Snafu, PartialEq, Eq)]
+#[snafu(visibility(pub(crate)))]
 pub enum Error {
     /// The bytes end before the structure they describe does.
     #[snafu(display("Failed to read the persisted index: the file is truncated."))]
@@ -70,6 +74,9 @@ pub enum Error {
         "Failed to read the persisted index: its checksum does not match its contents."
     ))]
     Checksum,
+    /// An intact file, of another index than the one it was opened for.
+    #[snafu(display("Failed to read the persisted index: the file belongs to another index."))]
+    OtherIndex,
     /// Lengths or offsets inside the file are inconsistent.
     #[snafu(display("Failed to read the persisted index: its internal offsets are inconsistent."))]
     Corrupt,
@@ -127,6 +134,10 @@ pub(crate) fn open(bytes: &[u8], kind: u32) -> Result<Reader<'_>> {
 pub(crate) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
     pub(crate) fn bytes(&mut self, len: usize) -> Result<&'a [u8]> {
         ensure!(self.0.len() >= len, TruncatedSnafu);
         let (head, rest) = self.0.split_at(len);
@@ -190,5 +201,18 @@ pub(crate) fn put_u64s(out: &mut Vec<u8>, values: &[u64]) {
     out.reserve(values.len() * 8);
     for value in values {
         out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// The files a run covers: their count, then each name's length and bytes.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a run covers far fewer than 2^32 files, each named in far fewer than 4 GiB"
+)]
+pub(crate) fn put_names(out: &mut Vec<u8>, files: &[std::sync::Arc<str>]) {
+    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for file in files {
+        out.extend_from_slice(&(file.len() as u32).to_le_bytes());
+        out.extend_from_slice(file.as_bytes());
     }
 }

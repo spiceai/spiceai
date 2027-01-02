@@ -62,6 +62,18 @@ use snafu::{ResultExt, Snafu, ensure};
 use crate::word_proof::{self, MULTI};
 use crate::{BoundKeyColumns, KeyEncoder, varint};
 
+mod page_cache;
+mod paged;
+mod paged_layers;
+
+pub use page_cache::PageCache;
+use paged::KeySpan;
+pub use paged::{
+    KEY_PAGES_PER_FILTER, KeyRange, MAX_PAGE_ROWS, MergeSource, MissingPage, Page, PageId,
+    PagedRun, Pages, WORDS_PER_PAGE, merge_to_paged,
+};
+pub use paged_layers::{LoadedPages, PagedMerge, hold_page};
+
 /// Bits of a file-local row position. A run stores a row as the mixed-radix
 /// posting `position * files + file`, so a posting takes the few bytes its
 /// position needs.
@@ -120,6 +132,18 @@ pub enum Error {
         "Failed to build a secondary index run: the rows of one key are out of order or miscounted."
     ))]
     Disordered,
+    /// A paged run could not be written out.
+    #[snafu(display("Failed to write a secondary index run: {source}"))]
+    Write {
+        /// The I/O failure.
+        source: std::io::Error,
+    },
+    /// A page of a run being merged could not be read.
+    #[snafu(display("Failed to merge secondary index runs: {source}"))]
+    Read {
+        /// Why the page was refused.
+        source: crate::persist::Error,
+    },
 }
 
 /// Result alias for this module.
@@ -239,6 +263,8 @@ fn count_file_rows(files: usize, slots: &[u32], postings: &[u8], rows: usize) ->
 /// with its rows' postings.
 #[derive(Debug)]
 pub struct IndexRun {
+    /// Tells the paged form of this run from another's.
+    id: u64,
     /// [`KeyEncoder::word_identity`] of the encoder whose words the run
     /// holds; an index publishes the run only if it is its own.
     encoding: u64,
@@ -259,6 +285,9 @@ pub struct IndexRun {
     /// is on the path of a dataset's load, and only a run that loses a file
     /// or is merged is ever weighed.
     file_rows: OnceLock<Box<[u64]>>,
+    /// The span of the run's keys, when every row's key was seen: not for a run
+    /// read back from its words, which may be hashes.
+    range: Option<KeyRange>,
     /// `words[i * DIRECTORY_STRIDE]`, so a lookup searches a small array
     /// before one stretch of `words`. Derived; never persisted.
     directory: Box<[u64]>,
@@ -283,6 +312,7 @@ impl IndexRun {
         let mut filter = SplitBlockBloomFilter::new(words.len());
         filter.extend(words.iter().map(|&word| word_hash(word)));
         Self {
+            id: paged::next_id(),
             encoding,
             files,
             words,
@@ -290,6 +320,7 @@ impl IndexRun {
             postings,
             rows,
             file_rows: file_rows.map_or_else(OnceLock::new, OnceLock::from),
+            range: None,
             directory,
             filter,
         }
@@ -404,14 +435,7 @@ impl IndexRun {
 
     /// The postings of the word at `at` as the run stores them.
     fn postings_at(&self, at: usize) -> StoredPostings<'_> {
-        let slot = self.slots[at];
-        if word_proof::slot_is_lone(slot) {
-            return StoredPostings::Lone(Some(u64::from(slot)));
-        }
-        // `from_bytes` checks that every list decodes in full, and a built run
-        // is written by `RunWriter`, so the list is there.
-        varint::PostingList::at(&self.postings, word_proof::slot_offset(slot) as usize)
-            .map_or(StoredPostings::Lone(None), StoredPostings::List)
+        stored_postings(self.slots[at], &self.postings)
     }
 
     /// Call `f(file, position)` with each row of the word at `at`, in posting
@@ -503,13 +527,48 @@ const MAX_FILE_NAME_BYTES: usize = 1024;
 /// A persisted run's file name: a digest of the names of the files it covers
 /// and its row count, so the same run always has the same name.
 fn run_file_name<'a>(files: impl Iterator<Item = &'a str>, rows: u64) -> String {
+    format!("{:016x}.run", run_digest(files, rows))
+}
+
+fn run_digest<'a>(files: impl Iterator<Item = &'a str>, rows: u64) -> u64 {
     let mut descriptor = Vec::new();
     for file in files {
         descriptor.extend_from_slice(&(file.len() as u64).to_le_bytes());
         descriptor.extend_from_slice(file.as_bytes());
     }
     descriptor.extend_from_slice(&rows.to_le_bytes());
-    format!("{:016x}.run", hash_index::hash_key_bytes(&[&descriptor]))
+    hash_index::hash_key_bytes(&[&descriptor])
+}
+
+/// What the start of a run's file of `kind` says it covers.
+fn describe(prefix: &[u8], kind: u32) -> crate::persist::Result<Option<RunDescriptor>> {
+    use crate::persist::Error;
+    let parse = || -> crate::persist::Result<RunDescriptor> {
+        let mut reader = crate::persist::open_prefix(prefix, kind)?;
+        reader.u64()?;
+        let count = reader.u32()? as usize;
+        if count > MAX_RUN_FILES {
+            return Err(Error::Corrupt);
+        }
+        let mut files = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            let len = reader.u32()? as usize;
+            // Longer than any object key: a corrupt length, refused before
+            // a reader is asked for the bytes it claims.
+            if len > MAX_FILE_NAME_BYTES {
+                return Err(Error::Corrupt);
+            }
+            let name = std::str::from_utf8(reader.bytes(len)?).map_err(|_| Error::Corrupt)?;
+            files.push(name.to_string());
+        }
+        let rows = reader.u64()?;
+        Ok(RunDescriptor { files, rows })
+    };
+    match parse() {
+        Ok(descriptor) => Ok(Some(descriptor)),
+        Err(Error::Truncated) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 impl IndexRun {
@@ -533,50 +592,16 @@ impl IndexRun {
     /// When `prefix` is not the start of a run file of this version or an
     /// earlier one, or names more files than a run can cover.
     pub fn describe(prefix: &[u8]) -> crate::persist::Result<Option<RunDescriptor>> {
-        use crate::persist::Error;
-        let parse = || -> crate::persist::Result<RunDescriptor> {
-            let mut reader = crate::persist::open_prefix(prefix, crate::persist::KIND_RUN)?;
-            reader.u64()?;
-            let count = reader.u32()? as usize;
-            if count > MAX_RUN_FILES {
-                return Err(Error::Corrupt);
-            }
-            let mut files = Vec::with_capacity(count.min(1 << 16));
-            for _ in 0..count {
-                let len = reader.u32()? as usize;
-                // Longer than any object key: a corrupt length, refused before
-                // a reader is asked for the bytes it claims.
-                if len > MAX_FILE_NAME_BYTES {
-                    return Err(Error::Corrupt);
-                }
-                let name = std::str::from_utf8(reader.bytes(len)?).map_err(|_| Error::Corrupt)?;
-                files.push(name.to_string());
-            }
-            let rows = reader.u64()?;
-            Ok(RunDescriptor { files, rows })
-        };
-        match parse() {
-            Ok(descriptor) => Ok(Some(descriptor)),
-            Err(Error::Truncated) => Ok(None),
-            Err(error) => Err(error),
-        }
+        describe(prefix, crate::persist::KIND_RUN)
     }
 
     /// Persist as a standalone file (see [`crate::persist`]).
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a run covers far fewer than 2^32 files, each named in far fewer than 4 GiB"
-    )]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.heap_bytes() + 64);
         crate::persist::header(&mut out, crate::persist::KIND_RUN);
         out.extend_from_slice(&self.encoding.to_le_bytes());
-        out.extend_from_slice(&(self.files.len() as u32).to_le_bytes());
-        for file in &self.files {
-            out.extend_from_slice(&(file.len() as u32).to_le_bytes());
-            out.extend_from_slice(file.as_bytes());
-        }
+        crate::persist::put_names(&mut out, &self.files);
         out.extend_from_slice(&(self.rows as u64).to_le_bytes());
         out.extend_from_slice(&(self.words.len() as u64).to_le_bytes());
         crate::persist::put_u64s(&mut out, &self.words);
@@ -733,6 +758,17 @@ fn file_names_bytes(files: &[Arc<str>]) -> usize {
         .sum()
 }
 
+/// The postings `slot` names, itself or in `postings`.
+fn stored_postings(slot: u32, postings: &[u8]) -> StoredPostings<'_> {
+    if word_proof::slot_is_lone(slot) {
+        return StoredPostings::Lone(Some(u64::from(slot)));
+    }
+    // Reading a run or a page checks that every list decodes in full, and a
+    // built one is written by a `WordSink`, so the list is there.
+    varint::PostingList::at(postings, word_proof::slot_offset(slot) as usize)
+        .map_or(StoredPostings::Lone(None), StoredPostings::List)
+}
+
 /// One word's postings as a run stores them, ascending: one in the word's
 /// slot, or a list.
 #[derive(Debug, Clone)]
@@ -883,10 +919,15 @@ impl RunWriter {
 
     /// The run written, over `files`, which hold `file_rows` of its postings
     /// each.
-    fn finish(self, files: Box<[Arc<str>]>, file_rows: Box<[u64]>) -> IndexRun {
+    fn finish(
+        self,
+        files: Box<[Arc<str>]>,
+        file_rows: Box<[u64]>,
+        range: Option<KeyRange>,
+    ) -> IndexRun {
         debug_assert_eq!(files.len(), file_rows.len());
         debug_assert_eq!(file_rows.iter().sum::<u64>(), self.rows as u64);
-        IndexRun::from_parts(
+        let run = IndexRun::from_parts(
             self.encoding,
             files,
             self.words.into(),
@@ -894,7 +935,8 @@ impl RunWriter {
             self.postings.into(),
             self.rows,
             Some(file_rows),
-        )
+        );
+        IndexRun { range, ..run }
     }
 }
 
@@ -934,6 +976,7 @@ pub struct RunBuilder {
     chunks: Vec<Vec<Entry>>,
     rows: usize,
     scratch: Vec<u8>,
+    span: KeySpan,
 }
 
 impl RunBuilder {
@@ -947,6 +990,7 @@ impl RunBuilder {
             chunks: Vec::new(),
             rows: 0,
             scratch: Vec::new(),
+            span: KeySpan::default(),
         }
     }
 
@@ -1051,6 +1095,7 @@ impl RunBuilder {
             }
             self.scratch.clear();
             bound.encode_row(row, &mut self.scratch);
+            self.span.add(&self.scratch);
             let entry = (
                 self.encoder.key_word(&self.scratch),
                 (file_id << POSITION_BITS) | position(row),
@@ -1145,7 +1190,7 @@ impl RunBuilder {
             }
             writer.push(rows[0].0, &group)?;
         }
-        Ok(writer.finish(self.files.into_boxed_slice(), file_rows))
+        Ok(writer.finish(self.files.into_boxed_slice(), file_rows, self.span.range()))
     }
 }
 
@@ -1199,33 +1244,61 @@ impl FileState {
 
 /// A published run and where each of its files stands. Retiring some of a
 /// run's files replaces this entry, not the run.
-#[derive(Debug, Clone)]
-struct RunEntry {
-    run: Arc<IndexRun>,
+#[derive(Debug)]
+struct RunEntry<R = IndexRun> {
+    run: Arc<R>,
     /// Per file of the run, in order.
     files: Arc<[FileState]>,
 }
 
+impl<R> Clone for RunEntry<R> {
+    fn clone(&self) -> Self {
+        Self {
+            run: Arc::clone(&self.run),
+            files: Arc::clone(&self.files),
+        }
+    }
+}
+
+/// A run in memory or paged, as far as its files go.
+trait CoversFiles {
+    fn covered_files(&self) -> &[Arc<str>];
+}
+
+impl CoversFiles for IndexRun {
+    fn covered_files(&self) -> &[Arc<str>] {
+        &self.files
+    }
+}
+
+impl CoversFiles for PagedRun {
+    fn covered_files(&self) -> &[Arc<str>] {
+        self.files()
+    }
+}
+
 /// What a change of file states did to a [`RunEntry`].
-enum Transition {
+enum Transition<R> {
     /// No file changed state.
     Unchanged,
     /// Some file changed state and at least one is still live.
-    Changed(RunEntry),
+    Changed(RunEntry<R>),
     /// No file is live any more, so the run is dropped.
     Dropped,
 }
 
-impl RunEntry {
-    fn any_live(states: &[FileState]) -> bool {
-        states.iter().any(|state| state.is_live())
-    }
-
+impl<R: CoversFiles> RunEntry<R> {
     /// This entry with each file's state replaced by `next(file, state)`.
     /// Allocates only once a state changes.
-    fn transition(&self, mut next: impl FnMut(&str, FileState) -> FileState) -> Transition {
+    fn transition(&self, mut next: impl FnMut(&str, FileState) -> FileState) -> Transition<R> {
         let mut changed: Option<Vec<FileState>> = None;
-        for (i, (file, &state)) in self.run.files.iter().zip(self.files.iter()).enumerate() {
+        for (i, (file, &state)) in self
+            .run
+            .covered_files()
+            .iter()
+            .zip(self.files.iter())
+            .enumerate()
+        {
             let after = next(file, state);
             match &mut changed {
                 Some(states) => states.push(after),
@@ -1240,7 +1313,7 @@ impl RunEntry {
         }
         match changed {
             None => Transition::Unchanged,
-            Some(states) if Self::any_live(&states) => Transition::Changed(Self {
+            Some(states) if any_live(&states) => Transition::Changed(Self {
                 run: Arc::clone(&self.run),
                 files: states.into(),
             }),
@@ -1249,12 +1322,41 @@ impl RunEntry {
     }
 }
 
+/// Whether a merge that read `source` no longer stands for it: a file it left
+/// out is live again, or another run holds the source's rows now. `states` are
+/// the source's files' states in `now`, or `None` when it is not there.
+fn outdated<R: CoversFiles>(
+    source: &RunEntry<R>,
+    states: Option<&Arc<[FileState]>>,
+    now: &Layers,
+) -> bool {
+    match states {
+        Some(states) => source
+            .files
+            .iter()
+            .zip(states.iter())
+            .any(|(then, now)| !then.is_live() && now.is_live()),
+        None => source
+            .run
+            .covered_files()
+            .iter()
+            .zip(source.files.iter())
+            .any(|(file, then)| {
+                then.is_live() && (now.covered.contains(file) || now.paged_covered.contains(file))
+            }),
+    }
+}
+
+fn any_live(states: &[FileState]) -> bool {
+    states.iter().any(|state| state.is_live())
+}
+
 /// `runs` with each file's state replaced by `next(file, state)`, dropping
 /// the runs none of whose files stays live, and whether any state changed.
-fn transition_runs(
-    runs: &[RunEntry],
+fn transition_runs<R: CoversFiles>(
+    runs: &[RunEntry<R>],
     mut next: impl FnMut(&str, FileState) -> FileState,
-) -> (Vec<RunEntry>, bool) {
+) -> (Vec<RunEntry<R>>, bool) {
     let mut kept = Vec::with_capacity(runs.len());
     let mut changed = false;
     for entry in runs {
@@ -1268,6 +1370,21 @@ fn transition_runs(
         }
     }
     (kept, changed)
+}
+
+/// The live files of `runs`.
+fn live_files<R: CoversFiles>(runs: &[RunEntry<R>]) -> HashSet<Arc<str>> {
+    runs.iter()
+        .flat_map(|entry| {
+            entry
+                .run
+                .covered_files()
+                .iter()
+                .zip(entry.files.iter())
+                .filter(|&(_, state)| state.is_live())
+                .map(|(file, _)| Arc::clone(file))
+        })
+        .collect()
 }
 
 /// A filter over the keys of every run, so a key no run holds costs one
@@ -1350,34 +1467,31 @@ struct Layers {
     runs: Vec<RunEntry>,
     /// Holds every key of every run in `runs`.
     filter: Arc<TableFilter>,
-    /// Every file some run covers and has not retired.
+    /// Every file some run in `runs` covers and has not retired.
     covered: HashSet<Arc<str>>,
+    /// Runs read a page at a time. Their keys are not in `filter`.
+    paged: Vec<RunEntry<PagedRun>>,
+    /// Every file some run in `paged` covers and has not retired. No file is
+    /// also in `covered`.
+    paged_covered: HashSet<Arc<str>>,
 }
 
 impl Layers {
-    fn new(runs: Vec<RunEntry>, filter: Arc<TableFilter>) -> Self {
+    fn new(runs: Vec<RunEntry>, paged: Vec<RunEntry<PagedRun>>, filter: Arc<TableFilter>) -> Self {
         // No run left: the filter holds only retired keys, so let it go.
         let filter = if runs.is_empty() && filter.capacity > 0 {
             Arc::new(TableFilter::empty())
         } else {
             filter
         };
-        let covered = runs
-            .iter()
-            .flat_map(|entry| {
-                entry
-                    .run
-                    .files
-                    .iter()
-                    .zip(entry.files.iter())
-                    .filter(|&(_, state)| state.is_live())
-                    .map(|(file, _)| Arc::clone(file))
-            })
-            .collect();
+        let covered = live_files(&runs);
+        let paged_covered = live_files(&paged);
         Self {
             runs,
             filter,
             covered,
+            paged,
+            paged_covered,
         }
     }
 
@@ -1756,6 +1870,7 @@ impl<'a> MergePlan<'a> {
         Ok(writer.finish(
             self.files.into_boxed_slice(),
             self.file_rows.into_boxed_slice(),
+            KeyRange::covering(self.sources.iter().map(|source| source.run.range.as_ref())),
         ))
     }
 
@@ -1980,7 +2095,8 @@ impl IndexView {
 
     /// Whether a live run covers every row of `file`: a reader may then take
     /// the view's candidates as the file's complete answer. A file not covered
-    /// must be read in full.
+    /// must be read in full. A paged run's files are not counted here but in
+    /// [`Self::covers_paged`].
     #[must_use]
     pub fn covers(&self, file: &str) -> bool {
         self.layers.covered.contains(file)
@@ -2002,7 +2118,8 @@ impl IndexView {
             .collect()
     }
 
-    /// Heap bytes of the runs and the filter over their keys. The filter counts
+    /// Heap bytes of the runs, resident and paged, and the filter over the
+    /// resident ones' keys, without the pages loaded for a lookup. The filter counts
     /// at the size a rebuild over these runs would give it when that is larger, so
     /// a caller that sets memory aside for the runs has it for the rebuild too.
     #[must_use]
@@ -2024,6 +2141,12 @@ impl IndexView {
             .map(|entry| entry.run.heap_bytes())
             .sum::<usize>()
             + filter
+            + self
+                .layers
+                .paged
+                .iter()
+                .map(|entry| entry.run.heap_bytes() + size_of_val(&*entry.files))
+                .sum::<usize>()
     }
 }
 
@@ -2069,7 +2192,11 @@ impl TieredIndex {
     pub fn new(encoder: KeyEncoder) -> Self {
         Self {
             encoder: Arc::new(encoder),
-            layers: ArcSwap::from_pointee(Layers::new(Vec::new(), Arc::new(TableFilter::empty()))),
+            layers: ArcSwap::from_pointee(Layers::new(
+                Vec::new(),
+                Vec::new(),
+                Arc::new(TableFilter::empty()),
+            )),
             swap: Mutex::new(()),
             merging: Mutex::new(Planned::default()),
         }
@@ -2251,7 +2378,7 @@ impl TieredIndex {
                     FileState::Retired
                 }
             },
-            RunEntry::any_live,
+            any_live,
             keep_existing_coverage,
             prefilled,
         );
@@ -2278,20 +2405,11 @@ impl TieredIndex {
     ) {
         let _swap = self.swap.lock();
         let current = self.layers.load_full();
-        let (mut runs, _) = transition_runs(&current.runs, retire);
+        let (mut runs, _) = transition_runs(&current.runs, &retire);
+        let (paged, _) = transition_runs(&current.paged, &retire);
         let encoding = self.encoder.word_identity();
-        let mut covered: HashSet<Arc<str>> = runs
-            .iter()
-            .flat_map(|entry| {
-                entry
-                    .run
-                    .files
-                    .iter()
-                    .zip(entry.files.iter())
-                    .filter(|&(_, state)| state.is_live())
-                    .map(|(file, _)| Arc::clone(file))
-            })
-            .collect();
+        let mut covered = live_files(&runs);
+        covered.extend(live_files(&paged));
         let mut admitted: Vec<(Arc<IndexRun>, Arc<[FileState]>)> = Vec::with_capacity(add.len());
         for run in add.into_iter().filter(|run| run.encoding == encoding) {
             let mut overlaps = false;
@@ -2332,7 +2450,8 @@ impl TieredIndex {
                 .zip(states)
                 .map(|(run, files)| RunEntry { run, files }),
         );
-        self.layers.store(Arc::new(Layers::new(runs, filter)));
+        self.layers
+            .store(Arc::new(Layers::new(runs, paged, filter)));
     }
 
     /// Whether the index's filter is due for a rebuild, so
@@ -2376,8 +2495,11 @@ impl TieredIndex {
                 rebuilt.insert_run(&entry.run);
             }
         }
-        self.layers
-            .store(Arc::new(Layers::new(now.runs.clone(), Arc::new(rebuilt))));
+        self.layers.store(Arc::new(Layers::new(
+            now.runs.clone(),
+            now.paged.clone(),
+            Arc::new(rebuilt),
+        )));
         true
     }
 
@@ -2505,7 +2627,8 @@ impl TieredIndex {
     /// Merges `current`'s runs `picked` into one and swaps it in, unless
     /// `budget` does not reserve the merged run's bytes: its count is then
     /// left in `counted`, where the count of the same runs is taken from
-    /// instead of reading them. Returns whether it merged. The caller holds
+    /// instead of reading them. Nor when the runs changed meanwhile so that the
+    /// merged one does not stand for them ([`outdated`]). Returns whether it merged. The caller holds
     /// `merging`.
     fn merge_picked(
         &self,
@@ -2547,6 +2670,9 @@ impl TieredIndex {
                 .iter()
                 .find(|entry| Arc::ptr_eq(&entry.run, &source.run))
                 .map(|entry| &entry.files);
+            if outdated(source, now_states, &now) {
+                return Ok(false);
+            }
             for (at, then) in source.files.iter().enumerate() {
                 if then.is_live() {
                     states.push(
@@ -2567,15 +2693,18 @@ impl TieredIndex {
             })
             .cloned()
             .collect();
-        if RunEntry::any_live(&states) {
+        if any_live(&states) {
             runs.push(RunEntry {
                 run: Arc::new(merged),
                 files: states.into(),
             });
         }
         // The merged run's keys are its sources', already in the filter.
-        self.layers
-            .store(Arc::new(Layers::new(runs, Arc::clone(&now.filter))));
+        self.layers.store(Arc::new(Layers::new(
+            runs,
+            now.paged.clone(),
+            Arc::clone(&now.filter),
+        )));
         Ok(true)
     }
 
@@ -2586,21 +2715,54 @@ impl TieredIndex {
         let _swap = self.swap.lock();
         let current = self.layers.load_full();
         let mut newly_covered = HashSet::new();
-        let (runs, changed) = transition_runs(&current.runs, |file, state| {
+        let mut next = |file: &str, state: FileState| {
             let Some(&name) = live.get(file) else {
                 return FileState::Retired;
             };
-            if state.is_live() || (!current.covered.contains(file) && newly_covered.insert(name)) {
+            if state.is_live()
+                || (!current.covered.contains(file)
+                    && !current.paged_covered.contains(file)
+                    && newly_covered.insert(name))
+            {
                 FileState::Seen
             } else {
                 FileState::Retired
             }
-        });
+        };
+        let (runs, runs_changed) = transition_runs(&current.runs, &mut next);
+        let (paged, paged_changed) = transition_runs(&current.paged, &mut next);
+        let changed = runs_changed || paged_changed;
         if changed {
-            self.layers
-                .store(Arc::new(Layers::new(runs, Arc::clone(&current.filter))));
+            self.layers.store(Arc::new(Layers::new(
+                runs,
+                paged,
+                Arc::clone(&current.filter),
+            )));
         }
         changed
+    }
+
+    /// Records that a reader can see the files of `live`, without counting a
+    /// reconcile against those it cannot see yet.
+    pub fn mark_seen(&self, live: &HashSet<&str>) {
+        let _swap = self.swap.lock();
+        let current = self.layers.load_full();
+        let mut seen = |file: &str, state: FileState| {
+            if matches!(state, FileState::Pending(_)) && live.contains(file) {
+                FileState::Seen
+            } else {
+                state
+            }
+        };
+        let (runs, runs_changed) = transition_runs(&current.runs, &mut seen);
+        let (paged, paged_changed) = transition_runs(&current.paged, &mut seen);
+        if runs_changed || paged_changed {
+            self.layers.store(Arc::new(Layers::new(
+                runs,
+                paged,
+                Arc::clone(&current.filter),
+            )));
+        }
     }
 
     /// Bring the index in line with `live`, the complete set of files a
@@ -2614,16 +2776,21 @@ impl TieredIndex {
         let _swap = self.swap.lock();
         let current = self.layers.load_full();
         let mut retired = 0;
-        let (runs, changed) = transition_runs(&current.runs, |file, state| {
+        let mut advance = |file: &str, state: FileState| {
             let next = state.reconciled(live.contains(file));
             if state.is_live() && !next.is_live() {
                 retired += 1;
             }
             next
-        });
-        if changed {
-            self.layers
-                .store(Arc::new(Layers::new(runs, Arc::clone(&current.filter))));
+        };
+        let (runs, runs_changed) = transition_runs(&current.runs, &mut advance);
+        let (paged, paged_changed) = transition_runs(&current.paged, &mut advance);
+        if runs_changed || paged_changed {
+            self.layers.store(Arc::new(Layers::new(
+                runs,
+                paged,
+                Arc::clone(&current.filter),
+            )));
         }
         retired
     }

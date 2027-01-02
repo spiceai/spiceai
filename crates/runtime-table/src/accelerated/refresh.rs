@@ -33,7 +33,7 @@ use crate::accelerated::snapshots::{
     create_periodic_snapshot_callback, spawn_snapshot_interval_task,
 };
 use crate::federated::FederatedTable;
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Schema, SchemaRef};
 use cache::Caching;
 use data_accelerator_api::BootstrapStatus;
 use data_components::cdc::ChangesStream;
@@ -985,6 +985,7 @@ pub struct Refresher {
     in_flight_revalidations: Option<crate::accelerated::caching::InFlightRevalidations>,
     refresh_task_runner: Option<RefreshTaskRunner>,
     checkpointer: Option<Arc<dyn DatasetCheckpointer>>,
+    schema_from_write: bool,
     refresh_on_startup: RefreshOnStartup,
     synchronize_with: Option<SynchronizedTable>,
     snapshot_config: Option<SnapshotCreationConfig>,
@@ -1089,6 +1090,7 @@ impl Refresher {
             in_flight_revalidations: None,
             refresh_task_runner: None,
             checkpointer: None,
+            schema_from_write: false,
             refresh_on_startup: RefreshOnStartup::default(),
             synchronize_with: None,
             initial_load_completed: Arc::new(watch::Sender::new(false)),
@@ -1225,6 +1227,12 @@ impl Refresher {
         state: Option<crate::accelerated::snapshots::SnapshotRefreshState>,
     ) -> &mut Self {
         self.snapshot_refresh_state = state;
+        self
+    }
+
+    /// See [`super::Builder::schema_from_write`].
+    pub fn schema_from_write(&mut self, schema_from_write: bool) -> &mut Self {
+        self.schema_from_write = schema_from_write;
         self
     }
 
@@ -1692,18 +1700,14 @@ impl Refresher {
         let full_refresh = matches!(acceleration_refresh_mode, AccelerationRefreshMode::Full(_));
         let mut on_start_refresh_external = match (acceleration_refresh_mode, time_column) {
             (AccelerationRefreshMode::Disabled, _) => {
-                // No refresh will checkpoint this acceleration, so its schema is recorded
-                // here: a start finds it and serves the stored rows (a `sink` registers
-                // from it) instead of waiting for the next write.
-                if let Some(checkpointer) = &checkpointer
-                    && !self.bootstrap_status.is_bootstrapped()
-                    && let Err(error) = checkpointer.record_schema(&checkpoint_schema).await
-                {
-                    tracing::warn!(
-                        "{}",
-                        unrecorded_schema_warning(&dataset_name, &error.to_string())
-                    );
-                }
+                // No refresh will checkpoint this acceleration.
+                record_schema(
+                    checkpointer.as_ref(),
+                    &self.bootstrap_status,
+                    &dataset_name,
+                    &checkpoint_schema,
+                )
+                .await;
                 return Ok(None);
             }
             (
@@ -1760,6 +1764,17 @@ impl Refresher {
                 )));
             }
         };
+
+        // The write that registers this table is answered before a refresh checkpoints it.
+        if self.schema_from_write {
+            record_schema(
+                checkpointer.as_ref(),
+                &self.bootstrap_status,
+                &dataset_name,
+                &checkpoint_schema,
+            )
+            .await;
+        }
 
         let mut refresh_task_runner = RefreshTaskRunner::builder(
             Arc::clone(&self.runtime_status),
@@ -2447,10 +2462,26 @@ async fn record_refresh_done(
     false
 }
 
-/// The warning for an acceleration no refresh writes whose schema could not be recorded.
+/// Records the schema of an acceleration without a refresh, so a start finds it and serves the
+/// stored rows (a `sink` registers from it) instead of waiting for the next write.
+async fn record_schema(
+    checkpointer: Option<&Arc<dyn DatasetCheckpointer>>,
+    bootstrap_status: &BootstrapStatus,
+    dataset: &TableReference,
+    schema: &SchemaRef,
+) {
+    if let Some(checkpointer) = checkpointer
+        && !bootstrap_status.is_bootstrapped()
+        && let Err(error) = checkpointer.record_schema(schema).await
+    {
+        tracing::warn!("{}", unrecorded_schema_warning(dataset, &error.to_string()));
+    }
+}
+
+/// The warning for an acceleration whose schema could not be recorded without a refresh.
 fn unrecorded_schema_warning(dataset: &TableReference, cause: &str) -> String {
     format!(
-        "Failed to record the schema of dataset '{dataset}', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: {cause}"
+        "Failed to record the schema of dataset '{dataset}', so after a restart its stored rows may not be served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: {cause}"
     )
 }
 
@@ -2461,7 +2492,7 @@ mod tests {
     fn unrecorded_schema_warning_names_the_dataset_and_its_effect() {
         assert_eq!(
             super::unrecorded_schema_warning(&TableReference::bare("kept"), "disk full"),
-            "Failed to record the schema of dataset 'kept', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: disk full"
+            "Failed to record the schema of dataset 'kept', so after a restart its stored rows may not be served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: disk full"
         );
     }
 
