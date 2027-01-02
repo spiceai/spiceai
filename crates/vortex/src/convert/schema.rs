@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Schema;
+use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
+use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
 use datafusion_common::Result as DFResult;
 use datafusion_common::exec_datafusion_err;
 use vortex::arrow::ArrowSession;
@@ -60,10 +62,8 @@ pub fn calculate_physical_schema(
         .zip(struct_dtype.fields())
         .map(|(name, field_dtype)| {
             let logical_field = logical_by_name.get(name.as_ref()).copied();
-            let arrow_type = match &logical_field {
-                Some(lf) => {
-                    calculate_physical_field_type(&field_dtype, lf.data_type(), arrow_session)?
-                }
+            let arrow_type = match logical_field {
+                Some(lf) => calculate_physical_field_type(&field_dtype, lf, arrow_session)?,
                 None => arrow_session
                     .to_arrow_field(name.as_ref(), &field_dtype)
                     .map_err(|e| exec_datafusion_err!("Failed to convert dtype to arrow: {e}"))?
@@ -72,10 +72,7 @@ pub fn calculate_physical_schema(
             };
 
             Ok(match logical_field {
-                Some(lf) => lf
-                    .clone()
-                    .with_data_type(arrow_type)
-                    .with_nullable(field_dtype.is_nullable()),
+                Some(lf) => physical_field(lf, arrow_type, &field_dtype),
                 // FieldName's Display escapes control bytes (`\x08` → `\u{8}`),
                 // so `to_string` would rename the column. `as_ref` keeps the
                 // raw name. See spiraldb/vortex#9049.
@@ -90,13 +87,46 @@ pub fn calculate_physical_schema(
     ))
 }
 
+/// The schema of the batches a scan of `scan_dtype` returns: `reference`, with the types the scan
+/// produces. Text the reference labels `arrow.json` is returned with its label, however the file
+/// stores it.
+pub fn calculate_stream_schema(
+    scan_dtype: &DType,
+    reference: &Schema,
+    arrow_session: &ArrowSession,
+) -> DFResult<Schema> {
+    let physical = calculate_physical_schema(scan_dtype, reference, arrow_session)?;
+    let fields = physical
+        .fields()
+        .iter()
+        .map(|field| {
+            let field = field.as_ref().clone();
+            let Ok(reference) = reference.field_with_name(field.name()) else {
+                return field;
+            };
+            let field = field.with_metadata(reference.metadata().clone());
+            if differ_only_in_metadata(reference.data_type(), field.data_type()) {
+                // The same type, with the labels of the children.
+                field.with_data_type(reference.data_type().clone())
+            } else {
+                field
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(Schema::new_with_metadata(
+        fields,
+        physical.metadata().clone(),
+    ))
+}
+
 /// Calculate the physical Arrow type for a field, preferring the logical type when the
 /// `DType` doesn't roundtrip cleanly.
 fn calculate_physical_field_type(
     dtype: &DType,
-    logical_type: &DataType,
+    logical_field: &Field,
     arrow_session: &ArrowSession,
 ) -> DFResult<DataType> {
+    let logical_type = logical_field.data_type();
     // Check if the logical type is one that doesn't roundtrip through DType
     Ok(match logical_type {
         // The adapter must see the stored width to cast it to variable-length binary in Arrow.
@@ -109,7 +139,10 @@ fn calculate_physical_field_type(
         }
         // Non-view string/binary types become view types after roundtrip
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => {
-            if dtype.is_binary() || dtype.is_utf8() {
+            if dtype.is_binary()
+                || dtype.is_utf8()
+                || is_labelled_text(dtype, logical_field, arrow_session)
+            {
                 logical_type.clone()
             } else {
                 return Err(exec_datafusion_err!(
@@ -139,11 +172,9 @@ fn calculate_physical_field_type(
                         let logical_field =
                             logical_fields.iter().find(|f| f.name() == name.as_ref());
                         let arrow_type = match &logical_field {
-                            Some(lf) => calculate_physical_field_type(
-                                &field_dtype,
-                                lf.data_type(),
-                                arrow_session,
-                            )?,
+                            Some(lf) => {
+                                calculate_physical_field_type(&field_dtype, lf, arrow_session)?
+                            }
                             None => arrow_session
                                 .to_arrow_field(name.as_ref(), &field_dtype)
                                 .map_err(|e| {
@@ -154,11 +185,7 @@ fn calculate_physical_field_type(
                         };
 
                         Ok(match logical_field {
-                            Some(lf) => lf
-                                .as_ref()
-                                .clone()
-                                .with_data_type(arrow_type)
-                                .with_nullable(field_dtype.is_nullable()),
+                            Some(lf) => physical_field(lf, arrow_type, &field_dtype),
                             None => {
                                 // Same as the top-level unmatched branch: do
                                 // not go through FieldName's Display.
@@ -179,11 +206,8 @@ fn calculate_physical_field_type(
         // For list types, recursively check the element type
         DataType::List(logical_elem) | DataType::LargeList(logical_elem) => {
             if let DType::List(elem_dtype, _) = dtype {
-                let physical_elem_type = calculate_physical_field_type(
-                    elem_dtype,
-                    logical_elem.data_type(),
-                    arrow_session,
-                )?;
+                let physical_elem_type =
+                    calculate_physical_field_type(elem_dtype, logical_elem, arrow_session)?;
                 let physical_field = logical_elem
                     .as_ref()
                     .clone()
@@ -238,11 +262,8 @@ fn calculate_physical_field_type(
                     ));
                 }
             };
-            let physical_entries_type = calculate_physical_field_type(
-                &entries_dtype,
-                logical_entries.data_type(),
-                arrow_session,
-            )?;
+            let physical_entries_type =
+                calculate_physical_field_type(&entries_dtype, logical_entries, arrow_session)?;
             let physical_entries = logical_entries
                 .as_ref()
                 .clone()
@@ -253,11 +274,8 @@ fn calculate_physical_field_type(
         // For fixed-size list types, recursively check the element type
         DataType::FixedSizeList(logical_elem, size) => {
             if let DType::FixedSizeList(elem_dtype, ..) = dtype {
-                let physical_elem_type = calculate_physical_field_type(
-                    elem_dtype,
-                    logical_elem.data_type(),
-                    arrow_session,
-                )?;
+                let physical_elem_type =
+                    calculate_physical_field_type(elem_dtype, logical_elem, arrow_session)?;
                 let physical_field = logical_elem
                     .as_ref()
                     .clone()
@@ -273,11 +291,8 @@ fn calculate_physical_field_type(
         // For list view types, recursively check the element type
         DataType::ListView(logical_elem) | DataType::LargeListView(logical_elem) => {
             if let DType::List(elem_dtype, _) = dtype {
-                let physical_elem_type = calculate_physical_field_type(
-                    elem_dtype,
-                    logical_elem.data_type(),
-                    arrow_session,
-                )?;
+                let physical_elem_type =
+                    calculate_physical_field_type(elem_dtype, logical_elem, arrow_session)?;
                 let physical_field = logical_elem
                     .as_ref()
                     .clone()
@@ -300,6 +315,55 @@ fn calculate_physical_field_type(
             .data_type()
             .clone(),
     })
+}
+
+/// Whether the types match in everything but the metadata, such as extension labels, of their
+/// children. `DataType::equals_datatype` also ignores the names of struct children, which decide
+/// where each child's values go.
+pub(crate) fn differ_only_in_metadata(left: &DataType, right: &DataType) -> bool {
+    let fields_match = |left: &Field, right: &Field| {
+        left.name() == right.name()
+            && left.is_nullable() == right.is_nullable()
+            && differ_only_in_metadata(left.data_type(), right.data_type())
+    };
+    match (left, right) {
+        (DataType::Struct(left), DataType::Struct(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| fields_match(left, right))
+        }
+        (DataType::List(left), DataType::List(right))
+        | (DataType::LargeList(left), DataType::LargeList(right)) => fields_match(left, right),
+        _ => left == right,
+    }
+}
+
+/// Whether `dtype` is a text extension type (`arrow.json`) and `logical_field` carries its label.
+fn is_labelled_text(dtype: &DType, logical_field: &Field, arrow_session: &ArrowSession) -> bool {
+    dtype
+        .as_extension_opt()
+        .is_some_and(|extension| extension.storage_dtype().is_utf8())
+        && arrow_session
+            .from_arrow_field(logical_field)
+            .is_ok_and(|labelled| labelled.eq_ignore_nullability(dtype))
+}
+
+/// `logical_field` as the file stores it. Plain text drops the logical field's extension label, so
+/// a label on a physical text field says the file stores the extension type.
+fn physical_field(logical_field: &Field, arrow_type: DataType, dtype: &DType) -> Field {
+    let mut field = logical_field
+        .clone()
+        .with_data_type(arrow_type)
+        .with_nullable(dtype.is_nullable());
+    if dtype.is_utf8() && field.extension_type_name().is_some() {
+        let mut metadata = field.metadata().clone();
+        metadata.remove(EXTENSION_TYPE_NAME_KEY);
+        metadata.remove(EXTENSION_TYPE_METADATA_KEY);
+        field = field.with_metadata(metadata);
+    }
+    field
 }
 
 #[cfg(test)]

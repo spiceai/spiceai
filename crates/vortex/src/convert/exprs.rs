@@ -75,6 +75,7 @@ use vortex::scalar_fn::builtin::operators::{BinaryOperator, BooleanOperator, Com
 use vortex_utils::aliases::dash_map::DashMap;
 
 use crate::convert::FromDataFusion;
+use crate::convert::schema::differ_only_in_metadata;
 
 /// Result of splitting a projection into Vortex expressions and leftover `DataFusion` projections.
 pub struct ProcessedProjection {
@@ -253,7 +254,10 @@ impl DefaultExpressionConvertor {
                     })?;
                 result = get_item(field_name.to_string(), result);
             }
-            return Ok(result);
+            return Ok(read_as_text(
+                result,
+                get_field_fn.return_field(schema)?.as_ref(),
+            ));
         }
 
         Err(exec_datafusion_err!(
@@ -502,7 +506,11 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
         }
 
         if let Some(col_expr) = df.downcast_ref::<df_expr::Column>() {
-            return Ok(get_item(col_expr.name().to_owned(), root()));
+            let read = get_item(col_expr.name().to_owned(), root());
+            return Ok(match schema.field_with_name(col_expr.name()) {
+                Ok(field) => read_as_text(read, field),
+                Err(_) => read,
+            });
         }
 
         if let Some(like) = df.downcast_ref::<df_expr::LikeExpr>() {
@@ -536,6 +544,10 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
                         "Couldn't convert DataFusion physical {df} expression to a vortex expression"
                     )),
                 };
+            }
+            // The cast only relabels text inside a struct, which Vortex cannot cast to `arrow.json`.
+            if differ_only_in_metadata(&source, cast_expr.cast_type()) {
+                return Ok(child);
             }
             let cast_dtype = CONVERSION_SESSION
                 .arrow()
@@ -656,6 +668,16 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
             leftover_projection: leftover_projection.into(),
             pushed_down: true,
         })
+    }
+}
+
+/// `read`, or its text when `field` labels a text column with an extension type (`arrow.json`):
+/// the file stores the column as that type, which compares with no text literal.
+fn read_as_text(read: Expression, field: &Field) -> Expression {
+    if field.data_type().is_string() && field.extension_type_name().is_some() {
+        ext_storage(read)
+    } else {
+        read
     }
 }
 
