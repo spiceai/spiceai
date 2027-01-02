@@ -294,6 +294,44 @@ pub(super) fn evaluate<'a>(
     }
 }
 
+/// Fuse a final binary operation with its count. A driver may have
+/// restricted the other posting list to blocks intersecting that driver.
+/// Only an intersection containing the driver is complete in that case.
+pub(super) fn binary_count<'a>(
+    expr: &Expr,
+    leaves: &'a impl LeafRows,
+    universe: &Universe<'_>,
+) -> Option<u64> {
+    let Expr::Clause(children) = expr else {
+        return None;
+    };
+    let [(a, Expr::Leaf(left)), (b, Expr::Leaf(right))] = children.as_slice() else {
+        return None;
+    };
+    let rows = |leaf: &Leaf| -> Option<&'a RoaringBitmap> {
+        match leaf {
+            Leaf::Term(id) => Some(leaves.term_rows(*id)),
+            Leaf::Expansion(id) => Some(leaves.expansion_rows(*id)),
+            _ => None,
+        }
+    };
+    let left = rows(left)?;
+    let right = rows(right)?;
+    match (a, b) {
+        (Occur::Should, Occur::Should) if universe.filter().is_none() => {
+            Some(left.union_len(right))
+        }
+        (Occur::Must, Occur::Must)
+            if universe
+                .filter()
+                .is_none_or(|filter| filter == left || filter == right) =>
+        {
+            Some(left.intersection_len(right))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;

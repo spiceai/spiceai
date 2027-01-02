@@ -181,6 +181,14 @@ steps:
     expect-empty: true
     eventually: 60s
 
+  # Read the winning payload from the same view as its matching position,
+  # on both the writer and the replica after the update and delete.
+  - explain: SELECT "NoteId", "Text" FROM notes WHERE text_match("Text", 'apple') ORDER BY "NoteId" DESC LIMIT 1
+    analyze: true
+    contains: [NativeMatchExec, 'top_k=1,', 'hydrated_rows=1,']
+  - query: SELECT "NoteId", "Text" FROM notes WHERE text_match("Text", 'apple') ORDER BY "NoteId" DESC LIMIT 1
+    oracle-sql: SELECT "NoteId", "Text" FROM notes WHERE has("Text", 'apple') ORDER BY "NoteId" DESC LIMIT 1
+
   # Without the writer, the replica still answers from the state location.
   - kill-spiced: {}
     only: a

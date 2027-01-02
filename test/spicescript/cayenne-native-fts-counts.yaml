@@ -1,0 +1,89 @@
+name: cayenne-native-fts-counts
+duration: 15s
+description: >
+  Check native match counts and phrase winners against DuckDB. The fixture
+  spans posting blocks and candidate batches, with repeated tokens, positions
+  on both sides of the mask boundary, and overlapping runs after a delete.
+sources:
+  src: { kind: files }
+  state: { kind: files }
+  duck: { kind: duckdb }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-native-fts-counts
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching:
+      sql_results: { enabled: false }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: file:${sources.src.path}/docs.parquet
+      name: docs
+      params: { file_format: parquet }
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_on_startup: auto
+        write_mode: acceleration
+        params: { cayenne_inline_max_rows: '0' }
+      columns:
+        - name: Body
+          full_text_search: { enabled: true }
+defaults:
+  expect: { oracle: duck }
+steps:
+  # Whole words separated by one space, with no stemming ambiguities.
+  - source-exec:
+      duck: |
+        CREATE TABLE docs AS
+        SELECT i AS "Id", CASE
+          WHEN i = 0 THEN NULL
+          WHEN i BETWEEN 1 AND 4 THEN repeat('pad ', 60 + i) || 'red fox'
+          WHEN i % 11 = 0 THEN 'red'
+          WHEN i % 7 = 0 THEN 'fox'
+          WHEN i % 5 = 0 THEN 'red fox red fox'
+          WHEN i % 3 = 0 THEN 'red blue fox'
+          ELSE 'red red fox' END AS "Body"
+        FROM range(35003) AS t(i);
+        COPY docs TO '${sources.src.path}/docs.parquet' (FORMAT parquet);
+  - start: {}
+  - explain: SELECT count(*) FROM docs WHERE text_match("Body", 'red OR fox')
+    analyze: true
+    contains: [NativeMatchExec, count_matches]
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", 'red OR fox')
+    oracle-sql: SELECT count(*) FROM docs WHERE "Body" LIKE '%red%' OR "Body" LIKE '%fox%'
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", 'red AND fox')
+    oracle-sql: SELECT count(*) FROM docs WHERE "Body" LIKE '%red%' AND "Body" LIKE '%fox%'
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", '"red fox"')
+    oracle-sql: SELECT count(*) FROM docs WHERE "Body" LIKE '%red fox%'
+  - query: SELECT "Id" FROM docs WHERE text_match("Body", '"red fox"') ORDER BY "Id" LIMIT 8
+    oracle-sql: SELECT "Id" FROM docs WHERE "Body" LIKE '%red fox%' ORDER BY "Id" LIMIT 8
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", '"red red"')
+    oracle-sql: SELECT count(*) FROM docs WHERE "Body" LIKE '%red red%'
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", 'red AND missing')
+    oracle-sql: SELECT count(*) FROM docs WHERE "Body" LIKE '%red%' AND "Body" LIKE '%missing%'
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", 'red OR fox') AND "Id" % 17 = 2
+    oracle-sql: SELECT count(*) FROM docs WHERE ("Body" LIKE '%red%' OR "Body" LIKE '%fox%') AND "Id" % 17 = 2
+  - query: SELECT 1 FROM docs WHERE text_match("Body", 'red AND fox') LIMIT 4
+    oracle-sql: SELECT 1 FROM docs WHERE "Body" LIKE '%red%' AND "Body" LIKE '%fox%' LIMIT 4
+  - spice-exec: INSERT INTO docs VALUES (35003, 'fox red'), (35004, 'red fox'), (35005, 'blue')
+  - spice-exec: DELETE FROM docs WHERE "Id" IN (2, 128, 256, 32767, 35003)
+  - source-exec:
+      duck: |
+        INSERT INTO docs VALUES (35003, 'fox red'), (35004, 'red fox'), (35005, 'blue');
+        DELETE FROM docs WHERE "Id" IN (2, 128, 256, 32767, 35003);
+  - explain: SELECT count(*) FROM docs WHERE text_match("Body", '"red fox"')
+    analyze: true
+    contains: [NativeMatchExec, count_matches]
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", '"red fox"')
+    oracle-sql: SELECT count(*) FROM docs WHERE "Body" LIKE '%red fox%'
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", 'red OR fox')
+    oracle-sql: SELECT count(*) FROM docs WHERE "Body" LIKE '%red%' OR "Body" LIKE '%fox%'
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", 'red AND fox')
+    oracle-sql: SELECT count(*) FROM docs WHERE "Body" LIKE '%red%' AND "Body" LIKE '%fox%'
+  - query: SELECT "Id", "Body" FROM docs WHERE text_match("Body", '"red fox"') ORDER BY "Id" DESC LIMIT 16
+    oracle-sql: SELECT "Id", "Body" FROM docs WHERE "Body" LIKE '%red fox%' ORDER BY "Id" DESC LIMIT 16

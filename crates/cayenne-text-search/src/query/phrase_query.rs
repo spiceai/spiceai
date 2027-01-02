@@ -28,30 +28,56 @@ limitations under the License.
 //! `u64`, so the slop limit holds at any size. Two-term phrases, and phrases
 //! with a slop of 255 or less, count exactly as in Tantivy.
 
-use std::collections::BTreeMap;
-
 use snafu::OptionExt;
 
 use super::candidates::{PhraseCounts, PrefixCount, possible_phrase, possible_prefix_phrase};
 use super::plan::{Phrase, Plan};
-use super::postings::{FilePostings, PositionsKey};
+use super::postings::{FilePostings, Positions};
 use super::{InvalidSnapshotSnafu, OverflowSnafu, Result};
 
 pub(super) async fn phrase_count(
     file: &FilePostings,
     row: u64,
     phrase: &Phrase,
-    positions: &BTreeMap<PositionsKey, Vec<u64>>,
+    positions: &Positions,
     counts: PhraseCounts,
 ) -> Result<u64> {
     if !possible_phrase(file, row, phrase) {
         return Ok(0);
     }
+    // Each bit represents a possible phrase start. Position lists are
+    // sorted. Wide positions and slop use the full lists below.
+    if phrase.slop == 0 && phrase.terms.first().is_some_and(|&(_, offset)| offset == 0) {
+        let mut starts = u64::MAX;
+        let mut fits = true;
+        for &(term, offset) in &phrase.terms {
+            let tokens = file
+                .posting(row, term)
+                .and_then(|posting| positions.get(posting.positions))
+                .context(InvalidSnapshotSnafu {
+                    reason: "missing phrase positions",
+                })?;
+            if tokens.last().is_some_and(|&position| position >= 64) {
+                fits = false;
+                break;
+            }
+            let mask = tokens
+                .iter()
+                .fold(0_u64, |mask, &position| mask | (1 << position));
+            starts &= if offset < 64 { mask >> offset } else { 0 };
+        }
+        if fits {
+            return Ok(match counts {
+                PhraseCounts::First => u64::from(starts != 0),
+                PhraseCounts::All => u64::from(starts.count_ones()),
+            });
+        }
+    }
     let mut words = Vec::with_capacity(phrase.terms.len());
     for &(term, offset) in &phrase.terms {
         let tokens = file
             .posting(row, term)
-            .and_then(|posting| positions.get(&posting.positions))
+            .and_then(|posting| positions.get(posting.positions))
             .context(InvalidSnapshotSnafu {
                 reason: "missing phrase positions",
             })?;
@@ -79,7 +105,7 @@ pub(super) async fn phrase_count(
     Ok(count)
 }
 
-pub(super) fn sloppy_phrase_count(words: &[(&Vec<u64>, u64)], slop: u64) -> Result<u64> {
+pub(super) fn sloppy_phrase_count(words: &[(&[u64], u64)], slop: u64) -> Result<u64> {
     // Align every term to the phrase start without subtracting below zero.
     let max_offset = words.iter().map(|&(_, offset)| offset).max().unwrap_or(0);
     let mut aligned = Vec::with_capacity(words.len());
@@ -240,7 +266,7 @@ pub(super) fn prefix_phrase_count(
     row: u64,
     plan: &Plan,
     id: usize,
-    positions: &BTreeMap<PositionsKey, Vec<u64>>,
+    positions: &Positions,
     counts: PhraseCounts,
 ) -> Result<PrefixCount> {
     if !possible_prefix_phrase(file, row, plan, id) {
@@ -249,7 +275,7 @@ pub(super) fn prefix_phrase_count(
     let prefix = &plan.prefix_phrases[id];
     let tokens = |term: usize| {
         file.posting(row, term)
-            .and_then(|posting| positions.get(&posting.positions))
+            .and_then(|posting| positions.get(posting.positions))
             .context(InvalidSnapshotSnafu {
                 reason: "missing phrase positions",
             })
@@ -305,17 +331,7 @@ mod tests {
     // `TopDocs`. Each term is (positions in the row, offset in the query).
     #[test]
     fn sloppy_phrase_counts_match_tantivy() {
-        let count = |terms: &[(&[u64], u64)], slop| {
-            let terms = terms
-                .iter()
-                .map(|&(positions, offset)| (positions.to_vec(), offset))
-                .collect::<Vec<_>>();
-            let words = terms
-                .iter()
-                .map(|(positions, offset)| (positions, *offset))
-                .collect::<Vec<_>>();
-            sloppy_phrase_count(&words, slop).ok()
-        };
+        let count = |terms: &[(&[u64], u64)], slop| sloppy_phrase_count(terms, slop).ok();
         // "red red fox fox jumps jumps" for "red fox jumps"
         let doubled: &[(&[u64], u64)] = &[(&[0, 1], 0), (&[2, 3], 1), (&[4, 5], 2)];
         assert_eq!(count(doubled, 1), Some(1));
