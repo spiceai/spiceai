@@ -25,6 +25,7 @@ limitations under the License.
 //! Google's own description of the API, its
 //! [discovery document](https://aiplatform.googleapis.com/$discovery/rest?version=v1).
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use async_openai::error::OpenAIError;
@@ -37,6 +38,7 @@ use llms::google::Google;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use token_provider::StaticTokenProvider;
+use tokio::net::TcpSocket;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -675,7 +677,13 @@ async fn a_refusal_keeps_its_status_and_message() {
 /// endpoint's address.
 #[tokio::test]
 async fn an_unreachable_endpoint_is_a_connection_error() {
-    let model = model_at("http://127.0.0.1:1".to_string());
+    // Bound and never listening, so connections are refused and no other process can take the port.
+    let closed = TcpSocket::new_v4().expect("a socket");
+    closed
+        .bind((Ipv4Addr::LOCALHOST, 0).into())
+        .expect("a free port");
+    let address = closed.local_addr().expect("the socket's address");
+    let model = model_at(format!("http://{address}"));
     match model.chat_request(hi()).await {
         Err(OpenAIError::Reqwest(error)) => {
             assert!(error.is_connect(), "{error}");
