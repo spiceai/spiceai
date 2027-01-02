@@ -68,7 +68,7 @@ limitations under the License.
 //! children before its input, so a scan may run before the producer parent.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -214,7 +214,7 @@ struct CteCandidate {
 
 impl CayenneCteMaterialization {
     fn find_candidate(&self, plan: &LogicalPlan) -> Result<Option<CteCandidate>> {
-        let mut by_name: HashMap<String, Vec<(LogicalPlan, DFSchemaRef)>> = HashMap::new();
+        let mut by_name: Vec<(String, Vec<(LogicalPlan, DFSchemaRef)>)> = Vec::new();
 
         // Walk `IN` / scalar / `EXISTS` subqueries too. `plan.apply` only
         // follows `inputs()`, so `FROM cte WHERE x = (SELECT max(x) FROM cte)`
@@ -228,10 +228,11 @@ impl CayenneCteMaterialization {
                 if should_skip_alias(name) {
                     return Ok(TreeNodeRecursion::Continue);
                 }
-                by_name
-                    .entry(name.to_string())
-                    .or_default()
-                    .push((alias.input.as_ref().clone(), Arc::clone(&alias.schema)));
+                let copy = (alias.input.as_ref().clone(), Arc::clone(&alias.schema));
+                match by_name.iter_mut().find(|(other, _)| other == name) {
+                    Some((_, copies)) => copies.push(copy),
+                    None => by_name.push((name.to_string(), vec![copy])),
+                }
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
@@ -270,18 +271,16 @@ impl CayenneCteMaterialization {
         // inlines a single-reference inner body into the outer producer
         // (TPC-DS Q2 `wscs` inside `wswscs`). Rewriting the largest body
         // first restores that: the next pass sees the inner CTE once.
-        let mut chosen: Option<CteCandidate> = None;
-        for candidate in candidates {
-            let take = match &chosen {
-                None => true,
-                Some(current) if candidate.work_saved > current.work_saved => true,
-                Some(_) => false,
-            };
-            if take {
-                chosen = Some(candidate);
-            }
-        }
-        Ok(chosen)
+        //
+        // `EXISTS` and `IN` need few columns of a CTE. Left for the next pass,
+        // its copies differ after projection pushdown and it stays inlined. So
+        // of two CTEs that save the same work, it goes first, and then the one
+        // that the query reads first (`max_by_key` takes the last of equals).
+        let semi_joined = semi_joined_names(plan)?;
+        Ok(candidates
+            .into_iter()
+            .rev()
+            .max_by_key(|cte| (cte.work_saved, semi_joined.contains(&cte.name))))
     }
 
     fn contains_cayenne(&self, plan: &LogicalPlan) -> Result<bool> {
@@ -360,6 +359,29 @@ fn contains_limit(plan: &LogicalPlan) -> bool {
         other if other.inputs().len() == 1 => contains_limit(other.inputs()[0]),
         _ => false,
     }
+}
+
+/// The names that `EXISTS` and `IN` subqueries of `plan` read from.
+fn semi_joined_names(plan: &LogicalPlan) -> Result<HashSet<String>> {
+    let mut names = HashSet::new();
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                let subquery = match expr {
+                    Expr::Exists(exists) => &exists.subquery.subquery,
+                    Expr::InSubquery(within) => &within.subquery.subquery,
+                    _ => return Ok(TreeNodeRecursion::Continue),
+                };
+                subquery.apply_with_subqueries(|node| {
+                    if let LogicalPlan::SubqueryAlias(alias) = node {
+                        names.insert(alias.alias.table().to_string());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })
+    })?;
+    Ok(names)
 }
 
 fn count_base_table_scans(plan: &LogicalPlan) -> usize {
@@ -1350,6 +1372,73 @@ mod tests {
             Ok(TreeNodeRecursion::Continue)
         });
         count
+    }
+
+    #[tokio::test]
+    async fn cte_in_exists_or_in_is_materialized_first() -> Result<()> {
+        let ctx = session_with_rule();
+        register_i64(&ctx, "a", "i", &[1, 1, 2, 3])?;
+        register_i64(&ctx, "b", "i", &[2, 2, 4])?;
+        for (predicate, rows) in [
+            (
+                "EXISTS (SELECT 1 FROM inner_cte WHERE inner_cte.i = outer_cte.i)",
+                1,
+            ),
+            (
+                "NOT EXISTS (SELECT 1 FROM inner_cte WHERE inner_cte.i = outer_cte.i)",
+                3,
+            ),
+            ("outer_cte.i IN (SELECT i FROM inner_cte)", 1),
+        ] {
+            // The choice does not depend on the order of the names.
+            for (outer, inner) in [("x", "y"), ("y", "x")] {
+                let predicate = predicate
+                    .replace("inner_cte", inner)
+                    .replace("outer_cte", outer);
+                let sql = format!(
+                    "WITH {outer} AS (SELECT i, count(*) AS n FROM a GROUP BY i), \
+                          {inner} AS (SELECT i, count(*) AS n FROM b GROUP BY i) \
+                     SELECT CAST(sum(n) AS BIGINT) AS n, \
+                            (SELECT max(i + n) FROM {outer}) AS o, \
+                            (SELECT max(i + n) FROM {inner}) AS i \
+                     FROM {outer} WHERE {predicate}"
+                );
+                let plan = optimized_plan(&ctx, &sql).await?;
+                assert_eq!(
+                    materialized_cte_names(&plan),
+                    [outer, inner],
+                    "{sql}:\n{plan}"
+                );
+                let batches = collect_sql(&ctx, &sql).await?;
+                for (column, value) in [rows, 4, 5].into_iter().enumerate() {
+                    assert_eq!(i64_col(&batches, column), [Some(value)], "{sql}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_of_equal_ctes_is_materialized() -> Result<()> {
+        let ctx = session_with_rule();
+        register_i64(&ctx, "a", "i", &[1, 1, 2, 3])?;
+        register_i64(&ctx, "b", "i", &[2, 2, 3])?;
+        // Repeated, because a choice in hash order is right half of the time.
+        for (first, second) in [("x", "y"), ("y", "x")].repeat(4) {
+            // One copy of each CTE needs `n` and the other does not, so the
+            // CTE that is left for the next pass stays inlined.
+            let sql = format!(
+                "WITH x AS (SELECT i, count(*) AS n FROM a GROUP BY i), \
+                      y AS (SELECT i, count(*) AS n FROM b GROUP BY i) \
+                 SELECT CAST(sum(f1.n * s1.n) AS BIGINT) AS n \
+                 FROM {first} f1 JOIN {first} f2 ON f1.i = f2.i \
+                 JOIN {second} s1 ON f1.i = s1.i JOIN {second} s2 ON s1.i = s2.i"
+            );
+            let plan = optimized_plan(&ctx, &sql).await?;
+            assert_eq!(materialized_cte_names(&plan), [first], "{sql}:\n{plan}");
+            assert_eq!(i64_col(&collect_sql(&ctx, &sql).await?, 0), [Some(3)]);
+        }
+        Ok(())
     }
 
     #[tokio::test]
