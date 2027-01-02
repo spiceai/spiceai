@@ -122,15 +122,21 @@ impl VortexAccessPlan {
         self.selection.as_ref()
     }
 
-    /// Whether this plan explicitly includes the row positions to scan.
-    pub(super) fn names_rows(&self) -> bool {
+    /// How many row positions this plan explicitly includes, or `None` when it names none.
+    pub(super) fn named_rows(&self) -> Option<u64> {
         match self.selection() {
-            Some(Selection::IncludeByIndex(_) | Selection::IncludeRoaring(_)) => true,
+            Some(Selection::IncludeByIndex(rows)) => Some(rows.len() as u64),
+            Some(Selection::IncludeRoaring(rows)) => Some(rows.len()),
             None
             | Some(Selection::All | Selection::ExcludeByIndex(_) | Selection::ExcludeRoaring(_)) => {
-                false
+                None
             }
         }
+    }
+
+    /// Whether this plan explicitly includes the row positions to scan.
+    pub(super) fn names_rows(&self) -> bool {
+        self.named_rows().is_some()
     }
 
     /// The conjuncts this plan's selection already decides.
