@@ -352,7 +352,8 @@ class PinnedToolsTest(unittest.TestCase):
         target = "x86_64-unknown-linux-musl.tar.gz"
         archive = tar_gz_of({"sccache-v1/sccache": (recorder(self.log, "pinned-sccache"), 0o755)})
         other = tar_gz_of({"sccache-v1/sccache": (recorder(self.log, "other-sccache"), 0o755)})
-        for label, served in (("no answer", None), ("another file", other)):
+        for label, served, env in (("no answer", None, {}), ("another file", other, {}),
+                                   ("too large", archive, {"CI_FETCH_MAX_BYTES": "32"})):
             with self.subTest(label):
                 self.serve("sccache", archive, target)
                 for name in ("github_env", "github_output", "github_path"):
@@ -361,9 +362,9 @@ class PinnedToolsTest(unittest.TestCase):
                     del self.server.files[f"/sccache/{target}"]
                 else:
                     self.server.files[f"/sccache/{target}"] = served
-                r = self.run_step("setup-sccache", "Install sccache (Linux)")
+                r = self.run_step("setup-sccache", "Install sccache (Linux)", env)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertIn("::warning::", r.stdout)
+                self.assertIn("::warning::The pinned sccache could not be downloaded", r.stdout)
                 self.assertEqual((self.tmp / "github_env").read_text().splitlines(), ["RUSTC_WRAPPER=", "SCCACHE_SETUP=false"])
                 self.assertEqual((self.tmp / "github_output").read_text().splitlines(), ["installed=false"])
                 self.assertEqual((self.path_dirs(), self.calls()), ([], []))

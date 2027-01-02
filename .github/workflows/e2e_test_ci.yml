@@ -296,7 +296,7 @@ jobs:
         with:
           endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
           # The queue job's bound.
-          duration-seconds: '12000'
+          duration-seconds: '15600'
           session-policy: compiler-cache
           export-env: 'false'
 
@@ -324,16 +324,14 @@ jobs:
         # A legitimate contended build therefore needs ~100 minutes, and firing at 90 costs
         # the queue more than waiting does: it discards a nearly finished compile, dequeues
         # the PR, and makes the queue re-run the whole batch chain, adding load to the pool
-        # that caused the slowdown in the first place. 150 keeps roughly the margin over
-        # worst-observed that the macOS build below uses, and stays clear of the job's 200
-        # so that a wedge here is cut by *this step* — which attributes the failure to the
-        # compile — rather than by the job bound, which GitHub renders as the whole job
-        # being cancelled.
-        #
-        # A push or a dispatch gets 210: it compiles everything, which has taken 130-160
-        # minutes on a contended pool, and no merge group waits behind it. Merge groups
-        # keep 150, for the dequeue cost described above.
-        timeout-minutes: ${{ github.event_name != 'merge_group' && 210 || 150 }}
+        # that caused the slowdown in the first place. A build with no cache compiles
+        # everything, which has taken 130-160 minutes on a contended pool: every push and
+        # dispatch does, and a merge group does when the compiler cache holds nothing for
+        # its toolchain or does not answer. 210 leaves that room, and stays clear of the
+        # job's 260 so that a wedge here is cut by *this step* — which attributes the
+        # failure to the compile — rather than by the job bound, which GitHub renders as
+        # the whole job being cancelled.
+        timeout-minutes: 210
         id: build
         uses: $/.github/actions/build-spiced
         with:
@@ -412,7 +410,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 200
+    timeout-minutes: 260
     outputs:
       spiced: ${{ steps.publish.outputs.spiced }}
     env: *linux_build_env
@@ -474,7 +472,7 @@ jobs:
       # `HOME` points at a directory of this job's own, as in `build_linux`.
       - name: Build the spice CLI with make install-cli
         id: build
-        timeout-minutes: ${{ github.event_name != 'merge_group' && 210 || 150 }}
+        timeout-minutes: 210
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           CARGO_INCREMENTAL: 0
@@ -522,7 +520,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 200
+    timeout-minutes: 260
     outputs:
       spice: ${{ steps.publish.outputs.spice }}
     steps: *build_linux_cli

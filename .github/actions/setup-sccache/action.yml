@@ -226,7 +226,7 @@ runs:
         bash "$GITHUB_ACTION_PATH/../../scripts/fetch_pinned.sh" sccache "$dir/sccache.tar.gz" "$target" || fetched=$?
         case "$fetched" in
           0) ;;
-          1) without_cache "The pinned sccache could not be downloaded" ;;
+          1 | 4) without_cache "The pinned sccache could not be downloaded" ;;
           *) exit "$fetched" ;;
         esac
         mkdir "$dir/bin"

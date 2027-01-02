@@ -3148,7 +3148,7 @@ cp "$EXPECTED_KEY" "$4"
             self.assertEqual(exchange["if"], "github.event_name == 'merge_group' && vars.TEST_MINIO_ENDPOINT != ''")
             self.assertIs(exchange["continue-on-error"], True)
             self.assertEqual(exchange["with"], {
-                "endpoint": "${{ vars.TEST_MINIO_ENDPOINT }}", "duration-seconds": "12000",
+                "endpoint": "${{ vars.TEST_MINIO_ENDPOINT }}", "duration-seconds": "15600",
                 "session-policy": "compiler-cache", "export-env": "false",
             })
             self.assertGreaterEqual(int(exchange["with"]["duration-seconds"]), queue["timeout-minutes"] * 60)
