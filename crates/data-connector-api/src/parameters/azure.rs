@@ -20,6 +20,7 @@ use tonic::async_trait;
 use runtime_parameters::ParamLookup;
 
 use super::{ConnectorParams, Validator};
+use crate::ConnectorComponent;
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -35,7 +36,7 @@ pub enum Error {
     InsecureEndpointWithoutAllowHTTP { endpoint: String },
 
     #[snafu(display(
-        "The 'abfs_account' parameter is required for Azure Blob Storage. Specify the storage account name with the 'abfs_account' parameter. For details, visit: https://spiceai.org/docs/components/data-connectors/abfs#params"
+        "The 'abfs_account' parameter is required for Azure Blob Storage. Specify the storage account name with the 'abfs_account' parameter, or in `from` as 'abfs://<container>@<account>.dfs.core.windows.net/<path>'. For details, visit: https://spiceai.org/docs/components/data-connectors/abfs#params"
     ))]
     MissingAccount,
 
@@ -89,6 +90,23 @@ impl Validator for AzureEndpointValidator {
     }
 }
 
+/// Whether the dataset's `from` is `abfs[s]://<container>@<account>.<service host>/<path>`.
+/// `object_store` reads the account from it, and refuses a host that is not Azure's.
+fn from_names_account(component: &ConnectorComponent) -> bool {
+    let ConnectorComponent::Dataset(dataset) = component else {
+        return false;
+    };
+    names_account(&dataset.from)
+}
+
+/// Whether `url` is `abfs[s]://<container>@<account>.<service host>/<path>`.
+#[must_use]
+pub fn names_account(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        !url.username().is_empty() && url.host_str().is_some_and(|host| !host.starts_with('.'))
+    })
+}
+
 /// Validates required Azure account parameter.
 pub struct AzureAccountValidator;
 
@@ -105,7 +123,10 @@ impl Validator for AzureAccountValidator {
             .ok()
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
-        if !use_emulator && matches!(params.parameters.get("account"), ParamLookup::Absent(_)) {
+        if !use_emulator
+            && matches!(params.parameters.get("account"), ParamLookup::Absent(_))
+            && !from_names_account(&params.component)
+        {
             return Err(Error::MissingAccount);
         }
         Ok(())
@@ -234,7 +255,6 @@ impl Validator for AzureSasTokenNormalizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ConnectorComponent;
     use datafusion::common::TableReference;
     use datafusion_table_providers::util::secrets::to_secret_map;
     use runtime_component::dataset::DatasetSpec;
@@ -374,6 +394,22 @@ mod tests {
         let validator = AzureAccountValidator;
         let result = validator.validate(&mut params).await;
         assert!(matches!(result, Err(Error::MissingAccount)));
+    }
+
+    #[tokio::test]
+    async fn account_validator_accepts_an_account_named_in_from() {
+        for (from, accepted) in [
+            ("abfs://container@account.dfs.core.windows.net/path/", true),
+            ("abfss://container@account.dfs.core.windows.net/path/", true),
+            ("abfs://container/path/", false),
+            ("abfs://container@.dfs.core.windows.net/path/", false),
+        ] {
+            let mut params = create_test_params(HashMap::new());
+            params.component =
+                ConnectorComponent::from(&DatasetSpec::new(from, TableReference::bare("orders")));
+            let result = AzureAccountValidator.validate(&mut params).await;
+            assert_eq!(result.is_ok(), accepted, "{from}: {result:?}");
+        }
     }
 
     #[tokio::test]

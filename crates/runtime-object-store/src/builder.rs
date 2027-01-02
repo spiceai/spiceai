@@ -39,9 +39,9 @@ use bytes::Bytes;
 use datafusion::error::DataFusionError;
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use object_store::{
-    ClientOptions, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    RetryConfig,
+    ClientConfigKey, ClientOptions, CopyOptions, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, RetryConfig,
     azure::{AzureConfigKey, MicrosoftAzureBuilder},
     gcp::{GoogleCloudStorageBuilder, GoogleConfigKey},
     path::Path,
@@ -151,6 +151,16 @@ pub fn build_azure_object_store<S: ::std::hash::BuildHasher>(
             ))
         })?;
         builder = builder.with_allow_http(as_bool);
+    }
+    if let Some(timeout) = params.get("client_timeout") {
+        let timeout = fundu::parse_duration(timeout).map_err(|_| {
+            DataFusionError::Configuration(format!("Unable to parse timeout: {timeout}"))
+        })?;
+        // One key, not `with_client_options`, which would drop the proxy and `allow_http` settings.
+        builder = builder.with_config(
+            AzureConfigKey::Client(ClientConfigKey::Timeout),
+            format!("{}ns", timeout.as_nanos()),
+        );
     }
     if let Some(authority_host) = params.get("authority_host") {
         builder = builder.with_authority_host(authority_host);
@@ -732,6 +742,63 @@ mod tests {
         );
         let seen = seen.lock().expect("the request log is not poisoned");
         assert_eq!(seen.as_slice(), ["sv=2019-12-12&sp=r&sig=sas-signature"]);
+    }
+
+    #[tokio::test]
+    async fn azure_builder_applies_client_timeout() {
+        use object_store::ObjectStoreExt;
+
+        // Accepts connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the server binds a loopback port");
+        let address = listener.local_addr().expect("the server has an address");
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                open.push(stream);
+            }
+        });
+        let url = Url::parse("abfss://container@account.dfs.core.windows.net/").expect("valid url");
+        let mut params = sas_params(format!("http://{address}/account"));
+        params.insert("client_timeout".to_string(), "200ms".to_string());
+
+        let store = build_azure_object_store(&url, &params, handle())
+            .expect("azure object store should build with a client timeout");
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            store.head(&Path::from("items.csv")),
+        )
+        .await
+        .expect("the request ends before object_store's own 30 second limit")
+        .expect_err("the server never answers");
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+        let mut kind = None;
+        while let Some(current) = source {
+            if let Some(http) = current.downcast_ref::<object_store::client::HttpError>() {
+                kind = Some(http.kind());
+            }
+            source = current.source();
+        }
+        assert_eq!(
+            kind,
+            Some(object_store::client::HttpErrorKind::Timeout),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn azure_builder_rejects_an_unreadable_client_timeout() {
+        let url = Url::parse("abfss://container@account.dfs.core.windows.net/").expect("valid url");
+        let mut params = sas_params("http://127.0.0.1:1/account".to_string());
+        params.insert("client_timeout".to_string(), "soon".to_string());
+
+        let error = build_azure_object_store(&url, &params, handle())
+            .expect_err("'soon' is not a duration");
+        assert!(
+            matches!(&error, DataFusionError::Configuration(message) if message == "Unable to parse timeout: soon"),
+            "unexpected error: {error}"
+        );
     }
 
     #[tokio::test]

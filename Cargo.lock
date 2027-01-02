@@ -4480,10 +4480,12 @@ version = "2.5.0-unstable"
 dependencies = [
  "app",
  "data-connector-api",
+ "datafusion",
  "linkme",
  "object_store",
  "runtime",
  "runtime-component",
+ "runtime-object-store",
  "runtime-parameters",
  "runtime-secrets",
  "secrecy",

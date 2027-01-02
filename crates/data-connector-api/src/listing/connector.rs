@@ -1950,6 +1950,23 @@ pub trait ListingTableConnector: DataConnector {
         }
     }
 
+    /// Turn a failure to list the dataset's files into the error the user sees. It must stay
+    /// retriable: a listing can fail while the store is down or a new role takes effect.
+    fn handle_listing_error(
+        &self,
+        dataset: &DatasetSpec,
+        error: DataFusionError,
+    ) -> DataConnectorError
+    where
+        Self: Display,
+    {
+        crate::DataConnectorError::UnableToConnectInternal {
+            dataconnector: format!("{self}"),
+            connector_component: ConnectorComponent::from(dataset),
+            source: error.into(),
+        }
+    }
+
     /// Build an [`ObjectStoreTextTable`]. `extension` is the listing suffix
     /// (`file_extension` or the path suffix). `parser_key` is the document
     /// parser registry key — typically the lowercased `file_format` — and is
@@ -2080,11 +2097,14 @@ pub trait ListingTableConnector: DataConnector {
                 get_last_modified(
                     format!("{self}"),
                     dataset,
-                    extension,
-                    &displayed_extension,
+                    FileExtension {
+                        matched: extension,
+                        displayed: &displayed_extension,
+                    },
                     &sensitive_table_path,
                     &ctx,
                     &object_store,
+                    |error| self.handle_listing_error(dataset, error),
                 )
                 .await?;
                 (sensitive_table_path.clone(), None)
@@ -2100,11 +2120,14 @@ pub trait ListingTableConnector: DataConnector {
                 let schema_infer_meta = verify_schema_source_path(
                     format!("{self}"),
                     dataset,
-                    extension,
-                    &displayed_extension,
+                    FileExtension {
+                        matched: extension,
+                        displayed: &displayed_extension,
+                    },
                     &schema_infer_url,
                     &ctx,
                     &object_store,
+                    |error| self.handle_listing_error(dataset, error),
                 )
                 .await?;
                 (schema_infer_url, schema_infer_meta)
@@ -2114,11 +2137,14 @@ pub trait ListingTableConnector: DataConnector {
                 let last_modified_or_added = get_last_modified(
                     format!("{self}"),
                     dataset,
-                    extension,
-                    &displayed_extension,
+                    FileExtension {
+                        matched: extension,
+                        displayed: &displayed_extension,
+                    },
                     &sensitive_table_path,
                     &ctx,
                     &object_store,
+                    |error| self.handle_listing_error(dataset, error),
                 )
                 .await?;
 
@@ -2505,6 +2531,59 @@ fn object_store_http_error_kind(
         next = err.source();
     }
     None
+}
+
+/// What went wrong with an object-store request, read from the error `object_store` returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectStoreFailure {
+    TimedOut,
+    /// No answer: the connection was refused, dropped, or the host did not resolve.
+    Unreachable,
+    /// 408, 429 or 5xx: the store answered that it cannot serve the request now.
+    Unavailable,
+    /// 401 or 403.
+    Refused,
+    /// 404.
+    NotFound,
+    Other,
+}
+
+/// Classifies an `object_store` error, or its source.
+///
+/// The HTTP status is read from the error's text: `object_store` keeps the type that holds it
+/// private, and puts a failed listing and a failed token request in [`object_store::Error::Generic`].
+#[must_use]
+pub fn object_store_failure(source: &(dyn std::error::Error + 'static)) -> ObjectStoreFailure {
+    match object_store_http_error_kind(source) {
+        Some(HttpErrorKind::Timeout) => return ObjectStoreFailure::TimedOut,
+        Some(HttpErrorKind::Connect | HttpErrorKind::Request | HttpErrorKind::Interrupted) => {
+            return ObjectStoreFailure::Unreachable;
+        }
+        _ => {}
+    }
+
+    let text = source.to_string();
+    let status = text
+        .split_once("Server returned non-2xx status code: ")
+        .and_then(|(_, rest)| rest.get(..3))
+        .and_then(|code| code.parse::<u16>().ok());
+    match status {
+        Some(401 | 403) => ObjectStoreFailure::Refused,
+        Some(404) => ObjectStoreFailure::NotFound,
+        Some(408 | 429 | 500..=599) => ObjectStoreFailure::Unavailable,
+        _ => ObjectStoreFailure::Other,
+    }
+}
+
+/// Whether wrong credentials can explain `failure`. When they cannot, a connector must not return
+/// a configuration error: that is permanent, so a short outage would keep the dataset from ever
+/// loading.
+#[must_use]
+pub fn credentials_can_explain(failure: ObjectStoreFailure) -> bool {
+    matches!(
+        failure,
+        ObjectStoreFailure::Refused | ObjectStoreFailure::Other
+    )
 }
 
 /// The message for an object-store request that timed out, or `None` when `source` is not a
@@ -2953,6 +3032,13 @@ fn unknown_file_format_fallback_warning(
     )
 }
 
+/// The file extension a dataset lists by, and the text errors show for it.
+#[derive(Clone, Copy)]
+struct FileExtension<'a> {
+    matched: &'a str,
+    displayed: &'a str,
+}
+
 // 1024³
 const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 
@@ -2966,11 +3052,14 @@ const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 async fn get_last_modified(
     dataconnector: String,
     dataset: &DatasetSpec,
-    extension: &str,
-    displayed_extension: &str,
+    FileExtension {
+        matched: extension,
+        displayed: displayed_extension,
+    }: FileExtension<'_>,
     table_path: &SensitiveListingTableUrl,
     ctx: &SessionContext,
     object_store: &Arc<dyn ObjectStore>,
+    listing_error: impl Fn(DataFusionError) -> DataConnectorError,
 ) -> DataConnectorResult<ObjectMeta> {
     let display_path = table_path.sanitized_url();
     tracing::debug!("Detecting the most recently modified object for the path: {display_path}");
@@ -2980,11 +3069,7 @@ async fn get_last_modified(
         .expose_sensitive_url()
         .list_all_files(&state, object_store, "")
         .await
-        .map_err(|err| DataConnectorError::UnableToConnectInternal {
-            dataconnector: dataconnector.clone(),
-            connector_component: ConnectorComponent::from(dataset),
-            source: err.into(),
-        })?;
+        .map_err(&listing_error)?;
 
     let mut last_modified_file: Option<ObjectMeta> = None;
     let mut found_extensions = HashSet::new();
@@ -2992,16 +3077,7 @@ async fn get_last_modified(
     let mut file_count = 0;
     let mut total_size = 0;
 
-    while let Some(file) =
-        file_stream
-            .try_next()
-            .await
-            .map_err(|err| DataConnectorError::UnableToConnectInternal {
-                dataconnector: dataconnector.clone(),
-                connector_component: ConnectorComponent::from(dataset),
-                source: err.into(),
-            })?
-    {
+    while let Some(file) = file_stream.try_next().await.map_err(&listing_error)? {
         file_count += 1;
         total_size += file.size;
 
@@ -3068,11 +3144,14 @@ async fn get_last_modified(
 async fn verify_schema_source_path(
     dataconnector: String,
     dataset: &DatasetSpec,
-    extension: &str,
-    displayed_extension: &str,
+    FileExtension {
+        matched: extension,
+        displayed: displayed_extension,
+    }: FileExtension<'_>,
     schema_source_path: &SensitiveListingTableUrl,
     ctx: &SessionContext,
     object_store: &Arc<dyn ObjectStore>,
+    listing_error: impl Fn(DataFusionError) -> DataConnectorError,
 ) -> DataConnectorResult<Option<ObjectMeta>> {
     let display_path = schema_source_path.sanitized_url();
     tracing::debug!(
@@ -3087,24 +3166,11 @@ async fn verify_schema_source_path(
         .expose_sensitive_url()
         .list_all_files(&state, object_store, "")
         .await
-        .map_err(|err| DataConnectorError::UnableToConnectInternal {
-            dataconnector: dataconnector.clone(),
-            connector_component: ConnectorComponent::from(dataset),
-            source: err.into(),
-        })?;
+        .map_err(&listing_error)?;
 
     let mut scanned_files = 0;
 
-    while let Some(file) =
-        file_stream
-            .try_next()
-            .await
-            .map_err(|err| DataConnectorError::UnableToConnectInternal {
-                dataconnector: dataconnector.clone(),
-                connector_component: ConnectorComponent::from(dataset),
-                source: err.into(),
-            })?
-    {
+    while let Some(file) = file_stream.try_next().await.map_err(&listing_error)? {
         if listed_object_is_data_file(&file, extension) {
             return Ok(Some(file));
         }
@@ -3746,6 +3812,107 @@ mod tests {
             connector,
             DatasetSpec::new(path, TableReference::bare("test")),
         )
+    }
+
+    fn test_listing_error(error: DataFusionError) -> DataConnectorError {
+        DataConnectorError::UnableToConnectInternal {
+            dataconnector: "test".to_string(),
+            connector_component: ConnectorComponent::from(&DatasetSpec::new(
+                "test://listing",
+                TableReference::bare("listing"),
+            )),
+            source: error.into(),
+        }
+    }
+
+    /// Answers every request with `status` on a loopback port, or never when `status` is `None`.
+    async fn status_server(status: Option<u16>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the server binds a loopback port");
+        let address = listener.local_addr().expect("the server has an address");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0; 8192];
+                    let _ = stream.read(&mut request).await;
+                    let Some(status) = status else {
+                        std::future::pending::<()>().await;
+                        return;
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} Status\r\nContent-Length: 6\r\nConnection: close\r\n\r\nanswer"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{address}/account")
+    }
+
+    /// The errors come from `object_store` itself, so a change to its wording fails here.
+    #[tokio::test]
+    async fn object_store_failure_reads_the_errors_object_store_returns() {
+        use object_store::{
+            ClientOptions, ObjectStoreExt, RetryConfig, azure::MicrosoftAzureBuilder,
+        };
+
+        let refused_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds a port");
+            let address = listener.local_addr().expect("has an address");
+            format!("http://{address}/account")
+        };
+        for (endpoint, expected) in [
+            (status_server(None).await, ObjectStoreFailure::TimedOut),
+            (refused_port, ObjectStoreFailure::Unreachable),
+            (status_server(Some(400)).await, ObjectStoreFailure::Other),
+            (status_server(Some(401)).await, ObjectStoreFailure::Refused),
+            (status_server(Some(403)).await, ObjectStoreFailure::Refused),
+            (status_server(Some(404)).await, ObjectStoreFailure::NotFound),
+            (
+                status_server(Some(429)).await,
+                ObjectStoreFailure::Unavailable,
+            ),
+            (
+                status_server(Some(500)).await,
+                ObjectStoreFailure::Unavailable,
+            ),
+            (
+                status_server(Some(503)).await,
+                ObjectStoreFailure::Unavailable,
+            ),
+        ] {
+            let store = MicrosoftAzureBuilder::new()
+                .with_account("account")
+                .with_container_name("container")
+                .with_endpoint(endpoint)
+                .with_skip_signature(true)
+                .with_client_options(
+                    ClientOptions::new()
+                        .with_allow_http(true)
+                        .with_timeout(std::time::Duration::from_secs(2)),
+                )
+                .with_retry(RetryConfig {
+                    max_retries: 0,
+                    ..Default::default()
+                })
+                .build()
+                .expect("the store builds");
+            let listing = store
+                .list(None)
+                .try_next()
+                .await
+                .expect_err("the listing fails");
+            let read = store
+                .get(&Path::from("a.csv"))
+                .await
+                .expect_err("the read fails");
+            for error in [listing, read] {
+                assert_eq!(object_store_failure(&error), expected, "{error}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -6226,11 +6393,14 @@ mod tests {
         let last_modified = get_last_modified(
             "TestConnector".to_string(),
             &dataset,
-            ".orc",
-            ".orc",
+            FileExtension {
+                matched: ".orc",
+                displayed: ".orc",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &store,
+            test_listing_error,
         )
         .await
         .expect("newest matching ORC object");
@@ -6860,11 +7030,14 @@ mod tests {
         let last_modified = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await
         .expect("to get last modified");
@@ -8538,11 +8711,14 @@ mod tests {
         let last_modified = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            "*.orc",
-            "*.orc",
+            FileExtension {
+                matched: "*.orc",
+                displayed: "*.orc",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await
         .expect("to select the extensionless Hive object");
@@ -8566,11 +8742,14 @@ mod tests {
         let err = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            "*.orc",
-            "*.orc",
+            FileExtension {
+                matched: "*.orc",
+                displayed: "*.orc",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await
         .expect_err("markers alone are not a readable listing");
@@ -8611,11 +8790,14 @@ mod tests {
         let err = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await
         .expect_err("no object matches .parquet");
@@ -8662,11 +8844,14 @@ mod tests {
         let last_modified = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            ".csv.gz",
-            ".csv.gz",
+            FileExtension {
+                matched: ".csv.gz",
+                displayed: ".csv.gz",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await
         .expect("to get last modified");
@@ -9684,11 +9869,14 @@ mod tests {
         let result = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            ".csv",
-            ".csv",
+            FileExtension {
+                matched: ".csv",
+                displayed: ".csv",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await;
 
@@ -9731,11 +9919,14 @@ mod tests {
         let result = get_last_modified(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await;
 
@@ -9768,11 +9959,14 @@ mod tests {
         let result = verify_schema_source_path(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await;
 
@@ -9796,11 +9990,14 @@ mod tests {
         let result = verify_schema_source_path(
             "TestListingConnector".to_string(),
             &dataset,
-            ".csv.gz",
-            ".csv.gz",
+            FileExtension {
+                matched: ".csv.gz",
+                displayed: ".csv.gz",
+            },
             &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await;
 
@@ -9824,11 +10021,14 @@ mod tests {
         let result = verify_schema_source_path(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await;
 
@@ -9879,11 +10079,14 @@ mod tests {
         let err = verify_schema_source_path(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &schema_source_path,
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await
         .expect_err("no matching files must fail");
@@ -9962,11 +10165,14 @@ mod tests {
         let result = verify_schema_source_path(
             "TestListingConnector".to_string(),
             &dataset,
-            ".parquet",
-            ".parquet",
+            FileExtension {
+                matched: ".parquet",
+                displayed: ".parquet",
+            },
             &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
+            test_listing_error,
         )
         .await;
 

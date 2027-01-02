@@ -10,9 +10,11 @@ description = "Azure Blob Filesystem (ABFS) data connector for Spice.ai runtime"
 [dependencies]
 app = { path = "../../app" }
 data-connector-api = { path = "../../data-connector-api" }
+datafusion.workspace = true
 linkme.workspace = true
 object_store = { workspace = true }
 runtime-component = { path = "../../runtime-component" }
+runtime-object-store = { path = "../../runtime-object-store" }
 runtime-parameters = { path = "../../runtime-parameters" }
 secrecy.workspace = true
 snafu.workspace = true

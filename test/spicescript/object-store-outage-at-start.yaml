@@ -1,0 +1,158 @@
+name: object-store-outage-at-start
+duration: 11s
+description: >
+  A dataset on Azure Blob Storage or Google Cloud Storage whose store answers
+  503 while Spice reads the schema keeps retrying and loads once the store
+  recovers, whichever credentials it sets, and its status names the outage
+  instead of the credentials. `client_timeout` ends an Azure request that takes
+  longer: the status names the setting and its value, and the dataset loads
+  once the store is fast again. A `client_timeout` that is not a duration is
+  refused. A dataset whose `from` names the storage account needs no
+  `abfs_account`. The store is a mock that answers as the Azure and Google APIs do.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-store-outage-at-start
+  datasets:
+    - from: abfs://busy/data/
+      name: azure_key
+      params: &azure
+        file_format: csv
+        abfs_account: account
+        abfs_endpoint: '${sources.api.url}'
+        allow_http: 'true'
+        abfs_max_retries: '0'
+        abfs_access_key: ZHVtbXlrZXk=
+    - from: abfs://busy/data/
+      name: azure_sas
+      params: &azure_sas
+        file_format: csv
+        abfs_account: account
+        abfs_endpoint: '${sources.api.url}'
+        allow_http: 'true'
+        abfs_max_retries: '0'
+        abfs_sas_string: sv=2021-08-06&sr=c&sp=rl&se=2099-01-01T00%3A00%3A00Z&sig=c2ln
+    # The account comes from `from`.
+    - from: abfs://busy@account.dfs.core.windows.net/data/
+      name: azure_account_in_from
+      params:
+        file_format: csv
+        abfs_endpoint: '${sources.api.url}'
+        allow_http: 'true'
+        abfs_max_retries: '0'
+        abfs_access_key: ZHVtbXlrZXk=
+    - from: gs://busy/data/
+      name: gcs_service_account
+      params:
+        file_format: csv
+        allow_http: 'true'
+        gcs_max_retries: '0'
+        gcs_service_account_key: '{"type":"service_account","gcs_base_url":"${sources.api.url}","disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}'
+    - from: abfs://slow/data/
+      name: azure_slow
+      params: { <<: *azure_sas, client_timeout: 1s }
+    - from: abfs://slow/data/
+      name: azure_patient
+      params: { <<: *azure_sas, client_timeout: 25s }
+    - from: abfs://busy/data/
+      name: azure_bad_timeout
+      params: { <<: *azure_sas, client_timeout: soon }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /busy
+          headers: { content-type: application/xml }
+          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>data/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>22</Content-Length><Content-Type>text/csv</Content-Type><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
+        # Google's listing asks for `list-type=2`; Azure's does not.
+        - |
+          path: /busy
+          query: list-type=2&prefix=data%2F
+          headers: { content-type: application/xml }
+          body: '<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>data/a.csv</Key><LastModified>2026-12-01T00:00:00.000Z</LastModified><ETag>"1"</ETag><Size>22</Size></Contents></ListBucketResult>'
+        - |
+          path: /busy/data/a.csv
+          status: 503
+        - |
+          path: /busy/data%2Fa%2Ecsv
+          status: 503
+        - |
+          path: /slow
+          delay-ms: 4000
+          headers: { content-type: application/xml }
+          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>data/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>22</Content-Length><Content-Type>text/csv</Content-Type><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
+        - |
+          path: /slow/data/a.csv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"0x1"', x-ms-blob-type: BlockBlob }
+          body: "id,name\n1,alice\n2,bob\n"
+        - |
+          path: /slow/data/a.csv
+          headers-match: { range: bytes=0-21 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"0x1"', x-ms-blob-type: BlockBlob, content-range: bytes 0-21/22 }
+          body: "id,name\n1,alice\n2,bob\n"
+  - start: { ready: false }
+
+  - assert-status: { dataset: azure_key, status: Error, message-contains: 'Azure Blob Storage cannot serve the request at the moment.' }
+    eventually: 30s
+  - assert-status: { dataset: azure_sas, status: Error, message-contains: 'Azure Blob Storage cannot serve the request at the moment.' }
+    eventually: 30s
+  - assert-status: { dataset: gcs_service_account, status: Error, message-contains: '503 Service Unavailable' }
+    eventually: 30s
+  - assert-log: { lacks: ['authentication failed'] }
+  - assert-status: { dataset: azure_bad_timeout, status: Error, message-contains: 'Unable to parse timeout: soon' }
+    eventually: 30s
+
+  # Every reply for `slow` takes 4 s: longer than 1 s, shorter than 25 s.
+  - assert-status: { dataset: azure_slow, status: Error, message-contains: 'Azure request timed out (client_timeout: 1s)' }
+    eventually: 30s
+  - query: SELECT id, name FROM azure_patient ORDER BY id
+    expect: { rows: &rows [['1', alice], ['2', bob]] }
+    eventually: 60s
+
+  - source-exec:
+      api:
+        - |
+          path: /busy/data/a.csv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"0x1"', x-ms-blob-type: BlockBlob }
+          body: "id,name\n1,alice\n2,bob\n"
+        - |
+          path: /busy/data/a.csv
+          headers-match: { range: bytes=0-21 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"0x1"', x-ms-blob-type: BlockBlob, content-range: bytes 0-21/22 }
+          body: "id,name\n1,alice\n2,bob\n"
+        - |
+          path: /busy/data%2Fa%2Ecsv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"0x1"', x-ms-blob-type: BlockBlob }
+          body: "id,name\n1,alice\n2,bob\n"
+        - |
+          path: /busy/data%2Fa%2Ecsv
+          headers-match: { range: bytes=0-21 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"0x1"', x-ms-blob-type: BlockBlob, content-range: bytes 0-21/22 }
+          body: "id,name\n1,alice\n2,bob\n"
+        - |
+          path: /slow
+          headers: { content-type: application/xml }
+          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>data/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>22</Content-Length><Content-Type>text/csv</Content-Type><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
+  - query: SELECT id, name FROM azure_key ORDER BY id
+    expect: { rows: *rows }
+    eventually: 90s
+  - query: SELECT id, name FROM azure_account_in_from ORDER BY id
+    expect: { rows: *rows }
+    eventually: 90s
+  - query: SELECT id, name FROM azure_sas ORDER BY id
+    expect: { rows: *rows }
+    eventually: 90s
+  - query: SELECT id, name FROM gcs_service_account ORDER BY id
+    expect: { rows: *rows }
+    eventually: 90s
+  - query: SELECT id, name FROM azure_slow ORDER BY id
+    expect: { rows: *rows }
+    eventually: 90s

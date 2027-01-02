@@ -17,34 +17,43 @@ limitations under the License.
 use app::App;
 use data_connector_api::ConnectorContext;
 use data_connector_api::listing::{
-    LISTING_TABLE_PARAMETERS, ListingTableConnector, ObjectVersionType, build_fragments,
-    object_store_timeout_message,
+    LISTING_TABLE_PARAMETERS, ListingTableConnector, ObjectStoreFailure, ObjectVersionType,
+    build_fragments, object_store_failure, object_store_timeout_message,
 };
 use data_connector_api::parameters::{
     Validator,
     azure::{
         AzureAccountValidator, AzureAuthValidator, AzureEndpointValidator, AzureSasTokenNormalizer,
+        names_account,
     },
 };
 use data_connector_api::{
     ConnectorComponent, ConnectorParams, DataConnector, DataConnectorError, DataConnectorFactory,
     DataConnectorResult,
 };
+use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::error::DataFusionError;
 use runtime_component::dataset::DatasetSpec;
+use runtime_object_store::build_azure_object_store;
 use runtime_parameters::{ParameterSpec, Parameters};
 use snafu::prelude::*;
 use std::any::Any;
 use std::clone::Clone;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::string::String;
 use std::sync::{Arc, LazyLock};
 use tokio::runtime::Handle;
-use url::Url;
+use url::{Url, form_urlencoded};
 
 static PREFIX: &str = "abfs";
 
 const ABFS_DOCS: &str = "https://spiceai.org/docs/components/data-connectors/abfs";
+
+const TOKEN_NOT_ISSUED: &str = "The token endpoint did not issue a token.";
+
+const MSI_ENDPOINT_ADVICE: &str = "Verify that `abfs_msi_endpoint` is the URL of a managed identity endpoint and that it is available.";
 
 static VALIDATORS: LazyLock<
     Vec<
@@ -94,6 +103,162 @@ pub enum Error {
     SasAuthenticationFailed {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+}
+
+impl AzureBlobFS {
+    fn is_set(&self, parameter: &str) -> bool {
+        self.params.get(parameter).expose().ok().is_some()
+    }
+
+    fn is_true(&self, parameter: &str) -> bool {
+        self.params
+            .get(parameter)
+            .expose()
+            .ok()
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    }
+
+    /// What to check when Azure refuses a request, by the credentials the dataset sets.
+    fn refused_advice(&self) -> &'static str {
+        if self.is_true("skip_signature") {
+            "The dataset sets `abfs_skip_signature`, so the request carried no credentials. Verify that the container allows public access, or configure credentials."
+        } else if self.is_set("access_key") {
+            "Verify that `abfs_access_key` is a current key of the storage account."
+        } else if self.is_set("sas_string") {
+            "Verify that `abfs_sas_string` has not expired and grants the read and list permissions."
+        } else if self.is_set("bearer_token") {
+            "Verify that `abfs_bearer_token` has not expired and that its user has the 'Storage Blob Data Reader' role."
+        } else if self.is_set("client_id") {
+            "Verify `abfs_client_id`, `abfs_client_secret` and `abfs_tenant_id`, and that the application has the 'Storage Blob Data Reader' role."
+        } else if self.is_true("use_cli")
+            || self.is_set("msi_endpoint")
+            || self.is_set("federated_token_file")
+        {
+            "Verify that the identity has the 'Storage Blob Data Reader' role on the storage account."
+        } else {
+            "The dataset sets no credentials, so Spice used those of its environment. Verify that they have the 'Storage Blob Data Reader' role, or configure credentials."
+        }
+    }
+
+    /// The message for a failure whose cause is known, or `None`.
+    fn failure_message(&self, source: &(dyn std::error::Error + 'static)) -> Option<String> {
+        // `object_store` asks for a token before it sends the request that needs one.
+        let for_token = source
+            .to_string()
+            .contains("Error performing token request");
+        let (problem, advice) = match object_store_failure(source) {
+            // `object_store` gives a managed identity endpoint 1 s to accept a connection, whatever
+            // `client_timeout` is.
+            ObjectStoreFailure::TimedOut if for_token && self.is_set("msi_endpoint") => {
+                (TOKEN_NOT_ISSUED, MSI_ENDPOINT_ADVICE)
+            }
+            ObjectStoreFailure::Unreachable
+            | ObjectStoreFailure::Unavailable
+            | ObjectStoreFailure::NotFound
+                if for_token =>
+            {
+                (
+                    TOKEN_NOT_ISSUED,
+                    if self.is_set("msi_endpoint") {
+                        MSI_ENDPOINT_ADVICE
+                    } else {
+                        "Verify the dataset's credentials, and that the network allows connections to the token endpoint."
+                    },
+                )
+            }
+            ObjectStoreFailure::TimedOut => {
+                return object_store_timeout_message(
+                    source,
+                    "Azure",
+                    self.params.get("client_timeout").expose().ok(),
+                    ABFS_DOCS,
+                );
+            }
+            ObjectStoreFailure::Unreachable => (
+                "Azure did not answer.",
+                "Verify `abfs_account` and `abfs_endpoint`, and that the network allows the connection.",
+            ),
+            ObjectStoreFailure::Unavailable => (
+                "Azure Blob Storage cannot serve the request at the moment.",
+                "If this continues, check the storage account's status and request limits.",
+            ),
+            ObjectStoreFailure::Refused => ("Azure refused the request.", self.refused_advice()),
+            ObjectStoreFailure::NotFound => (
+                "The container or file does not exist.",
+                "Verify `from` and `abfs_account`.",
+            ),
+            ObjectStoreFailure::Other => return None,
+        };
+        Some(format!(
+            "{problem} {advice} For details, visit: {ABFS_DOCS}. Cause: {}",
+            self.params.redact_error_message(&source.to_string())
+        ))
+    }
+
+    /// Builds each store the dataset reads once, which sends no request, so that settings no store
+    /// accepts are refused here. A reload removes the table that the last accepted settings serve
+    /// once the connector is created, and the stores the dataset reads are built after that.
+    fn check_store_settings(&self, dataset: &DatasetSpec) -> DataConnectorResult<()> {
+        self.check_store_of(dataset, dataset.from.as_str())?;
+        let Some(schema_source) = dataset.params.get("schema_source_path") else {
+            return Ok(());
+        };
+        // The emulator has an account of its own.
+        if !self.is_set("account")
+            && !self.is_true("use_emulator")
+            && names_account(&dataset.from)
+            && !names_account(schema_source)
+        {
+            return Err(self.refused(
+                dataset,
+                "`schema_source_path` names no storage account. Set `abfs_account`, or write it as 'abfs://<container>@<account>.dfs.core.windows.net/<path>'.",
+            ));
+        }
+        self.check_store_of(dataset, schema_source)
+    }
+
+    fn refused(&self, dataset: &DatasetSpec, cause: &str) -> DataConnectorError {
+        DataConnectorError::InvalidConfigurationNoSource {
+            dataconnector: format!("{self}"),
+            message: format!(
+                "{} Verify `from` and the dataset's `params`. For details, visit: {ABFS_DOCS}#params",
+                self.params.redact_error_message(cause)
+            ),
+            connector_component: ConnectorComponent::from(dataset),
+        }
+    }
+
+    fn check_store_of(&self, dataset: &DatasetSpec, from: &str) -> DataConnectorResult<()> {
+        let mut url = self.get_object_store_url(dataset, Some(from))?;
+        let settings: HashMap<String, String> =
+            form_urlencoded::parse(url.fragment().unwrap_or_default().as_bytes())
+                .into_owned()
+                .collect();
+        url.set_fragment(None);
+        let refused = |cause: String| self.refused(dataset, &cause);
+        if !matches!(
+            Url::parse(from).as_ref().map(Url::scheme),
+            Ok("abfs" | "abfss")
+        ) {
+            return Err(refused(format!(
+                "'{from}' is not an 'abfs://' or 'abfss://' URL."
+            )));
+        }
+        ListingTableUrl::parse(from).map_err(|error| refused(format!("{error}.")))?;
+        url.set_scheme("abfss")
+            .map_err(|()| refused(format!("'{from}' is not an Azure URL.")))?;
+        build_azure_object_store(&url, &settings, self.tokio_io_runtime.clone())
+            .map(|_| ())
+            .map_err(|error| refused(format!("{error}.")))
+    }
+
+    fn unable_to_connect(&self, dataset: &DatasetSpec, message: String) -> DataConnectorError {
+        DataConnectorError::UnableToConnectInternal {
+            dataconnector: format!("{self}"),
+            connector_component: ConnectorComponent::from(dataset),
+            source: message.into(),
+        }
+    }
 }
 
 pub struct AzureBlobFS {
@@ -243,6 +408,9 @@ impl DataConnectorFactory for AzureBlobFSFactory {
                 app,
                 tokio_io_runtime: params.io_runtime,
             };
+            if let ConnectorComponent::Dataset(dataset) = &params.component {
+                azure.check_store_settings(dataset)?;
+            }
             Ok(Arc::new(azure) as Arc<dyn DataConnector>)
         })
     }
@@ -344,79 +512,61 @@ impl ListingTableConnector for AzureBlobFS {
         self.app.clone()
     }
 
+    fn handle_listing_error(
+        &self,
+        dataset: &DatasetSpec,
+        error: DataFusionError,
+    ) -> DataConnectorError {
+        if let DataFusionError::ObjectStore(error) = &error
+            && let Some(message) = self.failure_message(error.as_ref())
+        {
+            return self.unable_to_connect(dataset, message);
+        }
+        DataConnectorError::UnableToConnectInternal {
+            dataconnector: format!("{self}"),
+            connector_component: ConnectorComponent::from(dataset),
+            source: self.params.redact_error_source(error.into()),
+        }
+    }
+
     fn handle_object_store_error(
         &self,
         dataset: &DatasetSpec,
         error: object_store::Error,
     ) -> DataConnectorError {
-        match error {
-            object_store::Error::Generic { source, .. } => {
-                // A timeout arrives in the same `Generic` variant as an authentication failure, so
-                // it is classified first: the auth checks below key off which credentials are
-                // configured, not off what failed, and would report a network timeout as a bad
-                // secret.
-                if let Some(message) = object_store_timeout_message(
-                    source.as_ref(),
-                    "Azure",
-                    self.params.get("client_timeout").expose().ok(),
-                    ABFS_DOCS,
-                ) {
-                    return DataConnectorError::UnableToConnectInternal {
-                        dataconnector: format!("{self}"),
-                        connector_component: ConnectorComponent::from(dataset),
-                        source: message.into(),
-                    };
-                }
+        // A failure with a known cause comes first: the checks below key off which credentials
+        // are configured, not off what failed, and their error is permanent.
+        if let Some(message) = self.failure_message(&error) {
+            return self.unable_to_connect(dataset, message);
+        }
 
-                let source = self.params.redact_error_source(source);
-                // Try to provide more specific error messages based on auth method
-                let has_msi = self.params.get("msi_endpoint").expose().ok().is_some();
-                let has_use_cli = self
-                    .params
-                    .get("use_cli")
-                    .expose()
-                    .ok()
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                let has_client_creds = self.params.get("client_id").expose().ok().is_some();
-                let has_sas = self.params.get("sas_string").expose().ok().is_some();
-
-                if has_msi || has_use_cli {
-                    let err = Error::ManagedIdentityAuthenticationFailed { source };
-                    DataConnectorError::InvalidConfiguration {
-                        dataconnector: format!("{self}"),
-                        message: format!("{err}"),
-                        connector_component: ConnectorComponent::from(dataset),
-                        source: err.into(),
-                    }
-                } else if has_client_creds {
-                    let err = Error::ClientCredentialsAuthenticationFailed { source };
-                    DataConnectorError::InvalidConfiguration {
-                        dataconnector: format!("{self}"),
-                        message: format!("{err}"),
-                        connector_component: ConnectorComponent::from(dataset),
-                        source: err.into(),
-                    }
-                } else if has_sas {
-                    let err = Error::SasAuthenticationFailed { source };
-                    DataConnectorError::InvalidConfiguration {
-                        dataconnector: format!("{self}"),
-                        message: format!("{err}"),
-                        connector_component: ConnectorComponent::from(dataset),
-                        source: err.into(),
-                    }
-                } else {
-                    DataConnectorError::UnableToConnectInternal {
-                        dataconnector: format!("{self}"),
-                        connector_component: ConnectorComponent::from(dataset),
-                        source,
-                    }
-                }
-            }
-            error => DataConnectorError::UnableToConnectInternal {
+        let object_store::Error::Generic { source, .. } = error else {
+            return DataConnectorError::UnableToConnectInternal {
                 dataconnector: format!("{self}"),
                 connector_component: ConnectorComponent::from(dataset),
                 source: self.params.redact_error_source(error.into()),
-            },
+            };
+        };
+
+        let source = self.params.redact_error_source(source);
+        let err = if self.is_set("msi_endpoint") || self.is_true("use_cli") {
+            Error::ManagedIdentityAuthenticationFailed { source }
+        } else if self.is_set("client_id") {
+            Error::ClientCredentialsAuthenticationFailed { source }
+        } else if self.is_set("sas_string") {
+            Error::SasAuthenticationFailed { source }
+        } else {
+            return DataConnectorError::UnableToConnectInternal {
+                dataconnector: format!("{self}"),
+                connector_component: ConnectorComponent::from(dataset),
+                source,
+            };
+        };
+        DataConnectorError::InvalidConfiguration {
+            dataconnector: format!("{self}"),
+            message: format!("{err}"),
+            connector_component: ConnectorComponent::from(dataset),
+            source: err.into(),
         }
     }
 }
@@ -444,6 +594,7 @@ data_connector_api::register_data_connector!(
 mod tests {
     use super::*;
     use app::AppBuilder;
+    use datafusion::common::TableReference;
     use object_store::client::{HttpError, HttpErrorKind};
     use runtime::builder::RuntimeBuilder;
     use runtime::component::dataset::Dataset;
@@ -589,5 +740,251 @@ mod tests {
             message.contains("120s"),
             "the configured client_timeout should be surfaced, got: {message}"
         );
+    }
+
+    /// Every request Azure can fail, as the text and the retry decision the dataset gets.
+    /// `source` is `object_store`'s own wording; `object_store_failure` is tested against the crate.
+    #[tokio::test]
+    async fn a_failure_names_its_cause_and_stays_retriable() {
+        let refused = "Error performing GET REDACTED in 1ms - Server returned non-2xx status code: 403 Forbidden: ";
+        let busy = "Error performing HEAD REDACTED in 1ms - Server returned non-2xx status code: 503 Service Unavailable: ";
+        let missing = "Error performing GET REDACTED in 1ms - Server returned non-2xx status code: 404 Not Found: ";
+        let token_missing = "Error performing token request: Error performing GET REDACTED in 1ms - Server returned non-2xx status code: 404 Not Found: ";
+        let token_busy = "Error performing token request: Error performing POST REDACTED in 1ms - Server returned non-2xx status code: 503 Service Unavailable: ";
+        for (parameter, value, source, expected) in [
+            (
+                "abfs_sas_string",
+                "sv=1&sig=c2ln",
+                refused,
+                "Verify that `abfs_sas_string` has not expired",
+            ),
+            (
+                "abfs_access_key",
+                "a2V5",
+                refused,
+                "Verify that `abfs_access_key` is a current key",
+            ),
+            (
+                "abfs_bearer_token",
+                "token",
+                refused,
+                "Verify that `abfs_bearer_token` has not expired",
+            ),
+            (
+                "abfs_client_id",
+                "id",
+                refused,
+                "Verify `abfs_client_id`, `abfs_client_secret` and `abfs_tenant_id`",
+            ),
+            (
+                "abfs_use_cli",
+                "true",
+                refused,
+                "Verify that the identity has the 'Storage Blob Data Reader' role",
+            ),
+            (
+                "abfs_skip_signature",
+                "true",
+                refused,
+                "The dataset sets `abfs_skip_signature`",
+            ),
+            (
+                "abfs_account",
+                "account",
+                refused,
+                "The dataset sets no credentials",
+            ),
+            (
+                "abfs_sas_string",
+                "sv=1&sig=c2ln",
+                busy,
+                "Azure Blob Storage cannot serve the request at the moment.",
+            ),
+            (
+                "abfs_client_id",
+                "id",
+                busy,
+                "Azure Blob Storage cannot serve the request at the moment.",
+            ),
+            (
+                "abfs_sas_string",
+                "sv=1&sig=c2ln",
+                missing,
+                "The container or file does not exist.",
+            ),
+            (
+                "abfs_msi_endpoint",
+                "http://169.254.169.254/token",
+                token_missing,
+                "The token endpoint did not issue a token. Verify that `abfs_msi_endpoint` is the URL",
+            ),
+            (
+                "abfs_client_id",
+                "id",
+                token_busy,
+                "The token endpoint did not issue a token. Verify the dataset's credentials",
+            ),
+        ] {
+            let params =
+                create_test_parameters(vec![(parameter.to_string(), value.to_string().into())])
+                    .await;
+            let connector = create_test_connector(params);
+            let dataset = create_test_dataset().await;
+            let error = || object_store::Error::Generic {
+                store: "MicrosoftAzure",
+                source: source.into(),
+            };
+            for result in [
+                connector.handle_object_store_error(&dataset, error()),
+                connector.handle_listing_error(
+                    &dataset,
+                    DataFusionError::ObjectStore(Box::new(error())),
+                ),
+            ] {
+                let message = result.to_string();
+                assert!(message.contains(expected), "{parameter}: {message}");
+                assert!(
+                    message.contains(source.trim_end()),
+                    "{parameter}: {message}"
+                );
+                assert!(
+                    !message.contains("authentication failed"),
+                    "{parameter}: {message}"
+                );
+                assert!(result.is_retriable(), "{parameter}: {message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_that_no_store_accepts_are_refused_for_good() {
+        for (from, parameter, value, refusal) in [
+            (
+                "abfs://container/path/",
+                "client_timeout",
+                "soon",
+                Some("Unable to parse timeout: soon"),
+            ),
+            (
+                "abfs://container@account.unknown-host.example/path/",
+                "client_timeout",
+                "5s",
+                Some("account.unknown-host.example"),
+            ),
+            (
+                "abfs://container@account.dfs.core.windows.net/path//2026/",
+                "client_timeout",
+                "5s",
+                Some("empty path segment"),
+            ),
+            (
+                "abfs://container@account.dfs.core.windows.net/path/",
+                "client_timeout",
+                "5s",
+                None,
+            ),
+            (
+                "abfs://container@account.dfs.core.windows.net/a b/50%25/*.csv",
+                "client_timeout",
+                "5s",
+                None,
+            ),
+            ("abfs://container/path/", "client_timeout", "5s", None),
+        ] {
+            let mut settings = vec![(parameter.to_string(), value.to_string().into())];
+            if !from.contains('@') {
+                settings.push(("abfs_account".to_string(), "account".to_string().into()));
+            }
+            let connector = create_test_connector(create_test_parameters(settings).await);
+            let dataset = DatasetSpec::new(from, TableReference::bare("orders"));
+            match (connector.check_store_settings(&dataset), refusal) {
+                (Ok(()), None) => {}
+                (Err(error), Some(refusal)) => {
+                    assert!(error.to_string().contains(refusal), "{from}: {error}");
+                    assert!(!error.is_retriable(), "{from}: {error}");
+                }
+                (result, _) => panic!("{from} with {value}: {result:?}"),
+            }
+        }
+    }
+
+    /// `object_store` gives a managed identity endpoint 1 s to accept a connection, so a longer
+    /// `client_timeout` would not help.
+    #[tokio::test]
+    async fn a_managed_identity_timeout_names_the_endpoint() {
+        #[derive(Debug, Snafu)]
+        #[snafu(display("Error performing token request: {source}"))]
+        struct TokenRequest {
+            source: HttpError,
+        }
+        let params = create_test_parameters(vec![
+            (
+                "abfs_msi_endpoint".to_string(),
+                "http://10.0.0.1/token".to_string().into(),
+            ),
+            ("client_timeout".to_string(), "25s".to_string().into()),
+        ])
+        .await;
+        let dataset = DatasetSpec::new("abfs://container/path/", TableReference::bare("orders"));
+        let error = create_test_connector(params).handle_object_store_error(
+            &dataset,
+            object_store::Error::Generic {
+                store: "MicrosoftAzure",
+                source: Box::new(TokenRequest {
+                    source: HttpError::new(
+                        HttpErrorKind::Timeout,
+                        std::io::Error::other("connection timed out"),
+                    ),
+                }),
+            },
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("Verify that `abfs_msi_endpoint`"),
+            "{message}"
+        );
+        assert!(!message.contains("client_timeout"), "{message}");
+        assert!(error.is_retriable(), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_schema_source_names_its_own_account_and_an_azure_scheme() {
+        let connector = create_test_connector(create_test_parameters(Vec::new()).await);
+        let mut dataset = DatasetSpec::new(
+            "abfs://container@account.dfs.core.windows.net/path/",
+            TableReference::bare("orders"),
+        );
+        for (schema_source, accepted) in [
+            (
+                "abfs://container@account.dfs.core.windows.net/path/a.csv",
+                true,
+            ),
+            ("abfs://container/path/a.csv", false),
+            (
+                "abfsss://container@account.dfs.core.windows.net/path/a.csv",
+                false,
+            ),
+        ] {
+            dataset
+                .params
+                .insert("schema_source_path".to_string(), schema_source.to_string());
+            let checked = connector.check_store_settings(&dataset);
+            assert_eq!(checked.is_ok(), accepted, "{schema_source}: {checked:?}");
+        }
+
+        let emulator = create_test_connector(
+            create_test_parameters(vec![(
+                "abfs_use_emulator".to_string(),
+                "true".to_string().into(),
+            )])
+            .await,
+        );
+        dataset.params.insert(
+            "schema_source_path".to_string(),
+            "abfs://container/path/a.csv".to_string(),
+        );
+        emulator
+            .check_store_settings(&dataset)
+            .expect("the emulator has an account of its own");
     }
 }

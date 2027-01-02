@@ -1,0 +1,79 @@
+name: abfs-reload-refused-settings
+duration: 10s
+description: >
+  An edit that gives a working Azure Blob Storage dataset a setting no store
+  accepts is refused, and the dataset keeps answering with its last accepted
+  settings: a `client_timeout` that is not a duration, a `from` on a host that
+  is not Azure's, and one whose path has an empty segment. An edit that corrects the setting is applied. The store
+  is a mock that answers as the Azure API does.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: abfs-reload-refused-settings
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: abfs://data@account.dfs.core.windows.net/orders/
+      name: orders
+      params:
+        file_format: csv
+        abfs_endpoint: '${sources.api.url}'
+        allow_http: 'true'
+        abfs_max_retries: '0'
+        abfs_skip_signature: 'true'
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /data
+          headers: { content-type: application/xml }
+          body: '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>orders/a.csv</Name><Properties><Last-Modified>Tue, 01 Dec 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag><Content-Length>22</Content-Length><Content-Type>text/csv</Content-Type><BlobType>BlockBlob</BlobType></Properties></Blob></Blobs><NextMarker/></EnumerationResults>'
+        - |
+          path: /data/orders/a.csv
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"0x1"', x-ms-blob-type: BlockBlob }
+          body: "id,name\n1,alice\n2,bob\n"
+        - |
+          path: /data/orders/a.csv
+          headers-match: { range: bytes=0-21 }
+          status: 206
+          headers: { last-modified: 'Tue, 01 Dec 2026 00:00:00 GMT', etag: '"0x1"', x-ms-blob-type: BlockBlob, content-range: bytes 0-21/22 }
+          body: "id,name\n1,alice\n2,bob\n"
+  - start: {}
+  - query: &orders SELECT id, name FROM orders ORDER BY id
+    expect: &rows { rows: [['1', alice], ['2', bob]] }
+
+  - edit-spicepod: { datasets: { orders: { params: { client_timeout: soon } } } }
+  - assert-log: { contains: ['Unable to update dataset orders.*Unable to parse timeout: soon'] }
+    eventually: 15s
+  - query: *orders
+    expect: *rows
+    consistently: 2s
+
+  - edit-spicepod: { datasets: { orders: { params: { client_timeout: 5s } } } }
+  - assert-log: { count: { 'Dataset orders registered': 2 } }
+    eventually: 15s
+  - query: *orders
+    expect: *rows
+    eventually: 15s
+
+  - edit-spicepod: { datasets: { orders: { from: 'abfs://data@account.unknown-host.example/orders/' } } }
+  - assert-log: { contains: ['Unable to update dataset orders.*unknown-host'] }
+    eventually: 15s
+  - query: *orders
+    expect: *rows
+    consistently: 2s
+
+  - edit-spicepod: { datasets: { orders: { from: 'abfs://data@account.dfs.core.windows.net/orders//2026/' } } }
+  - assert-log: { contains: ['Unable to update dataset orders.*empty path segment'] }
+    eventually: 15s
+  - query: *orders
+    expect: *rows
+    consistently: 2s

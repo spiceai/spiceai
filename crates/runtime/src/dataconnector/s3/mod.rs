@@ -462,8 +462,13 @@ impl ListingTableConnector for S3 {
                     };
                 }
 
+                let credentials_can_explain = listing::credentials_can_explain(
+                    listing::object_store_failure(source.as_ref()),
+                );
                 let source = self.params.redact_error_source(source);
-                if self.params.get("auth").expose().ok() == Some("iam_role") {
+                if credentials_can_explain
+                    && self.params.get("auth").expose().ok() == Some("iam_role")
+                {
                     let err = Error::InvalidIAMRoleAuthentication { source };
 
                     DataConnectorError::InvalidConfiguration {
@@ -614,6 +619,39 @@ mod tests {
             !message.contains("client_timeout"),
             "non-timeout error must not be reported as a timeout, got: {message}"
         );
+    }
+
+    /// An `InvalidConfiguration` error is permanent, so a short outage must not become one.
+    #[tokio::test]
+    async fn an_unavailable_store_is_not_an_iam_role_failure() {
+        let params =
+            create_test_parameters(vec![("s3_auth".to_string(), "iam_role".to_string().into())])
+                .await;
+        let connector = create_test_connector(params);
+        let dataset =
+            create_test_dataset("s3://spice-datasets-gjezag77s0hu/taxi_small_samples/").await;
+
+        for (status, blames_the_role) in [
+            ("503 Service Unavailable", false),
+            ("404 Not Found", false),
+            ("403 Forbidden", true),
+        ] {
+            let error = connector.handle_object_store_error(
+                &dataset,
+                object_store::Error::Generic {
+                    store: "S3",
+                    source: format!("Server returned non-2xx status code: {status}: ").into(),
+                },
+            );
+            let message = error.to_string();
+            assert!(message.contains(status), "{message}");
+            assert_eq!(
+                message.contains("IAM role authentication failed"),
+                blames_the_role,
+                "{message}"
+            );
+            assert_eq!(error.is_retriable(), !blames_the_role, "{message}");
+        }
     }
 
     #[tokio::test]
