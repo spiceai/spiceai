@@ -1,0 +1,346 @@
+name: sharepoint-files
+duration: 10s
+description: >
+  A `sharepoint://` CSV dataset returns the files' rows, queried directly and
+  accelerated, and a refresh loads a file added later. SharePoint's eTags hold a
+  comma, as this server's do. Two drives read with different tokens each return
+  their own rows. A file replaced between two reads of one scan fails the query,
+  whichever of the scan's downloads it is replaced before, as CSV and as Parquet.
+  Of two CSV datasets that read one drive form with different tokens, one is
+  refused. Two text datasets with different tokens each return their own text.
+  A dataset on one file reads that file, also when names hold `#` or `%`. One on
+  the root of a drive reads the drive, also when the drive's id holds a dot.
+  The server stands in for Microsoft Graph behind an HTTPS proxy; `spiced` trusts
+  its certificate through `SSL_CERT_FILE`, which macOS does not read, so run this
+  script on Linux.
+
+sources:
+  graph:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    ports: [8080]
+    # A test certificate for graph.microsoft.com, issued by test/tls/graph_root_cert.pem.
+    env:
+      GRAPH_CERT: |
+        -----BEGIN CERTIFICATE-----
+        MIIBnzCCAUWgAwIBAgIUb85LbjaG1NaoJcQHrtat5+dM3rswCgYIKoZIzj0EAwIw
+        KDEmMCQGA1UEAwwdc3BpY2UgdGVzdCBNaWNyb3NvZnQgR3JhcGggQ0EwIBcNMjYx
+        MjI5MTczMDI4WhgPMjEyNjEyMDQxNzMwMjhaMB4xHDAaBgNVBAMME2dyYXBoLm1p
+        Y3Jvc29mdC5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS/QYEPoy2SzSAr
+        m5Q+GSLXS8nA50XgA7KGzXqyPDST+5WfifWf7UiFV1L5ed3j/hsoecgJfMj9UAN2
+        EpStMZA2o1UwUzAeBgNVHREEFzAVghNncmFwaC5taWNyb3NvZnQuY29tMBMGA1Ud
+        JQQMMAoGCCsGAQUFBwMBMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMAoG
+        CCqGSM49BAMCA0gAMEUCIGB2qq8JwoBf1HBsv2zh/JSZskkr6tuEggqssncShjyk
+        AiEAovyYHe4KzlVb1JELorYV/M9mVVqMDr/Tf6iyn9Q722k=
+        -----END CERTIFICATE-----
+      GRAPH_KEY: |
+        -----BEGIN PRIVATE KEY-----
+        MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgupVM+4S1JFey6xV8
+        lsfRKW+sR3LafW+quN/MXpAagbqhRANCAAS/QYEPoy2SzSArm5Q+GSLXS8nA50Xg
+        A7KGzXqyPDST+5WfifWf7UiFV1L5ed3j/hsoecgJfMj9UAN2EpStMZA2
+        -----END PRIVATE KEY-----
+    command:
+      - python
+      - -c
+      - |
+        import base64, hashlib, http.server, json, os, re, ssl, time, urllib.parse
+        ROOT = '/srv/graph'
+        TOKENS = {'me': ['token-me', 'token-me-2'], 'drives/b!d1': ['token-d1'], 'users/ann@example.com': ['token-ann']}
+        # Written by DuckDB from the rows (x, y) = (1, 3), (2, 5), with the columns in the order x, y and
+        # then y, x. The footer of the first over the data of the second reads as (3, 1), (5, 2). Zeros between the
+        # data and the footer make a scan download the two separately.
+        XY, YX = (data[:66] + bytes(4 << 20) + data[66:] for data in map(base64.b64decode, [
+            'UEFSMRUAFRwVHCwVBBUAFQYVBgAAAgAAAAQBAQAAAAIAAAAVABUcFRwsFQQVABUGFQYAAAIAAAAEAQMAAAAFAAAAFQIZPDUAGA1kdWNrZGJfc2NoZW1hFQQAFQIlAhgBeCUiABUCJQIYAXklIgAWBBkcGSwmABwVAhkVABkYAXgVABYEFj4WPiYIPBgEAgAAABgEAQAAABYAKAQCAAAAGAQBAAAAEREAGRwVABUAFQIAAAAmABwVAhkVABkYAXkVABYEFj4WPiZGPBgEBQAAABgEAwAAABYAKAQFAAAAGAQDAAAAEREAGRwVABUAFQIAAAAWfBYEJggWfAAoKER1Y2tEQiB2ZXJzaW9uIHYyLjAuMSAoYnVpbGQgOGQ3ODExNGU5MCkZLBwAABwAAADsAAAAUEFSMQ==',
+            'UEFSMRUAFRwVHCwVBBUAFQYVBgAAAgAAAAQBAwAAAAUAAAAVABUcFRwsFQQVABUGFQYAAAIAAAAEAQEAAAACAAAAFQIZPDUAGA1kdWNrZGJfc2NoZW1hFQQAFQIlAhgBeSUiABUCJQIYAXglIgAWBBkcGSwmABwVAhkVABkYAXkVABYEFj4WPiYIPBgEBQAAABgEAwAAABYAKAQFAAAAGAQDAAAAEREAGRwVABUAFQIAAAAmABwVAhkVABkYAXgVABYEFj4WPiZGPBgEAgAAABgEAQAAABYAKAQCAAAAGAQBAAAAEREAGRwVABUAFQIAAAAWfBYEJggWfAAoKER1Y2tEQiB2ZXJzaW9uIHYyLjAuMSAoYnVpbGQgOGQ3ODExNGU5MCkZLBwAABwAAADsAAAAUEFSMQ==']))
+        for path, text in {'users/ann@example.com/root.txt': 'drive root', 'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
+                           'me/reports-old/z.csv': 'id,Name\n9,old\n', 'me/notes.v1-old/z.txt': 'another folder',
+                           'me/50% #1/plan#1.txt': 'number sign', 'me/50% #1/plan%231.txt': 'percent sign',
+                           'me/50% #1/private/p.txt': 'not listed',
+                           'me/pair/p.csv': 'x,y\n1,2\n', 'me/notes.v1/n.txt': 'first account', 'me-2/notes.v1/n.txt': 'second account', 'me-2/reports/a.csv': 'id,Name\n8,eve\n', 'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
+            os.makedirs(os.path.dirname(f'{ROOT}/{path}'), exist_ok=True)
+            with open(f'{ROOT}/{path}', 'w') as f: f.write(text)
+        os.makedirs(f'{ROOT}/me/table')
+        for path in [f'{ROOT}/me/table/t.parquet', '/srv/xy.parquet']:
+            with open(path, 'wb') as f: f.write(XY)
+        with open('/tmp/graph.pem', 'w') as f: f.write(os.environ['GRAPH_CERT'] + os.environ['GRAPH_KEY'])
+        TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        TLS.load_cert_chain('/tmp/graph.pem')
+        def item(path):
+            out = {'id': path, 'name': os.path.basename(path), 'lastModifiedDateTime': '2026-01-02T03:04:05Z'}
+            if os.path.isdir(path):
+                return out | {'size': 0, 'eTag': '"{F},1"', 'folder': {'childCount': len(os.listdir(path))}}
+            with open(path, 'rb') as f: body = f.read()
+            # While /tmp/replacing exists, every read finds another version of a file in `me/reports`.
+            # Other variants read the other drives at the same time.
+            version = time.time_ns() if '/me/reports/' in path and os.path.exists('/tmp/replacing') else 1
+            guid = hashlib.sha256(body).hexdigest()[:32].upper()
+            return out | {'size': len(body), 'eTag': f'"{{{guid}}},{version}"', 'cTag': f'"c:{{{guid}}},{version}"', 'file': {}}
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *args): pass
+            def answer(self, status, body, **headers):
+                if not isinstance(body, bytes): body = json.dumps(body).encode()
+                self.send_response(status)
+                for name, value in headers.items(): self.send_header(name.replace('_', '-'), value)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_CONNECT(self):
+                if self.path != 'graph.microsoft.com:443': return self.send_error(403)
+                self.send_response(200)
+                self.end_headers()
+                self.connection = TLS.wrap_socket(self.connection, server_side=True)
+                self.rfile, self.wfile = self.connection.makefile('rb'), self.connection.makefile('wb', 0)
+                self.close_connection = False
+            def do_GET(self):
+                path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+                m = re.fullmatch(r'/v1.0/(me/drive|drives/[^/]+|users/[^/]+/drive)/root(?::/(.*?):?)?(/content|/children)?', path)
+                if not m: return self.answer(404, {'error': {'code': 'itemNotFound', 'message': path}})
+                drive = m[1].removesuffix('/drive')
+                if (self.headers['Authorization'] or '').removeprefix('Bearer ') not in TOKENS.get(drive, []):
+                    return self.answer(401, {'error': {'code': 'InvalidAuthenticationToken', 'message': 'wrong token'}})
+                token = self.headers['Authorization'].removeprefix('Bearer ')
+                target = f'{ROOT}/{"me-2" if token == "token-me-2" else drive}/{(m[2] or "").strip("/")}'.rstrip('/')
+                if not os.path.exists(target): return self.answer(404, {'error': {'code': 'itemNotFound', 'message': path}})
+                if m[3] == '/children' and os.path.basename(target) == 'private':
+                    return self.answer(403, {'error': {'code': 'accessDenied', 'message': path}})
+                if m[3] == '/children':
+                    return self.answer(200, {'value': [item(f'{target}/{name}') for name in sorted(os.listdir(target))]})
+                if m[3] is None: return self.answer(200, item(target))
+                # /tmp/swap-<file> holds N: that file changes right before its Nth download from now.
+                # Variants run at the same time, so each has a file of its own.
+                swap = f'/tmp/swap-{os.path.basename(target)}'
+                if os.path.exists(swap):
+                    with open(swap) as f: left = int(f.read()) - 1
+                    with open(swap, 'w') as f: f.write(str(left))
+                    if left == 0:
+                        with open(target, 'wb') as f: f.write(YX if target.endswith('.parquet') else b'y,x\n2,1\n')
+                with open(target, 'rb') as f: body = f.read()
+                r = re.fullmatch(r'bytes=(\d+)-(\d*)', self.headers['Range'] or '')
+                if not r: return self.answer(200, body)
+                start, end = int(r[1]), min(int(r[2] or len(body)), len(body) - 1)
+                self.answer(206, body[start:end + 1], Content_Range=f'bytes {start}-{end}/{len(body)}')
+        http.server.ThreadingHTTPServer(('0.0.0.0', 8080), Handler).serve_forever()
+    ready: python -c "import socket; socket.create_connection(('127.0.0.1', 8080), 1).close()"
+
+variants:
+  files:
+    env: &graph
+      HTTPS_PROXY: http://127.0.0.1:${sources.graph.port.8080}
+      https_proxy: http://127.0.0.1:${sources.graph.port.8080}
+      SSL_CERT_FILE: ${script.dir}/../tls/graph_root_cert.pem
+  two-accounts:
+    env: *graph
+    spicepod:
+      datasets:
+        - from: sharepoint://me/reports/
+          name: first
+          params: { sharepoint_bearer_token: token-me, file_format: csv }
+        - from: sharepoint://me/reports/
+          name: second
+          params: { sharepoint_bearer_token: token-me-2, file_format: csv }
+        - from: sharepoint://me/notes.v1/
+          name: text_first
+          params: { sharepoint_bearer_token: token-me, file_format: txt }
+        - from: sharepoint://me/notes.v1/
+          name: text_second
+          params: { sharepoint_bearer_token: token-me-2, file_format: txt }
+        - from: sharepoint://me/50%25%20%231/plan%231.txt
+          name: number_sign
+          params: { sharepoint_bearer_token: token-me, file_format: txt }
+        - from: sharepoint://me/50%25%20%231/plan%25231.txt
+          name: percent_sign
+          params: { sharepoint_bearer_token: token-me, file_format: txt }
+  replaced-parquet:
+    env: *graph
+    spicepod:
+      datasets:
+        - from: sharepoint://me/table/
+          name: table_file
+          params: { sharepoint_bearer_token: token-me, file_format: parquet }
+  drive-root:
+    env: *graph
+    spicepod:
+      datasets:
+        - from: sharepoint://users/ann@example.com
+          name: drive_root
+          has_metadata_table: true
+          params: { sharepoint_bearer_token: token-ann, file_format: txt }
+  # Text datasets read through stores of their own, so an executor starts with two accounts.
+  text-accounts-cluster:
+    cluster: { executors: 1 }
+    env: *graph
+    spicepod:
+      datasets:
+        - from: sharepoint://me/notes.v1/
+          name: text_first
+          params: { sharepoint_bearer_token: token-me, file_format: txt }
+        - from: sharepoint://me/notes.v1/
+          name: text_second
+          params: { sharepoint_bearer_token: token-me-2, file_format: txt }
+        - from: sharepoint://drives/b!d1/reports/
+          name: other_drive
+          params: { sharepoint_bearer_token: token-d1, file_format: csv }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sharepoint-files
+  datasets:
+    - from: sharepoint://me/reports/
+      name: direct
+      has_metadata_table: true
+      params: { sharepoint_bearer_token: token-me, file_format: csv }
+    - from: sharepoint://me/reports/
+      name: loaded
+      params: { sharepoint_bearer_token: token-me, file_format: csv }
+      acceleration: { enabled: true }
+    - from: sharepoint://me/pair/
+      name: pair
+      params: { sharepoint_bearer_token: token-me, file_format: csv }
+    - from: sharepoint://drives/b!d1/reports/
+      name: other_drive
+      params: { sharepoint_bearer_token: token-d1, file_format: csv }
+      acceleration: { enabled: true }
+
+steps:
+  - start: {}
+    only: files
+  - query: SELECT id, "Name" FROM direct ORDER BY id
+    expect: { rows: [[1, ann], [2, bob], [3, cat]] }
+    only: files
+  - query: SELECT count(*) AS n, sum(size) AS bytes FROM metadata.direct
+    expect: { rows: [[2, 34]] }
+    only: files
+  - query: SELECT id, "Name" FROM loaded ORDER BY id
+    expect: { rows: [[1, ann], [2, bob], [3, cat]] }
+    only: files
+  - query: SELECT id, "Name" FROM other_drive
+    expect: { rows: [[7, dan]] }
+    only: files
+  - source-exec:
+      graph: printf 'id,Name\n4,eve\n' > /srv/graph/me/reports/c.csv
+    only: files
+  - refresh: loaded
+    only: files
+  - query: SELECT id, "Name" FROM loaded ORDER BY id
+    expect: { rows: [[1, ann], [2, bob], [3, cat], [4, eve]] }
+    eventually: 30s
+    only: files
+  - query: SELECT count(*) AS n FROM direct
+    expect: { rows: [[4]] }
+    only: files
+  - source-exec:
+      graph: touch /tmp/replacing
+    only: files
+  - query: SELECT id, "Name" FROM direct WHERE id > 0 ORDER BY id
+    expect-error: 'changed during scan'
+    only: files
+  - source-exec:
+      graph: rm /tmp/replacing
+    only: files
+  - query: SELECT id, "Name" FROM direct ORDER BY id
+    expect: { rows: [[1, ann], [2, bob], [3, cat], [4, eve]] }
+    only: files
+  - query: SELECT x, y FROM pair
+    expect: { rows: [[1, 2]] }
+    only: files
+  - source-exec:
+      graph: printf 'x,y\n1,2\n' > /srv/graph/me/pair/p.csv; echo 1 > /tmp/swap-p.csv
+    only: files
+  - query: SELECT x, y FROM pair WHERE x < 11
+    expect-error: 'changed during scan'
+    only: files
+  - source-exec:
+      graph: printf 'x,y\n1,2\n' > /srv/graph/me/pair/p.csv; echo 2 > /tmp/swap-p.csv
+    only: files
+  - query: SELECT x, y FROM pair WHERE x < 12
+    expect-error: 'changed during scan'
+    only: files
+  - source-exec:
+      graph: printf 'x,y\n1,2\n' > /srv/graph/me/pair/p.csv; echo 3 > /tmp/swap-p.csv
+    only: files
+  # A query downloads the file twice, so the two cases above are all there are.
+  - query: SELECT x, y FROM pair WHERE x < 13
+    expect: { rows: [[1, 2]] }
+    only: files
+  - source-exec:
+      graph: test "$(cat /tmp/swap-p.csv)" = 1 && rm /tmp/swap-p.csv
+    only: files
+  - query: SELECT x, y FROM pair WHERE x < 20
+    expect: { rows: [[1, 2]] }
+    only: files
+  - start: {}
+    only: replaced-parquet
+  - query: SELECT x, y FROM table_file ORDER BY x
+    expect: { rows: [[1, 3], [2, 5]] }
+    only: replaced-parquet
+  - source-exec:
+      graph: echo 1 > /tmp/swap-t.parquet
+    only: replaced-parquet
+  - query: SELECT x, y FROM table_file WHERE x < 11 ORDER BY x
+    expect-error: 'the file changed'
+    only: replaced-parquet
+  - source-exec:
+      graph: test "$(cat /tmp/swap-t.parquet)" = 0 && cp /srv/xy.parquet /srv/graph/me/table/t.parquet && echo 2 > /tmp/swap-t.parquet
+    only: replaced-parquet
+  # The footer is kept from the start, so a query downloads only the data, once.
+  - query: SELECT x, y FROM table_file WHERE x < 12 ORDER BY x
+    expect: { rows: [[1, 3], [2, 5]] }
+    only: replaced-parquet
+  - source-exec:
+      graph: test "$(cat /tmp/swap-t.parquet)" = 1 && rm /tmp/swap-t.parquet
+    only: replaced-parquet
+  - start: {}
+    only: drive-root
+  - query: SELECT content FROM drive_root
+    expect: { rows: [[drive root]] }
+    only: drive-root
+  - query: SELECT 1 AS one FROM drive_root
+    expect: { rows: [[1]] }
+    only: drive-root
+  - query: SELECT size FROM metadata.drive_root
+    expect: { rows: [[10]] }
+    only: drive-root
+  - start: { ready: false }
+    only: two-accounts
+  - assert-log: { count: { 'already registered under': 1 } }
+    eventually: 20s
+    only: two-accounts
+  # The other one loads, with the rows of its own account. `files` can add (4, eve) to the first.
+  - http: { path: /v1/sql, body: "SELECT min(table_name) AS loaded, count(*) AS n FROM information_schema.tables WHERE table_name IN ('first', 'second')" }
+    expect: { json: [{ pointer: /0/n, equals: 1 }] }
+    capture: { loaded: /0/loaded }
+    eventually: 20s
+    only: two-accounts
+  - http: { path: /v1/sql, body: "SELECT '${captured.loaded}' AS loaded, string_agg(concat(id, \"Name\"), ',' ORDER BY id) AS found FROM ${captured.loaded}" }
+    expect: { body-matches: '"first","found":"1ann,2bob,3cat(,4eve)?"|"second","found":"8eve"' }
+    only: two-accounts
+  - query: SELECT content FROM text_first
+    expect: { rows: [[first account]] }
+    eventually: 20s
+    only: two-accounts
+  - query: SELECT content FROM text_second
+    expect: { rows: [[second account]] }
+    eventually: 20s
+    only: two-accounts
+  # Graph refuses to list the folder beside these two files, so reading them must not walk it.
+  - query: SELECT content FROM number_sign
+    expect: { rows: [[number sign]] }
+    eventually: 20s
+    only: two-accounts
+  - query: SELECT content FROM percent_sign
+    expect: { rows: [[percent sign]] }
+    eventually: 20s
+    only: two-accounts
+  - start: {}
+    only: text-accounts-cluster
+  - query: SELECT content FROM text_first
+    expect: { rows: [[first account]] }
+    only: text-accounts-cluster
+  - query: SELECT content FROM text_second
+    expect: { rows: [[second account]] }
+    only: text-accounts-cluster
+  - query: SELECT id, "Name" FROM other_drive
+    expect: { rows: [[7, dan]] }
+    only: text-accounts-cluster

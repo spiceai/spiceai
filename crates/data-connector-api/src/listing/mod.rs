@@ -27,9 +27,8 @@ mod connector;
 mod infer;
 mod parquet_nan;
 pub use connector::{
-    FileSelection, ListingSuffix, ListingSuffixOrigin, ListingTableConnector, ListingTableTemplate,
-    ObjectVersionType, build_table_parquet_options, file_matches_extension,
-    object_store_timeout_message,
+    FileSelection, ListingSuffix, ListingTableConnector, ListingTableTemplate, ObjectVersionType,
+    build_table_parquet_options, file_matches_extension, object_store_timeout_message,
 };
 pub use parquet_nan::listing_parquet_format;
 

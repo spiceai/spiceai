@@ -49,6 +49,7 @@ use crate::sharepoint::table::SharepointTableProvider;
 use crate::sharepoint::url::DriveRef;
 use app::App;
 use async_trait::async_trait;
+use data_components::object::is_drive_root;
 use data_connector_api::ConnectorContext;
 use data_connector_api::listing::{
     LISTING_TABLE_PARAMETERS, ListingTableConnector, ObjectVersionType,
@@ -57,7 +58,9 @@ use data_connector_api::{
     ConnectorComponent, ConnectorParams, DataConnector, DataConnectorError, DataConnectorFactory,
     DataConnectorResult, NewDataConnectorResult,
 };
+use datafusion::catalog::{ScanArgs, ScanResult, Session};
 use datafusion::datasource::TableProvider;
+use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use document_parse::DocumentParser;
@@ -66,6 +69,7 @@ use runtime_component::dataset::DatasetSpec;
 use runtime_parameters::{ParameterSpec, Parameters};
 use secrecy::SecretString;
 use snafu::{ResultExt, Snafu};
+use spice_table::{LayerWalk, SpiceTable, TableLayer};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::{self, Display};
@@ -215,47 +219,6 @@ impl Sharepoint {
             params.insert("file_format".to_string(), SecretString::from(ext));
         }
 
-        // Check for a fingerprint collision on the main runtime's RuntimeEnv early,
-        // before building the ListingTable. get_session_context() registers the store
-        // on the main RuntimeEnv (skipping the collision check because it can't return
-        // an error), so a second dataset with different credentials would silently use
-        // the first dataset's GraphClient. Fail here instead with a clear error.
-        //
-        // register_object_stores() is only called on the cluster path, not on the
-        // normal single-node dataset init path, so this is the only place where the
-        // collision is reliably caught in the standard runtime.
-        if let Some(session_context) = &self.datafusion_session_context {
-            let fingerprint = store_fingerprint(&self.params, kind, &config);
-            let key_url = registry_key_for(&store_url);
-            let env_id = Arc::as_ptr(&session_context.runtime_env()) as usize;
-            let map_key = (env_id, key_url.clone());
-            let fps = SHAREPOINT_STORE_FINGERPRINTS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = fps.get(&map_key)
-                && *existing != fingerprint
-            {
-                return Err(DataConnectorError::InvalidConfiguration {
-                    dataconnector: CONNECTOR_NAME.to_string(),
-                    message: format!(
-                        "A SharePoint object store with different credentials or configuration \
-                         is already registered under '{key_url}'. Two SharePoint datasets with \
-                         different effective config cannot share the same scheme+authority. \
-                         Disambiguate by using a different drive form (e.g. \
-                         sharepoint://sites/{{site-id}} vs sharepoint://drives/{{drive-id}}) \
-                         for one of them, or align the connector params across the datasets."
-                    ),
-                    connector_component: ConnectorComponent::from(dataset),
-                    source: Box::new(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!(
-                            "registry key '{key_url}' already taken with a different fingerprint"
-                        ),
-                    )),
-                });
-            }
-        }
-
         Ok(SharepointListingConnector {
             client: Arc::clone(&self.client),
             store_url,
@@ -267,6 +230,83 @@ impl Sharepoint {
             datafusion_session_context: self.datafusion_session_context.clone(),
         })
     }
+
+    /// The table of a `sharepoint://` dataset.
+    async fn listing_provider(
+        &self,
+        context: &dyn ConnectorContext,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Arc<dyn TableProvider>> {
+        let connector = self.listing_connector(dataset)?;
+        if connector
+            .get_file_format_and_extension(dataset)
+            .await?
+            .0
+            .is_none()
+        {
+            // A text table reads through the store it holds.
+            return connector.read_provider(context, dataset).await;
+        }
+
+        let store = connector.build_object_store();
+        // Datasets load concurrently, so checking for a store with other credentials and
+        // registering this one is a single step.
+        if let Some(session_context) = &self.datafusion_session_context {
+            register_sharepoint_store(
+                &session_context.runtime_env(),
+                &connector.store_url,
+                Arc::clone(&store),
+                store_fingerprint(&self.params, connector.kind, &connector.config),
+                dataset,
+            )?;
+        }
+        let layer = StoreRegistrationLayer {
+            url: registry_key_for(&connector.store_url),
+            store,
+        };
+        let table = connector.read_provider(context, dataset).await?;
+        Ok(SpiceTable::over(Arc::new(layer), table))
+    }
+}
+
+/// Registers the dataset's store with the session that scans it. An acceleration refresh
+/// scans in a session of its own, whose registry cannot build a `sharepoint://` store.
+#[derive(Debug)]
+struct StoreRegistrationLayer {
+    url: Url,
+    store: Arc<SharepointObjectStore>,
+}
+
+#[async_trait]
+impl TableLayer for StoreRegistrationLayer {
+    fn route<'a>(
+        &'a self,
+        walk: LayerWalk,
+        below: &'a Arc<dyn TableProvider>,
+    ) -> Option<&'a Arc<dyn TableProvider>> {
+        match walk {
+            LayerWalk::Read
+            | LayerWalk::CdcDetection
+            | LayerWalk::Source
+            | LayerWalk::Write
+            | LayerWalk::RetentionDelete
+            | LayerWalk::Index
+            | LayerWalk::Passthrough => Some(below),
+        }
+    }
+
+    async fn scan_with_args<'a>(
+        &self,
+        below: &Arc<dyn TableProvider>,
+        state: &dyn Session,
+        args: ScanArgs<'a>,
+    ) -> DataFusionResult<ScanResult> {
+        state.runtime_env().register_object_store(
+            &self.url,
+            Arc::clone(&self.store) as Arc<dyn object_store::ObjectStore>,
+        );
+        below.scan_with_args(state, args).await
+    }
 }
 
 /// Pull the file extension out of a SharePoint dataset URL, lowercased.
@@ -275,8 +315,11 @@ impl Sharepoint {
 /// scheme and the legacy `sharepoint:driveId:{id}/path:foo/bar.pdf`
 /// compact form — we just look at the last `.` after the last `/`. Returns
 /// `None` when the trailing segment has no extension (e.g. a folder URL
-/// or a name with no dot).
+/// or a name with no dot) or is the id of a drive.
 fn url_extension(from: &str) -> Option<String> {
+    if Url::parse(from).is_ok_and(|url| url.has_host() && is_drive_root(&url)) {
+        return None;
+    }
     let last_segment = from.rsplit('/').next()?;
     let dot = last_segment.rfind('.')?;
     let ext = &last_segment[dot + 1..];
@@ -434,13 +477,12 @@ fn register_sharepoint_store(
             return Err(DataConnectorError::InvalidConfiguration {
                 dataconnector: CONNECTOR_NAME.to_string(),
                 message: format!(
-                    "A SharePoint object store with different credentials or configuration is \
-                     already registered under '{key_url}'. Two SharePoint connectors with \
+                    "A SharePoint object store with different credentials or configuration \
+                     is already registered under '{key_url}'. Two SharePoint datasets with \
                      different effective config cannot share the same scheme+authority. \
                      Disambiguate by using a different drive form (e.g. \
-                     sharepoint://sites/{{site-id}} vs sharepoint://drives/{{drive-id}}) for \
-                     one of them, or align the connector params (tenant_id, client_id, \
-                     auth tokens, conflict_behavior, max_put_bytes) across the datasets."
+                     sharepoint://sites/{{site-id}} vs sharepoint://drives/{{drive-id}}) \
+                     for one of them, or align the connector params across the datasets."
                 ),
                 connector_component: ConnectorComponent::from(dataset),
                 source: Box::new(std::io::Error::new(
@@ -757,10 +799,7 @@ impl DataConnector for Sharepoint {
         dataset: &DatasetSpec,
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
         if Self::uses_object_store(dataset) {
-            return self
-                .listing_connector(dataset)?
-                .read_provider(context, dataset)
-                .await;
+            return self.listing_provider(context, dataset).await;
         }
         // Legacy path — metadata-listing table provider.
         let client = SharepointClient::new(Arc::clone(&self.client), &dataset.from)
@@ -786,11 +825,7 @@ impl DataConnector for Sharepoint {
         if !Self::uses_object_store(dataset) {
             return None;
         }
-        let connector = match self.listing_connector(dataset) {
-            Ok(c) => c,
-            Err(e) => return Some(Err(e)),
-        };
-        Some(connector.read_provider(context, dataset).await)
+        Some(self.listing_provider(context, dataset).await)
     }
 
     async fn metadata_provider(
@@ -839,14 +874,21 @@ impl DataConnector for Sharepoint {
         // first path segment on every operation, rather than binding one
         // drive per store instance. `sharepoint://me` is the one special
         // case where the drive is fixed.
-        let (store_url, kind, config) = parse_object_store_components(&self.params, dataset)?;
-        let fingerprint = store_fingerprint(&self.params, kind, &config);
-        let store = Arc::new(SharepointObjectStore::new(
-            Arc::clone(&self.client),
-            kind,
-            config,
-        ));
-        register_sharepoint_store(runtime_env, &store_url, store, fingerprint, dataset)?;
+        let connector = self.listing_connector(dataset)?;
+        if matches!(
+            connector.get_file_format_and_extension(dataset).await,
+            Ok((None, _))
+        ) {
+            // A text table reads through the store it holds.
+            return Ok(());
+        }
+        register_sharepoint_store(
+            runtime_env,
+            &connector.store_url,
+            connector.build_object_store(),
+            store_fingerprint(&self.params, connector.kind, &connector.config),
+            dataset,
+        )?;
         // Skip the default ListingTableConnector::register_object_stores: it routes through
         // SpiceObjectStoreRegistry::inner, which is a separate registry from runtime_env's
         // own store map, so it can never find stores registered via runtime_env.register_object_store().
@@ -967,33 +1009,9 @@ impl ListingTableConnector for SharepointListingConnector {
         use datafusion::execution::context::SessionContext;
         use runtime_object_store::registry::default_runtime_env;
 
-        // If the main Spice runtime is available, register the store on its
-        // SessionContext's RuntimeEnv. That is the same RuntimeEnv DataFusion
-        // uses when executing queries against the registered ListingTable, so
-        // the store lookup at scan time will succeed.
-        //
-        // Fingerprint collision is checked earlier in listing_connector() which
-        // returns a DataConnectorError on mismatch — by the time we reach here
-        // the store is either already registered with matching config or not yet
-        // registered, so a plain registration is safe.
-        //
-        // Record the fingerprint after registering so that listing_connector()'s
-        // collision check can find it on the next dataset — without this the map
-        // stays empty on the single-node path and the check never fires.
-        if let Some(ctx) = self.datafusion_session_context.clone() {
-            let key_url = registry_key_for(&self.store_url);
-            let fingerprint = store_fingerprint(&self.params, self.kind, &self.config);
-            let env_id = Arc::as_ptr(&ctx.runtime_env()) as usize;
-            let map_key = (env_id, key_url.clone());
-            let mut fps = SHAREPOINT_STORE_FINGERPRINTS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            fps.entry(map_key).or_insert_with(|| {
-                ctx.runtime_env()
-                    .register_object_store(&key_url, self.build_object_store());
-                fingerprint
-            });
-            return (*ctx).clone();
+        // `Sharepoint::listing_provider` registered the store with the runtime's session.
+        if let Some(ctx) = &self.datafusion_session_context {
+            return (**ctx).clone();
         }
 
         // Fallback for contexts where the runtime isn't wired in (e.g. tests,
@@ -1110,6 +1128,15 @@ mod tests {
     fn url_extension_none_when_no_dot() {
         assert!(url_extension("sharepoint://me/Documents/folder").is_none());
         assert!(url_extension("sharepoint://drives/id").is_none());
+        assert!(url_extension("sharepoint://users/ann@example.com").is_none());
+        assert_eq!(
+            url_extension("sharepoint://users/ann@example.com/n.txt").as_deref(),
+            Some("txt")
+        );
+        assert_eq!(
+            url_extension("sharepoint://me/n.txt").as_deref(),
+            Some("txt")
+        );
     }
 }
 

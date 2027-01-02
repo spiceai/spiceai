@@ -53,8 +53,7 @@ use graph_rs_sdk::{
 use object_store::{
     Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
     MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, Result as ObjectStoreResult, UploadPart,
-    path::{Path, PathPart},
+    PutResult, Result as ObjectStoreResult, UploadPart, path::Path,
 };
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -378,7 +377,7 @@ impl ObjectStore for SharepointObjectStore {
             e_tag: meta.e_tag.clone(),
             version: meta.version.clone(),
         };
-        options.check_preconditions(&object_meta)?;
+        check_preconditions(&options, &object_meta)?;
 
         let no_content = if options.head {
             Some(0..0)
@@ -414,6 +413,24 @@ impl ObjectStore for SharepointObjectStore {
             .await,
             location,
         )?;
+
+        // Microsoft Graph cannot make a download conditional on a version
+        // (https://learn.microsoft.com/en-us/graph/api/driveitem-get-content#request-headers),
+        // so the file must still be the requested one once its download has started.
+        if options.if_match.is_some() || options.version.is_some() {
+            let after = with_original_location(
+                head_drive_item(&self.client, &drive, &in_drive).await,
+                location,
+            )?;
+            check_preconditions(
+                &options,
+                &ObjectMeta {
+                    e_tag: after.e_tag,
+                    version: after.version,
+                    ..object_meta
+                },
+            )?;
+        }
 
         Ok(GetResult {
             payload: GetResultPayload::Stream(stream),
@@ -452,16 +469,9 @@ impl ObjectStore for SharepointObjectStore {
             .boxed()
     }
 
-    /// Lists objects recursively below `prefix`, matching the `ObjectStore`
-    /// trait contract: "all objects whose key starts with `prefix`"
-    /// (S3/GCS semantics), not "all objects inside a folder". Since
-    /// `object_store::Path` drops trailing slashes, we can't tell whether
-    /// the last segment of `prefix` is a folder name or a partial file
-    /// name — so we walk the parent folder, apply the last segment as a
-    /// name-prefix filter at that level only, and let the full-path
-    /// `starts_with` check drive the yield decision. Folders that match
-    /// the name-prefix are descended into recursively (BFS), with no
-    /// further name filtering at deeper levels.
+    /// Lists objects recursively below `prefix`, which matches whole path segments:
+    /// `notes` lists `notes/a.txt`, and not `notes-old/a.txt`. `prefix` can also name one
+    /// file, so the walk starts at its parent folder.
     ///
     /// Uses `async_stream::stream!` for readability: the generator has
     /// multiple early-exit branches on errors and a nested page loop,
@@ -472,12 +482,10 @@ impl ObjectStore for SharepointObjectStore {
         let client = Arc::clone(&self.client);
         let kind = self.kind;
         let full_prefix = prefix.cloned().unwrap_or_else(|| Path::from(""));
-        let (parent, name_filter) = split_prefix(&full_prefix, kind);
+        let parent = listing_root(&full_prefix, kind);
         Box::pin(async_stream::stream! {
-            let mut queue: std::collections::VecDeque<(Path, Option<String>)> =
-                std::collections::VecDeque::new();
-            queue.push_back((parent, name_filter));
-            while let Some((current, filter)) = queue.pop_front() {
+            let mut queue = std::collections::VecDeque::from([parent]);
+            while let Some(current) = queue.pop_front() {
                 let (drive, in_drive) = match resolve_static(kind, &current) {
                     Ok(r) => r,
                     Err(e) => { yield Err(e); return; }
@@ -487,21 +495,16 @@ impl ObjectStore for SharepointObjectStore {
                     match page {
                         Ok(batch) => {
                             for item in batch {
-                                if let Some(f) = filter.as_deref()
-                                    && !item.name.starts_with(f)
-                                {
-                                    continue;
-                                }
                                 let child = match child_location(&current, &item.name) {
                                     Ok(child) => child,
                                     Err(e) => { yield Err(e); return; }
                                 };
+                                if !child.prefix_matches(&full_prefix) {
+                                    continue;
+                                }
                                 if item.is_folder {
-                                    // Once we've descended past the name-
-                                    // filter level, the full-path starts_with
-                                    // check below is all we need.
-                                    queue.push_back((child, None));
-                                } else if child.as_ref().starts_with(full_prefix.as_ref()) {
+                                    queue.push_back(child);
+                                } else {
                                     yield item.into_object_meta(&current);
                                 }
                             }
@@ -551,6 +554,35 @@ impl ObjectStore for SharepointObjectStore {
     }
 }
 
+/// [`GetOptions::check_preconditions`], for eTags that hold a comma.
+///
+/// That method splits a condition at every comma, and each SharePoint eTag holds one
+/// (`"{GUID},2"`), so it never finds the object's own tag. A condition that is exactly
+/// that tag is replaced with `*`, which matches any object.
+///
+/// It does not compare `version` either. Microsoft Graph serves only the current version of
+/// a file, so a read of another one is refused.
+fn check_preconditions(options: &GetOptions, meta: &ObjectMeta) -> ObjectStoreResult<()> {
+    if options.version.is_some() && options.version != meta.version {
+        return Err(object_store::Error::Precondition {
+            path: meta.location.to_string(),
+            source: format!(
+                "the file changed: version {} was requested, and it is now {}",
+                options.version.as_deref().unwrap_or_default(),
+                meta.version.as_deref().unwrap_or("unknown")
+            )
+            .into(),
+        });
+    }
+    let mut options = options.clone();
+    for condition in [&mut options.if_match, &mut options.if_none_match] {
+        if condition.is_some() && *condition == meta.e_tag {
+            *condition = Some("*".to_string());
+        }
+    }
+    options.check_preconditions(meta)
+}
+
 /// Concatenate a [`PutPayload`] into a single owned buffer, refusing
 /// payloads larger than `max_put_bytes`. Uses checked addition so a
 /// payload whose chunk lengths sum past `usize::MAX` is rejected up
@@ -582,34 +614,19 @@ fn payload_to_bytes(payload: &PutPayload, max_put_bytes: usize) -> ObjectStoreRe
     Ok(buf)
 }
 
-/// Split an `ObjectStore::list` prefix into `(parent_folder, name_filter)`
-/// so the driver can walk the parent and apply a starts-with filter on
-/// the first-level children. Empty prefix returns `(root, None)`.
-///
-/// For kinded stores (`DriveKind::Drives`/`Sites`/`Users`/`Groups`), the
-/// first path segment is the drive/site/etc. id — it's not a filterable
-/// name. Listing `Path::from("{drive-id}")` (a single segment that *is*
-/// the drive root) must yield `(parent="{drive-id}", filter=None)` so
-/// `resolve_static` can find the drive id; otherwise the drive root
-/// would resolve as "missing drive id".
-fn split_prefix(prefix: &Path, kind: Option<DriveKind>) -> (Path, Option<String>) {
-    let parts: Vec<PathPart<'_>> = prefix.parts().collect();
-    let reserved_segments = usize::from(kind.is_some());
-    if parts.len() <= reserved_segments {
-        // Prefix is at or above the drive-root level — list everything
-        // under that drive (or under root for `Me`).
-        return (prefix.clone(), None);
-    }
-    let Some((last, head)) = parts.split_last() else {
-        // Unreachable: `parts.len() > reserved_segments >= 0` above
-        // guarantees at least one element, but avoid `expect()` to
-        // satisfy `clippy::expect_used`.
-        return (prefix.clone(), None);
+/// The folder an `ObjectStore::list` of `prefix` starts at: the parent of its last segment,
+/// or `prefix` itself at the root of a drive. For kinded stores
+/// (`DriveKind::Drives`/`Sites`/`Users`/`Groups`), the first segment is the id of the drive,
+/// which `resolve_static` needs.
+fn listing_root(prefix: &Path, kind: Option<DriveKind>) -> Path {
+    let segments = prefix.parts().count();
+    let drive_segments = usize::from(kind.is_some());
+    let kept = if segments > drive_segments {
+        segments - 1
+    } else {
+        segments
     };
-    (
-        head.iter().cloned().collect(),
-        Some(last.as_ref().to_string()),
-    )
+    prefix.parts().take(kept).collect()
 }
 
 fn resolve_range(range: &GetRange, total_size: u64) -> std::ops::Range<u64> {
@@ -1348,6 +1365,53 @@ fn graph_err(e: &graph_rs_sdk::GraphFailure) -> object_store::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn meta_tagged(e_tag: &str) -> ObjectMeta {
+        ObjectMeta {
+            location: Path::from("a.csv"),
+            last_modified: DateTime::UNIX_EPOCH,
+            size: 1,
+            e_tag: Some(e_tag.to_string()),
+            version: None,
+        }
+    }
+
+    #[test]
+    fn preconditions_compare_a_whole_etag_that_holds_a_comma() {
+        let listed = r#""{A218B307-2295-4A5D-8D78-F15C499CF513},1""#;
+        let replaced = r#""{A218B307-2295-4A5D-8D78-F15C499CF513},2""#;
+        let if_match = GetOptions::new().with_if_match(Some(listed));
+        let if_none_match = GetOptions::new().with_if_none_match(Some(listed));
+
+        check_preconditions(&if_match, &meta_tagged(listed)).expect("the same version matches");
+        assert!(matches!(
+            check_preconditions(&if_match, &meta_tagged(replaced)),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        assert!(matches!(
+            check_preconditions(&if_none_match, &meta_tagged(listed)),
+            Err(object_store::Error::NotModified { .. })
+        ));
+        check_preconditions(&if_none_match, &meta_tagged(replaced))
+            .expect("another version is a modified one");
+    }
+
+    #[test]
+    fn preconditions_compare_the_version() {
+        let read = GetOptions::new().with_version(Some("c1"));
+        let meta = |version: Option<&str>| ObjectMeta {
+            version: version.map(str::to_string),
+            ..meta_tagged("e1")
+        };
+
+        check_preconditions(&read, &meta(Some("c1"))).expect("the same version matches");
+        for other in [Some("c2"), None] {
+            assert!(matches!(
+                check_preconditions(&read, &meta(other)),
+                Err(object_store::Error::Precondition { .. })
+            ));
+        }
+    }
 
     #[test]
     fn graph_path_root_is_empty() {

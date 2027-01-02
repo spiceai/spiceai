@@ -189,3 +189,5 @@ Tests silently skip when the required env vars are not set.
   keyed on the dataset's `sharepoint://…` URL. The blanket
   `ListingTableConnector` implementation then picks up the pre-registered
   store when building the `ListingTable`.
+  `StoreRegistrationLayer` registers it again with each session that scans the
+  table, because an acceleration refresh scans in a session of its own.

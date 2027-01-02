@@ -109,52 +109,14 @@ const PARTITION_INFER_FILE_LIMIT: usize = 10;
 /// publish an incomplete schema for that full scan.
 const ORC_COLLECTION_SCHEMA_INFER_FILE_LIMIT: usize = 10_000;
 
-/// Where [`ListingSuffix`] was resolved from. Display and secret-masking
-/// follow this origin rather than comparing the suffix string to a parameter:
-/// a secret `file_format: csv` still lists as the hardcoded `.csv`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListingSuffixOrigin {
-    /// Configured `file_extension`.
-    FileExtension,
-    /// Fallback `.{file_format}` for document and unknown formats.
-    FileFormat,
-    /// Path suffix or a structured format's hardcoded default (for example `.csv`).
-    Default,
-}
-
-/// The listing suffix [`ListingTableConnector::get_file_format_and_extension`]
-/// resolved, plus the parameter that produced it when one did.
+/// The listing suffix [`ListingTableConnector::get_file_format_and_extension`] resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListingSuffix {
-    value: String,
-    origin: ListingSuffixOrigin,
-}
+pub struct ListingSuffix(String);
 
 impl ListingSuffix {
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.value
-    }
-
-    /// How this suffix should appear in a user-facing error or warning.
-    #[must_use]
-    fn display(&self, params: &Parameters) -> String {
-        match self.origin {
-            ListingSuffixOrigin::FileExtension => {
-                params.display_value("file_extension", &self.value)
-            }
-            ListingSuffixOrigin::FileFormat => params.display_value("file_format", &self.value),
-            ListingSuffixOrigin::Default => self.value.clone(),
-        }
-    }
-
-    #[must_use]
-    fn secret_source<'a>(&self, params: &'a Parameters) -> Option<&'a str> {
-        match self.origin {
-            ListingSuffixOrigin::FileExtension => params.secret_source("file_extension"),
-            ListingSuffixOrigin::FileFormat => params.secret_source("file_format"),
-            ListingSuffixOrigin::Default => None,
-        }
+        &self.0
     }
 }
 
@@ -162,37 +124,37 @@ impl Deref for ListingSuffix {
     type Target = str;
 
     fn deref(&self) -> &str {
-        &self.value
+        &self.0
     }
 }
 
 impl AsRef<str> for ListingSuffix {
     fn as_ref(&self) -> &str {
-        &self.value
+        &self.0
     }
 }
 
 impl Display for ListingSuffix {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.value)
+        f.write_str(&self.0)
     }
 }
 
 impl PartialEq<str> for ListingSuffix {
     fn eq(&self, other: &str) -> bool {
-        self.value == other
+        self.0 == other
     }
 }
 
 impl PartialEq<&str> for ListingSuffix {
     fn eq(&self, other: &&str) -> bool {
-        self.value == *other
+        self.0 == *other
     }
 }
 
 impl PartialEq<String> for ListingSuffix {
     fn eq(&self, other: &String) -> bool {
-        self.value == *other
+        self.0 == *other
     }
 }
 
@@ -1272,15 +1234,7 @@ pub trait ListingTableConnector: DataConnector {
 
         let table =
             ObjectStoreMetadataTable::try_new(store, &store_url, Some(extension.to_string()))
-                .map_err(|source| {
-                    invalid_file_extension_error(
-                        format!("{self}"),
-                        dataset,
-                        self.get_params(),
-                        &extension,
-                        source,
-                    )
-                })?;
+                .map_err(|source| unusable_source_error(format!("{self}"), dataset, source))?;
         Ok(table as Arc<dyn TableProvider>)
     }
 
@@ -1573,7 +1527,7 @@ pub trait ListingTableConnector: DataConnector {
             (Some(format), _) if is_document_file_format(format) => {
                 Ok((
                     None,
-                    file_format_listing_extension(
+                    listing_extension(
                         configured_extension.as_ref(),
                         path_extension.as_ref(),
                         &format!(".{format}"),
@@ -1606,7 +1560,7 @@ pub trait ListingTableConnector: DataConnector {
                             );
                             Ok((
                                 None,
-                                file_format_listing_extension(
+                                listing_extension(
                                     configured_extension.as_ref(),
                                     path_extension.as_ref(),
                                     &format!(".{format}"),
@@ -1631,7 +1585,7 @@ pub trait ListingTableConnector: DataConnector {
                         );
                         Ok((
                             None,
-                            file_format_listing_extension(
+                            listing_extension(
                                 configured_extension.as_ref(),
                                 path_extension.as_ref(),
                                 &format!(".{format}"),
@@ -1655,10 +1609,7 @@ pub trait ListingTableConnector: DataConnector {
             let (file_format, suffix) = result?;
             Ok((
                 file_format,
-                ListingSuffix {
-                    value: format_selected_listing_extension(suffix.as_str()),
-                    origin: suffix.origin,
-                },
+                ListingSuffix(format_selected_listing_extension(suffix.as_str())),
             ))
         } else {
             result
@@ -1980,15 +1931,7 @@ pub trait ListingTableConnector: DataConnector {
                 content_formatter,
                 metadata_columns,
             )
-            .map_err(|source| {
-                invalid_file_extension_error(
-                    format!("{self}"),
-                    dataset,
-                    self.get_params(),
-                    extension,
-                    source,
-                )
-            })?,
+            .map_err(|source| unusable_source_error(format!("{self}"), dataset, source))?,
         ))
     }
 
@@ -2604,32 +2547,16 @@ fn resolve_file_compression_type(
     Ok(detected_compression.unwrap_or(FileCompressionType::UNCOMPRESSED))
 }
 
-/// Configuration error for an unusable listing suffix.
-///
-/// Masking follows [`ListingSuffix`] origin: a secret `file_format` that
-/// became `.{format}` is shown as its `${ store:key }` reference, and the
-/// regex compiler error is replaced so the resolved pattern cannot leak
-/// through [`std::error::Error::source`].
-fn invalid_file_extension_error(
+/// Configuration error for a text dataset or metadata table whose `from` cannot be read.
+fn unusable_source_error(
     dataconnector: String,
     dataset: &DatasetSpec,
-    params: &Parameters,
-    suffix: &ListingSuffix,
     source: Box<dyn std::error::Error + Send + Sync>,
 ) -> crate::DataConnectorError {
-    let displayed = suffix.display(params);
-    let source = if suffix.secret_source(params).is_some() {
-        "invalid regex".into()
-    } else {
-        source
-    };
     crate::DataConnectorError::InvalidConfiguration {
         dataconnector,
         connector_component: ConnectorComponent::from(dataset),
-        message: format!(
-            "Invalid file extension ({displayed}) for source ({})",
-            dataset.name
-        ),
+        message: format!("Invalid `from` for dataset '{}': {source}", dataset.name),
         source,
     }
 }
@@ -2651,57 +2578,21 @@ fn listing_extension(
     default_extension: &str,
     file_compression_type: FileCompressionType,
 ) -> ListingSuffix {
-    listing_suffix(
-        configured_extension,
-        path_extension,
-        default_extension,
-        file_compression_type,
-        ListingSuffixOrigin::Default,
-    )
-}
-
-fn file_format_listing_extension(
-    configured_extension: Option<&ParsedFileExtension>,
-    path_extension: Option<&ParsedFileExtension>,
-    default_extension: &str,
-    file_compression_type: FileCompressionType,
-) -> ListingSuffix {
-    listing_suffix(
-        configured_extension,
-        path_extension,
-        default_extension,
-        file_compression_type,
-        ListingSuffixOrigin::FileFormat,
-    )
-}
-
-fn listing_suffix(
-    configured_extension: Option<&ParsedFileExtension>,
-    path_extension: Option<&ParsedFileExtension>,
-    default_extension: &str,
-    file_compression_type: FileCompressionType,
-    fallback_origin: ListingSuffixOrigin,
-) -> ListingSuffix {
     if let Some(extension) = configured_extension {
-        return ListingSuffix {
-            value: extension.file_extension.clone(),
-            origin: ListingSuffixOrigin::FileExtension,
-        };
+        return ListingSuffix(extension.file_extension.clone());
     }
 
     if let Some(extension) = path_extension
         && extension.format_extension.as_deref() == Some(default_extension.trim_start_matches('.'))
     {
-        return ListingSuffix {
-            value: extension.file_extension.clone(),
-            origin: ListingSuffixOrigin::Default,
-        };
+        return ListingSuffix(extension.file_extension.clone());
     }
 
-    ListingSuffix {
-        value: format!("{}{}", default_extension, file_compression_type.get_ext()),
-        origin: fallback_origin,
-    }
+    ListingSuffix(format!(
+        "{}{}",
+        default_extension,
+        file_compression_type.get_ext()
+    ))
 }
 
 /// Whether `format` decodes text values into the file schema's types (JSON and CSV), which it
@@ -4585,42 +4476,6 @@ mod tests {
         out
     }
 
-    fn secret_invalid_file_extension_connector(
-        format: &str,
-    ) -> (TestConnector, DatasetSpec, tempfile::TempDir) {
-        const CANARY: &str = ".CANARYPGPW7731[";
-        const REFERENCE: &str = "${ env:SECRET }";
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("notes.txt"), "hello").expect("write listed object");
-        let connector = TestConnector {
-            params: Parameters::new(
-                to_secret_map(HashMap::from([
-                    ("file_format".to_string(), format.to_string()),
-                    ("file_extension".to_string(), CANARY.to_string()),
-                ]))
-                .into_iter()
-                .collect(),
-                "test",
-                TEST_PARAMETERS,
-            )
-            .with_secret_sources(HashMap::from([(
-                "file_extension".to_string(),
-                REFERENCE.to_string(),
-            )])),
-        };
-        let dataset = DatasetSpec::new(
-            format!("file://{}/", dir.path().display()),
-            TableReference::bare("test"),
-        );
-        (connector, dataset, dir)
-    }
-
-    fn assert_invalid_file_extension_hides_secret(err: &DataConnectorError) {
-        const CANARY: &str = "CANARYPGPW7731";
-        const REFERENCE: &str = "${ env:SECRET }";
-        assert_error_hides_canary(err, CANARY, REFERENCE);
-    }
-
     fn assert_error_hides_canary(err: &DataConnectorError, canary: &str, reference: &str) {
         let chain = error_chain_text(err);
         let debug = format!("{err:?}");
@@ -4638,75 +4493,70 @@ mod tests {
         );
     }
 
+    /// A suffix is compared as text, so any value loads, and the error for a `from` that cannot
+    /// be read does not hold it.
     #[tokio::test]
-    async fn test_secret_file_extension_text_does_not_echo_value() {
-        let (connector, dataset, _dir) = secret_invalid_file_extension_connector("text");
-        let url = connector
-            .get_object_store_url(&dataset, None)
-            .expect("directory url");
-        let (_file_format, extension) = connector
-            .get_file_format_and_extension(&dataset)
-            .await
-            .expect("text plus file_extension must resolve");
-        let err = connector
-            .create_text_table(&dataset, &url, &extension, Some("text"))
-            .await
-            .expect_err("invalid secret-derived file_extension must fail text table setup");
-        assert_invalid_file_extension_hides_secret(&err);
-    }
-
-    #[tokio::test]
-    async fn test_secret_file_extension_csv_does_not_echo_value() {
-        let (connector, dataset, _dir) = secret_invalid_file_extension_connector("csv");
-        let err = connector
-            .construct_metadata_provider(&dataset)
-            .await
-            .expect_err("invalid secret-derived file_extension must fail metadata setup");
-        assert_invalid_file_extension_hides_secret(&err);
-    }
-
-    #[tokio::test]
-    async fn test_secret_file_format_text_fallthrough_does_not_echo_value() {
-        const CANARY: &str = "secret123[";
-        const REFERENCE: &str = "${ env:SECRET }";
+    async fn test_secret_listing_suffix_is_not_in_a_text_table_error() {
+        const CANARY: &str = "canarypgpw7731";
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("notes.txt"), "hello").expect("write listed object");
-        let connector = TestConnector {
-            params: Parameters::new(
-                to_secret_map(HashMap::from([(
-                    "file_format".to_string(),
-                    CANARY.to_string(),
-                )]))
-                .into_iter()
-                .collect(),
-                "test",
-                TEST_PARAMETERS,
-            )
-            .with_secret_sources(HashMap::from([(
-                "file_format".to_string(),
-                REFERENCE.to_string(),
-            )])),
-        };
-        let dataset = DatasetSpec::new(
-            format!("file://{}/", dir.path().display()),
-            TableReference::bare("test"),
-        );
-        let url = connector
-            .get_object_store_url(&dataset, None)
-            .expect("directory url");
-        let (file_format, extension) = connector
-            .get_file_format_and_extension(&dataset)
-            .await
-            .expect("secret-derived unknown file_format must fall through to text");
-        assert!(
-            file_format.is_none(),
-            "unknown file_format must use the text-table path"
-        );
-        let err = connector
-            .create_text_table(&dataset, &url, &extension, None)
-            .await
-            .expect_err("invalid secret-derived file_format suffix must fail text table setup");
-        assert_error_hides_canary(&err, "secret123", REFERENCE);
+        for (param, format) in [("file_extension", Some("text")), ("file_format", None)] {
+            let mut params = HashMap::from([(param.to_string(), format!("{CANARY}["))]);
+            if let Some(format) = format {
+                params.insert("file_format".to_string(), format.to_string());
+            }
+            let connector = TestConnector {
+                params: Parameters::new(
+                    to_secret_map(params).into_iter().collect(),
+                    "test",
+                    TEST_PARAMETERS,
+                )
+                .with_secret_sources(HashMap::from([(
+                    param.to_string(),
+                    "${ env:SECRET }".to_string(),
+                )])),
+            };
+            let dataset = DatasetSpec::new(
+                format!("file://{}/", dir.path().display()),
+                TableReference::bare("test"),
+            );
+            let url = connector
+                .get_object_store_url(&dataset, None)
+                .expect("directory url");
+            let (file_format, extension) = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect("the suffix resolves");
+            assert!(
+                file_format.is_none(),
+                "{param} must use the text-table path"
+            );
+            assert!(extension.contains(CANARY), "{param} must be the suffix");
+
+            connector
+                .create_text_table(&dataset, &url, &extension, format)
+                .await
+                .expect("any suffix loads");
+            connector
+                .construct_metadata_provider(&dataset)
+                .await
+                .expect("any suffix loads");
+
+            let refused = Url::parse("sftp://host/a%23b/").expect("valid url");
+            let err = connector
+                .create_text_table(&dataset, &refused, &extension, format)
+                .await
+                .expect_err("a name SFTP would ask for in another spelling");
+            let message = err.to_string();
+            assert!(
+                message.contains("Invalid `from` for dataset 'test': ")
+                    && message.contains("over FTP or SFTP"),
+                "{message}"
+            );
+            let chain = error_chain_text(&err);
+            assert!(!chain.contains(CANARY), "{chain}");
+            assert!(!format!("{err:?}").contains(CANARY), "{err:?}");
+        }
     }
 
     #[tokio::test]
