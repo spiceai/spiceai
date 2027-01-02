@@ -4563,15 +4563,29 @@ impl DataFusion {
         // The exports acknowledged at the dataset's ingest log commit to the table before it
         // goes. The log closes once the table is gone, so that no export opens it again.
         crate::otlp_staging::commit_ingest_log_before_removal(self, dataset_name).await;
-        if self.ctx.table_exist(dataset_name.clone()).unwrap_or(false)
-            && let Err(e) = self.ctx.deregister_table(dataset_name.clone())
-        {
-            return UnableToDeleteTableSnafu {
-                reason: e.to_string(),
+        let removed = if self.ctx.table_exist(dataset_name.clone()).unwrap_or(false) {
+            match self.ctx.deregister_table(dataset_name.clone()) {
+                Ok(removed) => removed,
+                Err(e) => {
+                    return UnableToDeleteTableSnafu {
+                        reason: e.to_string(),
+                    }
+                    .fail();
+                }
             }
-            .fail();
-        }
+        } else {
+            None
+        };
         crate::otlp_staging::close_ingest_log(self, dataset_name).await;
+        // The table took writes after its generation drained, the log's commits above among
+        // them. What those that committed by now queued ends before another table opens on
+        // the same storage.
+        if let Some(accelerator) = removed
+            .as_ref()
+            .and_then(|table| accelerated_table_of(table, AcceleratedTable::get_accelerator))
+        {
+            quiesce_cayenne_maintenance(&accelerator).await;
+        }
         self.fence_ingest_cache(dataset_name, false);
 
         let resolved = resolve_table_reference(dataset_name.clone());

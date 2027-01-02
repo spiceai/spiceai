@@ -658,11 +658,12 @@ pub fn extract_cayenne_write_target(
 /// serves from — the provider itself, each partition of a partitioned table, and
 /// what a poly or upsert-dedup wrapper writes to — and wait for maintenance they
 /// already started, but for a mem-tier checkpoint tick already past its check
-/// (see `CayenneTableProvider::quiesce`).
+/// and for what writes queue meanwhile (see `CayenneTableProvider::quiesce`).
 ///
-/// Called when a dataset generation is drained for replacement or removal: the
-/// replacement opens the same table on the same catalog, and nothing in memory
-/// serializes the two instances' maintenance (#11581). Every instance is
+/// Called when a dataset generation is drained for replacement or removal, and
+/// again once its table is deregistered, for what the writes in between queued:
+/// the replacement opens the same table on the same catalog, and nothing in
+/// memory serializes the two instances' maintenance (#11581). Every instance is
 /// quiesced at once, and the wait is not bounded: a drain publishes completion
 /// only once the work it drains has ended, and a pass still running when the
 /// replacement starts is exactly the overlap this exists to prevent. The drain

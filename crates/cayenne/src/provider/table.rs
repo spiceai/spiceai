@@ -11173,6 +11173,15 @@ fn cold_gc_delete_failed_message(
     )
 }
 
+/// How much of the post-write maintenance that writes queue a drain waits for.
+#[derive(Clone, Copy)]
+enum PostWriteDrain {
+    /// All of it, until none is queued. Ends only once the writes do.
+    UntilIdle,
+    /// What was queued before the drain got to it. Ends while writes go on.
+    QueuedSoFar,
+}
+
 impl CayenneTableProvider {
     pub(crate) fn metadata_catalog(&self) -> &Arc<dyn MetadataCatalog> {
         &self.catalog
@@ -38550,7 +38559,8 @@ impl CayenneTableProvider {
     /// interleave with the replacement's maintenance — the duplicate-row race of
     /// #11581 — and a sweep run from this instance's scan pins could delete a
     /// directory the replacement is reading. After this returns no maintenance
-    /// of this instance will start, since every scheduler and periodic tick
+    /// of this instance will start, but for the loop that applies what writes
+    /// queue (see below), since every scheduler and periodic tick
     /// checks the flag set here, and, with one exception, none is still running:
     /// the drain below waits out a pass that was already running, including one
     /// holding `compaction_lock`, and every compaction trigger and cold-tier
@@ -38583,8 +38593,13 @@ impl CayenneTableProvider {
     /// rebuild, and queued retention, statistics and listing-refresh passes.
     ///
     /// Reads and writes through this instance keep working; only maintenance
-    /// stops. Idempotent. Callers must not hold `write_lock` or
-    /// `compaction_lock`.
+    /// stops. Statistics, listing refreshes and retention that a write queues
+    /// after the close are not waited for, and the loop that write starts
+    /// applies them later. A caller whose writes go on therefore calls this
+    /// again once they stopped, before another instance opens the table: one
+    /// opened earlier would start from a row count short of those writes. A
+    /// loop already started can still run once more and find nothing queued.
+    /// Idempotent. Callers must not hold `write_lock` or `compaction_lock`.
     pub async fn quiesce(&self) {
         let already_closed = self.maintenance_closed.swap(true, Ordering::SeqCst);
         // Ends the maintenance waits that subscribe to `maintenance_close`
@@ -38595,10 +38610,10 @@ impl CayenneTableProvider {
         // Pairs with `maintenance_still_admitted`: a task claimed after this point
         // sees the close; one claimed before it is visible to the drain below.
         std::sync::atomic::fence(Ordering::SeqCst);
-        if let Err(error) = self.drain_in_flight_maintenance().await {
-            // The flag is set and every wait in the drain still ran, so nothing
-            // is running or will start; only a queued retention/statistics pass
-            // failed.
+        if let Err(error) = self.drain_maintenance(PostWriteDrain::QueuedSoFar).await {
+            // The flag is set and every wait in the drain still ran, so no
+            // maintenance but what writes queue is running or will start; only
+            // a queued retention/statistics pass failed.
             tracing::debug!(
                 target: "cayenne::compaction",
                 table = self.table_metadata.table_name.as_str(),
@@ -38613,8 +38628,8 @@ impl CayenneTableProvider {
         while self.maintenance_ticks_running.load(Ordering::SeqCst) != 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        // The drain persisted every queued write's statistics; the NDV
-        // sketches those left below the publish threshold are only in memory.
+        // The drain persisted the statistics queued before its last pass; the
+        // NDV sketches those left below the publish threshold are only in memory.
         self.publish_carried_ndv_unless_busy().await;
         if !already_closed {
             tracing::debug!(
@@ -38653,6 +38668,17 @@ impl CayenneTableProvider {
     /// in-process reopen behave like a clean restart.
     #[doc(hidden)]
     pub async fn drain_in_flight_maintenance(&self) -> CatalogResult<()> {
+        self.drain_maintenance(PostWriteDrain::UntilIdle).await
+    }
+
+    async fn drain_maintenance(&self, post_write: PostWriteDrain) -> CatalogResult<()> {
+        let post_write_pending = || match post_write {
+            PostWriteDrain::UntilIdle => self
+                .post_write_maintenance
+                .scheduled
+                .load(Ordering::Acquire),
+            PostWriteDrain::QueuedSoFar => false,
+        };
         // A failed flush is reported only after every wait below: returning
         // early would leave a detached pass running behind a caller that
         // believes the instance is quiet — the overlap `quiesce` exists to stop.
@@ -38660,7 +38686,11 @@ impl CayenneTableProvider {
         loop {
             loop {
                 // Retention / stats / listing-refresh loop (has its own barrier).
-                if let Err(error) = self.flush_pending_maintenance().await {
+                let flushed = match post_write {
+                    PostWriteDrain::UntilIdle => self.flush_pending_maintenance().await,
+                    PostWriteDrain::QueuedSoFar => self.flush_maintenance_queued_so_far().await,
+                };
+                if let Err(error) = flushed {
                     flush_error.get_or_insert(error);
                 }
                 // Fire-and-forget compaction / orphan-DV sweep / inline checkpoint
@@ -38672,11 +38702,7 @@ impl CayenneTableProvider {
                 }
                 // A drained compaction/sweep may have re-queued maintenance; repeat
                 // until a full pass finds nothing pending.
-                if self
-                    .post_write_maintenance
-                    .scheduled
-                    .load(Ordering::Acquire)
-                {
+                if post_write_pending() {
                     continue;
                 }
                 break;
@@ -38697,14 +38723,15 @@ impl CayenneTableProvider {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             // Drain again until a barrier finds nothing scheduled.
-            if !self.detached_maintenance_scheduled()
-                && !self
-                    .post_write_maintenance
-                    .scheduled
-                    .load(Ordering::Acquire)
-            {
+            if !self.detached_maintenance_scheduled() && !post_write_pending() {
                 break;
             }
+        }
+        // What the passes waited for above have queued.
+        if matches!(post_write, PostWriteDrain::QueuedSoFar)
+            && let Err(error) = self.flush_maintenance_queued_so_far().await
+        {
+            flush_error.get_or_insert(error);
         }
         // And behind a scheduled orphan sweep.
         drop(self.orphan_sweep_running.lock().await);
@@ -39817,6 +39844,7 @@ impl CayenneTableProvider {
     /// is draining queued work.
     pub async fn flush_pending_maintenance(&self) -> CatalogResult<()> {
         loop {
+            let pass = self.post_write_maintenance.pass.lock().await;
             // A retention pass owed by a backed-off retry is not in the queued
             // state; fold it in so the drain runs (and reports) it rather than
             // returning `Ok` with retention still outstanding. Re-read every
@@ -39835,6 +39863,7 @@ impl CayenneTableProvider {
                     .await?;
                 continue;
             }
+            drop(pass);
             if !self
                 .post_write_maintenance
                 .scheduled
@@ -39859,6 +39888,25 @@ impl CayenneTableProvider {
             // but we can spin until it finishes its current pass.
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    /// Apply the maintenance that was queued before this call, and wait for a
+    /// pass already applying some of it. What writes queue meanwhile is left to
+    /// the background loop they start, so this ends however fast they come.
+    async fn flush_maintenance_queued_so_far(&self) -> CatalogResult<()> {
+        let _pass = self.post_write_maintenance.pass.lock().await;
+        let mut state = self.post_write_maintenance.take_state();
+        // Read under the lock: the pass waited for may have failed.
+        state.retention_requested |= self
+            .post_write_maintenance
+            .retention_backoff
+            .lock()
+            .retry_owed();
+        if state.is_empty() {
+            return Ok(());
+        }
+        self.run_maintenance_state(state, RetentionFailureAction::ReturnError)
+            .await
     }
 
     /// Apply one snapshot of accumulated maintenance state.
@@ -40177,12 +40225,14 @@ impl CayenneTableProvider {
         loop {
             tokio::time::sleep(debounce).await;
 
+            let pass = self.post_write_maintenance.pass.lock().await;
             let state = self.post_write_maintenance.take_state();
-
-            if let Err(e) = self
+            let applied = self
                 .run_maintenance_state(state, RetentionFailureAction::Requeue)
-                .await
-            {
+                .await;
+            drop(pass);
+
+            if let Err(e) = applied {
                 tracing::error!(
                     table = self.table_metadata.table_name.as_str(),
                     "Post-write maintenance failed: {e}"
@@ -78224,6 +78274,77 @@ mod tests {
         assert_eq!(
             collect_id_value_pairs(&ctx, &provider, table_name).await,
             vec![(0, 0), (1, 10), (2, 20), (3, 30)]
+        );
+    }
+
+    /// Makes every maintenance pass that has statistics to apply be followed by a
+    /// write, which queues statistics for another one, until `stop`.
+    fn write_during_every_maintenance_pass(
+        provider: &CayenneTableProvider,
+        written: &Arc<AtomicI64>,
+        stop: &Arc<AtomicBool>,
+    ) {
+        let table = provider.clone_for_write();
+        let (written, stop) = (Arc::clone(written), Arc::clone(stop));
+        *provider.test_pre_maintenance_statistics_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                write_during_every_maintenance_pass(&table, &written, &stop);
+                let id = written.fetch_add(1, Ordering::AcqRel);
+                insert_batch(&table, id_value_batch(table.table_schema(), &[id], &[id])).await;
+            })
+        }));
+    }
+
+    /// A table takes writes until the one that replaces it is in place, so
+    /// `quiesce` must end while they go on. What they queue after it is not lost:
+    /// the persisted count, which the replacement opens with, has every row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quiesce_ends_while_writes_go_on_and_their_rows_are_counted() {
+        let ctx = SessionContext::new();
+        let (provider, catalog, _tmp) =
+            create_append_only_table("quiesce_while_writes_go_on", ctx.runtime_env()).await;
+        let (written, stop) = (
+            Arc::new(AtomicI64::new(1)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        write_during_every_maintenance_pass(&provider, &written, &stop);
+        insert_batch(
+            &provider,
+            id_value_batch(provider.table_schema(), &[0], &[0]),
+        )
+        .await;
+
+        let quiesced = tokio::time::timeout(Duration::from_secs(10), provider.quiesce())
+            .await
+            .is_ok();
+        stop.store(true, Ordering::Release);
+        let settled = write_driven_maintenance_settles(&provider).await;
+        *provider.test_pre_maintenance_statistics_hook.lock() = None;
+        // No pass runs or waits any more, so this write has to start one.
+        let id = written.fetch_add(1, Ordering::AcqRel);
+        insert_batch(
+            &provider,
+            id_value_batch(provider.table_schema(), &[id], &[id]),
+        )
+        .await;
+        let settled_again = write_driven_maintenance_settles(&provider).await;
+        assert_eq!(
+            (quiesced, settled, settled_again),
+            (true, true, true),
+            "`quiesce` ends, and so does the maintenance of the writes during and after it"
+        );
+
+        let persisted = catalog
+            .get_table_statistics(&provider.table_metadata.table_id)
+            .await
+            .expect("read table statistics")
+            .expect("table statistics exist");
+        assert_eq!(
+            (persisted.num_rows, persisted.num_rows_exact),
+            (written.load(Ordering::Acquire), true)
         );
     }
 
