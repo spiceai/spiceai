@@ -51,6 +51,7 @@ limitations under the License.
 //! result.
 
 mod adapter;
+pub(crate) mod carried;
 mod dictionary;
 mod in_memory;
 mod rewrite;

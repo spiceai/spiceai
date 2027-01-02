@@ -1120,6 +1120,7 @@ async fn a_merge_reads_files_replaced_after_it_listed_them() {
             &SortedScanOrdering::None,
             &provider.subset_rewrite_order(),
             &[picked],
+            &[],
         )
         .await
         .expect("plan the merge");

@@ -1002,6 +1002,7 @@ impl CayenneTableProvider {
                     )),
                     file_stats.as_ref().map(|stats| Arc::clone(stats) as _),
                     write_schema,
+                    &[],
                 )
                 .await?;
             self.sync_local_snapshot_dir(&new_snapshot_id)

@@ -217,6 +217,9 @@ use vortex_datafusion::VortexWriteObserver;
 static LIGHT_FIRST_MERGE: LazyLock<bool> =
     LazyLock::new(|| std::env::var("SPICED_TEST_LIGHT_FIRST_MERGE").as_deref() == Ok("1"));
 
+static MERGE_REUSE_JSON_KEYS: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("SPICED_TEST_MERGE_REUSE_JSON_KEYS").as_deref() == Ok("1"));
+
 static MERGE_STRING_VIEWS: LazyLock<bool> =
     LazyLock::new(|| std::env::var("SPICED_TEST_MERGE_STRING_VIEWS").as_deref() == Ok("1"));
 
@@ -4520,6 +4523,7 @@ pub struct CayenneTableProvider {
     test_skip_json_shred: bool,
     merge_string_views: bool,
     light_first_merge: bool,
+    merge_reuse_json_keys: bool,
     /// Test-only: while set, a grouped subset rewrite plans every group but writes
     /// all but the last, as a lost group would, so a test sees the pass refuse to
     /// commit a merge missing rows.
@@ -19926,6 +19930,7 @@ impl CayenneTableProvider {
             test_skip_json_shred: false,
             merge_string_views: *MERGE_STRING_VIEWS,
             light_first_merge: *LIGHT_FIRST_MERGE,
+            merge_reuse_json_keys: *MERGE_REUSE_JSON_KEYS,
             #[cfg(test)]
             test_drop_last_merge_group: Arc::default(),
             #[cfg(test)]
@@ -21117,6 +21122,7 @@ impl CayenneTableProvider {
             range,
             None,
             self.table_schema(),
+            &[],
         )
         .await
     }
@@ -21136,6 +21142,7 @@ impl CayenneTableProvider {
         range: Option<RangePartitioning<'_>>,
         write_observer: Option<Arc<dyn VortexWriteObserver>>,
         write_schema: SchemaRef,
+        carried: &[JsonKeyColumn],
     ) -> Result<(u64, usize, Arc<ColumnStatsAccumulator>)> {
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
         use std::time::Instant;
@@ -21489,10 +21496,16 @@ impl CayenneTableProvider {
         // encoded with their own scheme set whatever the level (see
         // `delta_encoding::with_stored_json_columns`), so the write's strategy
         // names them.
+        let write_schema = if carried.is_empty() {
+            write_schema
+        } else {
+            json_shred::schema_with_json_keys(&write_schema, None, carried)?
+        };
         let (stream, stored_json_keys, repeating_strings) = self
             .sample_stored_json_keys(
                 stream,
                 &write_schema,
+                carried.is_empty(),
                 encoding_level == super::delta_encoding::AUTO_LIGHT_LEVEL,
             )
             .await?;
@@ -21509,7 +21522,8 @@ impl CayenneTableProvider {
             stored_json_keys
                 .as_deref()
                 .into_iter()
-                .flat_map(json_shred::StoredJsonKeys::column_names),
+                .flat_map(json_shred::StoredJsonKeys::column_names)
+                .chain(carried.iter().map(JsonKeyColumn::name)),
             repeating_strings.iter().map(String::as_str),
         ) {
             Some(strategy) => self
@@ -23289,6 +23303,7 @@ impl CayenneTableProvider {
             test_skip_json_shred: self.test_skip_json_shred,
             merge_string_views: self.merge_string_views,
             light_first_merge: self.light_first_merge,
+            merge_reuse_json_keys: self.merge_reuse_json_keys,
             #[cfg(test)]
             test_drop_last_merge_group: Arc::clone(&self.test_drop_last_merge_group),
             #[cfg(test)]
@@ -31935,6 +31950,7 @@ impl CayenneTableProvider {
         &self,
         mut data: SendableRecordBatchStream,
         write_schema: &SchemaRef,
+        choose_keys: bool,
         repeating: bool,
     ) -> DataFusionResult<(
         SendableRecordBatchStream,
@@ -31943,7 +31959,7 @@ impl CayenneTableProvider {
     )> {
         use datafusion::execution::memory_pool::MemoryConsumer;
 
-        if !self.writes_object_native_formats() {
+        if (!choose_keys && !repeating) || !self.writes_object_native_formats() {
             return Ok((data, None, Vec::new()));
         }
         #[cfg(test)]
@@ -31985,7 +32001,11 @@ impl CayenneTableProvider {
                 Vec::new()
             };
             (
-                json_shred::StoredJsonKeys::choose(&schema, &candidates, &sample),
+                if choose_keys {
+                    json_shred::StoredJsonKeys::choose(&schema, &candidates, &sample)
+                } else {
+                    None
+                },
                 repeating,
             )
         })
@@ -36217,6 +36237,14 @@ impl CayenneTableProvider {
         } else {
             Vec::new()
         };
+        let carried = if self.merge_reuse_json_keys && self.writes_object_native_formats() {
+            let keys = self.merge_json_keys(&state, &picked_files).await?;
+            telemetry::cayenne::track_merge_json_keys(!keys.is_empty());
+            keys
+        } else {
+            Vec::new()
+        };
+        let carried = carried.as_slice();
         // A group whose merge sorts (a clustered order, or runs a scan could not
         // attest as sorted) sizes its sort to the pool's free memory when it is
         // planned, as every other group does, and they all sort at once, so the pass
@@ -36235,7 +36263,14 @@ impl CayenneTableProvider {
                 })
                 .collect();
             let planned = self
-                .plan_subset_merge_groups(&state, scan_snapshot_id, &scan_ordering, &order, &groups)
+                .plan_subset_merge_groups(
+                    &state,
+                    scan_snapshot_id,
+                    &scan_ordering,
+                    &order,
+                    &groups,
+                    carried,
+                )
                 .await;
             #[cfg(test)]
             let planned = if self
@@ -36293,6 +36328,7 @@ impl CayenneTableProvider {
                 &scan_ordering,
                 &order,
                 std::slice::from_ref(&picked_files),
+                carried,
             )
         };
         let planned = match grouped {
@@ -36384,6 +36420,7 @@ impl CayenneTableProvider {
                         write_policy,
                         rows.unwrap_or_default(),
                         count,
+                        carried,
                     )
                     .await?;
                 let bytes = files.iter().map(|(_, size)| *size).sum::<u64>();
@@ -36441,6 +36478,7 @@ impl CayenneTableProvider {
                         None,
                         None,
                         self.subset_merge_schema(),
+                        carried,
                     )
                     .await
                 }
@@ -37457,6 +37495,31 @@ impl CayenneTableProvider {
         }
     }
 
+    async fn merge_json_keys(
+        &self,
+        state: &datafusion::execution::SessionState,
+        picked: &CapturedSnapshotFiles,
+    ) -> Result<Vec<JsonKeyColumn>> {
+        let store = &self.require_object_store()?.store;
+        let mut inputs = Vec::with_capacity(picked.files.len());
+        for file in picked.files.iter() {
+            let footer = self
+                .snapshot_format
+                .file_footer(state.runtime_env(), store, &file.object_meta)
+                .await?;
+            let Some(fields) = footer.dtype().as_struct_fields_opt() else {
+                return Ok(Vec::new());
+            };
+            inputs.push((footer.row_count(), fields.names().clone()));
+        }
+        Ok(json_shred::carried::choose(
+            &self.table_schema(),
+            inputs
+                .iter()
+                .map(|(rows, names)| (*rows, names.iter().map(AsRef::as_ref))),
+        ))
+    }
+
     /// Plans each of `groups`' merge for a small-file subset rewrite: its scan
     /// of `scan_snapshot_id`, its deletion filter, and its rows put in `order`.
     /// Returns the plans to write, apart from them each group's deletion filter,
@@ -37472,7 +37535,10 @@ impl CayenneTableProvider {
         scan_ordering: &SortedScanOrdering,
         order: &RewriteOrder,
         groups: &[CapturedSnapshotFiles],
+        carried: &[JsonKeyColumn],
     ) -> Result<PlannedMergeGroups> {
+        let projection = (!carried.is_empty())
+            .then(|| (0..self.table_schema().fields().len()).collect::<Vec<_>>());
         let deletion_snapshot = self.pk_deletion_snapshot();
         let pk_indices = self.pk_column_indices.clone();
         let scan_config = state.config().clone().with_target_partitions(
@@ -37485,7 +37551,7 @@ impl CayenneTableProvider {
                 .create_snapshot_scan_plan_with_config(
                     state,
                     scan_snapshot_id,
-                    None,
+                    projection.as_deref(),
                     &[],
                     None,
                     &scan_config,
@@ -37498,7 +37564,7 @@ impl CayenneTableProvider {
                     None,
                     None,
                     None,
-                    &[],
+                    carried,
                     None,
                 )
                 .await
@@ -44981,7 +45047,7 @@ impl CayenneTableProvider {
         // As every warm write, a cold file stores its JSON key columns after the
         // table's, encoded as theirs are (see `write_to_snapshot_with_schema`).
         let (stream, stored_json_keys, _) = self
-            .sample_stored_json_keys(stream, &table_schema, false)
+            .sample_stored_json_keys(stream, &table_schema, true, false)
             .await?;
         let write_format = self.context.cold_write_format(
             cold_target_file_size_mb,

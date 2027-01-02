@@ -106,6 +106,18 @@ fn synthetic_schema() -> SchemaRef {
 const HIDDEN: &str = "__cayenne_json_key:";
 
 async fn decode(bytes: Vec<u8>) -> RecordBatch {
+    let batch = decode_all(bytes).await;
+    let visible = batch
+        .schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| (!f.name().starts_with(HIDDEN)).then_some(i))
+        .collect::<Vec<_>>();
+    batch.project(&visible).expect("table columns")
+}
+
+async fn decode_all(bytes: Vec<u8>) -> RecordBatch {
     let session = VortexSession::default();
     let file = session
         .open_options()
@@ -125,14 +137,7 @@ async fn decode(bytes: Vec<u8>) -> RecordBatch {
             .execute_arrow(None, &mut ctx)
             .expect("decode logs");
         let batch = RecordBatch::from(array.as_struct().clone());
-        let visible = batch
-            .schema()
-            .fields()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, f)| (!f.name().starts_with(HIDDEN)).then_some(i))
-            .collect::<Vec<_>>();
-        batches.push(batch.project(&visible).expect("table columns"));
+        batches.push(batch);
     }
     let batch = concat_batches(&batches[0].schema(), &batches).expect("logs in file order");
     assert_eq!(batch.num_rows() as u64, file.row_count());
@@ -719,6 +724,8 @@ enum Arm {
     NoJsonKeys,
     StringViews,
     LightFirst,
+    ReuseKeys,
+    LightFirstReuseKeys,
 }
 
 async fn check_files(
@@ -801,13 +808,45 @@ async fn check_merge_plan(
             .expect("sort order"),
         max_partitions: crate::provider::sorted_runs::MAX_REWRITE_SORTED_RUNS,
     };
+    let state = provider.create_compaction_session_context().state();
+    let carried = if provider.merge_reuse_json_keys {
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let hits = files
+            .files
+            .iter()
+            .filter(|file| {
+                let meta = &file.object_meta;
+                cache.get(&meta.location).is_some_and(|entry| {
+                    entry.is_valid_for(meta)
+                        && entry
+                            .file_metadata
+                            .as_any()
+                            .is::<vortex_datafusion::CachedVortexMetadata>()
+                })
+            })
+            .count();
+        let carried = provider
+            .merge_json_keys(&state, files)
+            .await
+            .expect("read input keys");
+        println!(
+            "carried={} cached_footers={hits}/{}",
+            carried.len(),
+            files.files.len()
+        );
+        assert!(!carried.is_empty(), "benchmark requires reuse");
+        carried
+    } else {
+        Vec::new()
+    };
     let (plans, _, _) = provider
         .plan_subset_merge_groups(
-            &provider.create_compaction_session_context().state(),
+            &state,
             snapshot,
             &ordering,
             &provider.subset_rewrite_order(),
             std::slice::from_ref(files),
+            &carried,
         )
         .await
         .expect("plan the merge");
@@ -844,6 +883,7 @@ struct Sample {
     wall: f64,
     input: u64,
     output: u64,
+    peak_reserved: usize,
 }
 
 impl Sample {
@@ -876,11 +916,27 @@ async fn merge(
             scan_snapshot_id: source,
             new_snapshot_id: output,
         };
+        let reads = writer.json_key_stored_reads();
+        let runtime = writer.create_compaction_session_context().runtime_env();
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
         let start_cpu = process_cpu();
         let start = Instant::now();
-        let result = writer.encode_subset_rewrite(pass).await.expect("merge");
+        let encode = writer.encode_subset_rewrite(pass);
+        tokio::pin!(encode);
+        let result = loop {
+            tokio::select! {
+                result = &mut encode => break result.expect("merge"),
+                _ = tick.tick() => sample.peak_reserved = sample.peak_reserved.max(runtime.memory_pool.reserved()),
+            }
+        };
         sample.wall += start.elapsed().as_secs_f64();
         sample.cpu += process_cpu() - start_cpu;
+        if writer.merge_reuse_json_keys {
+            assert!(
+                writer.json_key_stored_reads() > reads,
+                "merge must read stored keys"
+            );
+        }
         sample.input += bytes;
         assert_eq!(result.rows_written, group.rows);
         if tier == Tier::Small {
@@ -900,11 +956,14 @@ async fn merge(
             )
             .await;
             assert_eq!(batch.num_rows() as u64, group.rows);
-            if writer.merge_string_views {
-                let baseline = reference.take().expect("Default runs first");
-                assert!(baseline == batch, "decoded rows must match in order");
+            if writer.merge_string_views || writer.merge_reuse_json_keys {
+                let baseline = reference.as_ref().expect("Default runs first");
+                assert!(baseline == &batch, "decoded rows must match in order");
                 println!(
-                    "StringViews equals Default in order: {} rows",
+                    "views={} reuse={} light={} equals Default in order: {} rows",
+                    writer.merge_string_views,
+                    writer.merge_reuse_json_keys,
+                    writer.light_first_merge,
                     batch.num_rows()
                 );
             } else {
@@ -931,12 +990,13 @@ async fn run_arm(
 ) -> [Sample; 2] {
     let mut writer = provider.clone_for_write();
     writer.merge_string_views = arm == Arm::StringViews;
-    writer.light_first_merge = arm == Arm::LightFirst;
+    writer.light_first_merge = matches!(arm, Arm::LightFirst | Arm::LightFirstReuseKeys);
+    writer.merge_reuse_json_keys = matches!(arm, Arm::ReuseKeys | Arm::LightFirstReuseKeys);
     writer.test_skip_json_shred = arm == Arm::NoJsonKeys;
     let keys = if writer.test_skip_json_shred {
         Some(0)
     } else {
-        (!real).then_some(7)
+        (!real).then_some(if writer.merge_reuse_json_keys { 6 } else { 7 })
     };
     let mid = uuid::Uuid::now_v7().to_string();
     let last = uuid::Uuid::now_v7().to_string();
@@ -1069,6 +1129,8 @@ async fn small_file_merge_cpu() {
         Arm::NoJsonKeys,
         Arm::StringViews,
         Arm::LightFirst,
+        Arm::ReuseKeys,
+        Arm::LightFirstReuseKeys,
     ];
     let mut samples = [arms.map(|_| [Sample::default(); 2]); ROUNDS];
     let mut reference = None;
@@ -1080,8 +1142,12 @@ async fn small_file_merge_cpu() {
                 continue;
             }
             println!("merging {arm:?} round={}", round + 1);
-            let compare = (round == 0 && matches!(arm, Arm::Default | Arm::StringViews))
-                .then_some(&mut reference);
+            let compare = (round == 0
+                && matches!(
+                    arm,
+                    Arm::Default | Arm::StringViews | Arm::ReuseKeys | Arm::LightFirstReuseKeys
+                ))
+            .then_some(&mut reference);
             let sql =
                 (round == 0 && matches!(arm, Arm::Default | Arm::LightFirst)).then_some(&mut query);
             results[index] = run_arm(
@@ -1103,9 +1169,12 @@ async fn small_file_merge_cpu() {
                         .await;
                 }
             }
+            if round == 0 && arm == Arm::LightFirstReuseKeys {
+                reference = None;
+            }
             for (stage, s) in results[index].iter().enumerate() {
                 println!(
-                    "round={} {arm:?} stage={} input={} output={} wall_s={:.6} cpu_s={:.6} cpu_s/MB={:.9} cpu_s/Mrows={:.6} plan=SortPreservingMergeExec",
+                    "round={} {arm:?} stage={} input={} output={} wall_s={:.6} cpu_s={:.6} cpu_s/MB={:.9} cpu_s/Mrows={:.6} peak_reserved_bytes={} plan=SortPreservingMergeExec",
                     round + 1,
                     stage + 1,
                     s.input,
@@ -1113,7 +1182,8 @@ async fn small_file_merge_cpu() {
                     s.wall,
                     s.cpu,
                     s.per_mb(),
-                    s.cpu / millions
+                    s.cpu / millions,
+                    s.peak_reserved
                 );
             }
         }
@@ -1143,4 +1213,217 @@ async fn small_file_merge_cpu() {
             spread(total(index))
         );
     }
+}
+
+async fn json_results(table: Arc<dyn TableProvider>, rewrite: bool) -> RecordBatch {
+    use datafusion::execution::session_state::SessionStateBuilder;
+
+    let mut builder = SessionStateBuilder::new().with_default_features();
+    if rewrite {
+        builder = builder.with_optimizer_rule(Arc::new(json_shred::CayenneJsonKeyRewrite::new()));
+    }
+    let mut state = builder.build();
+    datafusion_functions_json::register_all(&mut state).expect("register JSON functions");
+    let ctx = SessionContext::new_with_state(state);
+    ctx.register_table("logs", table).expect("register logs");
+    let batches = ctx
+        .sql(
+            r#"SELECT timestamp, json_get_int("Doc", 'Key') AS i,
+        json_get_str("Doc", 'Key') AS s, json_get_bool("Doc", 'Flag') AS b,
+        json_get_float("Doc", 'Rate') AS f, json_get_str("Doc", 'Tag') AS tag,
+        json_get_int("Doc", 'Key', 'nested') AS n
+        FROM logs ORDER BY timestamp"#,
+        )
+        .await
+        .expect("plan JSON query")
+        .collect()
+        .await
+        .expect("read JSON results");
+    concat_batches(&batches[0].schema(), &batches).expect("query rows")
+}
+
+fn check_hidden(batch: &RecordBatch, expected: &RecordBatch, case: usize) {
+    use json_shred::{JsonAnswer, hidden_answer_column_name, hidden_column_name, top_level_value};
+
+    let docs = cast(batch.column(2), &DataType::Utf8).expect("documents");
+    let mut checked = 0;
+    for key in ["Key", "Flag", "Rate", "Tag"] {
+        if let Some(text) = batch.column_by_name(&hidden_column_name("Doc", key)) {
+            let values = StringArray::from_iter(
+                docs.as_string::<i32>()
+                    .iter()
+                    .map(|doc| doc.and_then(|doc| top_level_value(doc, key))),
+            );
+            assert_eq!(
+                cast(text, &DataType::Utf8)
+                    .expect("stored text")
+                    .as_string::<i32>(),
+                &values,
+                "case {case}, key {key}"
+            );
+            checked += 1;
+        }
+    }
+    for (key, answer, index) in [
+        ("Key", JsonAnswer::Int, 1),
+        ("Key", JsonAnswer::Str, 2),
+        ("Flag", JsonAnswer::Bool, 3),
+        ("Rate", JsonAnswer::Float, 4),
+        ("Tag", JsonAnswer::Str, 5),
+    ] {
+        let name = hidden_answer_column_name("Doc", key, answer);
+        if let Some(typed) = batch.column_by_name(&name) {
+            let result = expected.column(index);
+            assert_eq!(
+                &cast(typed, result.data_type()).expect("stored answer"),
+                result,
+                "case {case}, {name}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(
+        checked + 3,
+        batch.num_columns(),
+        "case {case}, unchecked columns"
+    );
+    assert!(checked > 0);
+}
+
+async fn check_key_reuse(case: usize, first: Vec<Option<&str>>, second: Vec<Option<&str>>) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("scope_name", DataType::Utf8, false),
+        Field::new(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            false,
+        ),
+        Field::new("Doc", DataType::Utf8, true),
+    ]));
+    let provider = log_table(Arc::clone(&schema)).await.provider;
+    let guard = provider.compaction_lock.write().await;
+    let mut rows = 0_i64;
+    let mut inputs = Vec::new();
+    for docs in [first, second] {
+        let end = rows + i64::try_from(docs.len()).expect("file rows");
+        let input = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["same"; docs.len()])),
+                Arc::new(TimestampNanosecondArray::from_iter_values(rows..end)),
+                Arc::new(StringArray::from(docs)),
+            ],
+        )
+        .expect("input");
+        rows = end;
+        insert_batch(&provider, input.clone()).await;
+        inputs.push(input);
+    }
+    release_compaction_quiet(&provider, guard).await;
+    let listed = list_current(&provider).await;
+    assert_eq!(listed.files.len(), 2);
+    let pick = whole_set(&listed.files);
+    let (files, _, _) = provider
+        .committed_rows_named(&listed.snapshot_id, &pick.paths, &[])
+        .await
+        .expect("capture")
+        .expect("committed inputs");
+    let original = concat_batches(&schema, &inputs).expect("ordered input");
+    let oracle = Arc::new(
+        datafusion::datasource::MemTable::try_new(Arc::clone(&schema), vec![inputs])
+            .expect("oracle"),
+    );
+    let expected = json_results(oracle, false).await;
+    assert_eq!(expected.num_rows(), original.num_rows());
+    for reuse in [false, true] {
+        let mut writer = provider.clone_for_write();
+        writer.merge_reuse_json_keys = reuse;
+        let output = uuid::Uuid::now_v7().to_string();
+        let before = writer.json_key_stored_reads();
+        let answers = writer.json_key_stored_answer_reads();
+        writer
+            .encode_subset_rewrite(SubsetEncode {
+                tier: Tier::Small,
+                picked_files: files.clone(),
+                picked_bytes: pick.total_bytes,
+                picked_row_count: Some(original.num_rows() as u64),
+                positions_applied: 0,
+                layout: None,
+                scan_snapshot_id: &listed.snapshot_id,
+                new_snapshot_id: &output,
+            })
+            .await
+            .expect("merge");
+        let reused = reuse && case != 5;
+        assert_eq!(
+            writer.json_key_stored_reads() > before,
+            reused,
+            "case {case}, text reads"
+        );
+        assert_eq!(
+            writer.json_key_stored_answer_reads() > answers,
+            reused,
+            "case {case}, answer reads"
+        );
+        let records = writer
+            .uniform_snapshot_manifest_rows(&output, 0, 0)
+            .await
+            .expect("merge records");
+        assert_eq!(records.len(), 1);
+        let batch = decode_all(
+            writer
+                .read_data_file_bytes(&output, &records[0].file_path)
+                .await
+                .expect("merged file"),
+        )
+        .await;
+        assert_eq!(
+            table_batch(&batch, &schema),
+            original,
+            "case {case}, table rows"
+        );
+        check_hidden(&batch, &expected, case);
+        if reused {
+            let key =
+                json_shred::hidden_answer_column_name("Doc", "Key", json_shred::JsonAnswer::Int);
+            assert!(
+                batch.column_by_name(&key).is_some(),
+                "case {case}, carried integer answer"
+            );
+        }
+        let table = query_table(&writer, &output, &records).await;
+        let results = json_results(Arc::clone(&table) as Arc<dyn TableProvider>, true).await;
+        assert_eq!(results, expected, "case {case}, JSON query");
+        assert!(
+            table.json_key_stored_reads() > 0,
+            "case {case}, query reads"
+        );
+    }
+}
+
+#[tokio::test]
+async fn merge_reuse_json_keys_matches_recomputation() {
+    let all = Some(r#"{"Key":1,"Flag":true,"Rate":2.5,"Tag":"a"}"#);
+    let key = Some(r#"{"Key":42}"#);
+    check_key_reuse(1, vec![all; 12], vec![all; 4]).await;
+    // The second file has a real value for a key too rare for it to store.
+    check_key_reuse(
+        2,
+        vec![key; 12],
+        vec![key, Some("{}"), Some("{}"), Some("{}")],
+    )
+    .await;
+    check_key_reuse(3, vec![key; 12], vec![Some(r#"{"Key":"17"}"#); 4]).await;
+    let mut edge = vec![key; 64];
+    edge.extend([
+        Some(r#"{"Key":null}"#),
+        Some(r#"{"Key":{"nested":3}}"#),
+        Some(r#"{"Key":4,"Key":5}"#),
+        Some(r#"{"Key":[1,oops]}"#),
+        Some("{bad"),
+        Some("[]"),
+        None,
+    ]);
+    check_key_reuse(4, vec![key; 12], edge).await;
+    check_key_reuse(5, vec![all; 12], vec![key; 4]).await;
 }

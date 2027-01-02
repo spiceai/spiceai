@@ -1055,6 +1055,22 @@ pub mod cayenne {
         }
     }
 
+    pub fn track_merge_json_keys(reused: bool) {
+        static PICKS: OnceLock<Counter<u64>> = OnceLock::new();
+        let counter = PICKS.get_or_init(|| {
+            let counter = operational_meter()
+                .u64_counter("cayenne_merge_json_keys_total")
+                .with_description("Merge picks by stored JSON key reuse decision.")
+                .build();
+            for outcome in ["reused", "fallback"] {
+                counter.add(0, &[KeyValue::new("outcome", outcome)]);
+            }
+            counter
+        });
+        let outcome = if reused { "reused" } else { "fallback" };
+        counter.add(1, &[KeyValue::new("outcome", outcome)]);
+    }
+
     pub fn track_last_merge(outcome: LastMergeOutcome) {
         use LastMergeOutcome::{Picked, Recut, Waiting};
 

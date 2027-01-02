@@ -56,6 +56,7 @@ impl CayenneTableProvider {
         policy: WritePolicy,
         rows: u64,
         files: u64,
+        carried: &[super::JsonKeyColumn],
     ) -> Result<(u64, Vec<(Path, u64)>)> {
         let source = ChunkedSource::new(stream.schema(), stream);
         let outputs = Arc::new(Outputs::default());
@@ -82,6 +83,7 @@ impl CayenneTableProvider {
                     None,
                     Some(Arc::clone(&outputs) as Arc<dyn VortexWriteObserver>),
                     self.subset_merge_schema(),
+                    carried,
                 )
                 .await?;
             written = written.saturating_add(n);

@@ -167,6 +167,7 @@ impl CayenneTableProvider {
                 None,
                 Some(Arc::clone(&file_stats) as _),
                 resolution.write_schema(),
+                &[],
             )
             .await?;
         let superseded = resolution
@@ -240,6 +241,7 @@ impl CayenneTableProvider {
                         .map(|observer| Arc::clone(observer) as _)
                         .or_else(|| pk_observer.clone()),
                     resolution.write_schema(),
+                    &[],
                 )
                 .await?;
             self.sync_local_snapshot_dir(&new_snapshot_id).await?;
