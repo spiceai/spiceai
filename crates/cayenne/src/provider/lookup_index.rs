@@ -1886,7 +1886,7 @@ impl LookupIndexState {
         live: Vec<String>,
         registered: Option<Vec<IndexRunRecord>>,
     ) {
-        let coordinator = PersistenceCoordinator::for_location(location.to_string());
+        let coordinator = PersistenceCoordinator::for_runs(&table.store_url, location.prefix());
         let owner = Arc::new(());
         let generation = if table.writes.allows() {
             let mut generation = Arc::clone(&coordinator.owner).lock_owned().await;
@@ -2693,9 +2693,8 @@ impl LookupIndexState {
             live.iter().map(|&name| name.to_string()).collect(),
         ));
         let persisted = self.persisted_runs.get();
-        if let Some(persisted) = persisted {
-            persisted.forget_refused_files(|file| live.contains(file));
-        }
+        let refused_left = persisted
+            .is_some_and(|persisted| persisted.forget_refused_files(|file| live.contains(file)));
         let followed =
             persisted.is_some_and(|runs| runs.native_catalog().is_some() && !runs.writes.allows());
         let publishing = self.publish_lock.lock();
@@ -2712,6 +2711,9 @@ impl LookupIndexState {
             self.repin();
         }
         drop(publishing);
+        if refused_left && !changed {
+            self.schedule_persistence();
+        }
         self.report_coverage();
         // The runs a rewrite replaced have retired: now an overfull filter
         // is rebuilt over only the keys still live.
@@ -3578,9 +3580,11 @@ struct PersistenceCoordinator {
 }
 
 impl PersistenceCoordinator {
-    fn for_location(location: String) -> Arc<Self> {
+    /// The coordinator of the runs under `root` of the store at `store_url`.
+    fn for_runs(store_url: &str, root: &object_store::path::Path) -> Arc<Self> {
         type Registry = HashMap<String, std::sync::Weak<PersistenceCoordinator>>;
         static REGISTRY: std::sync::OnceLock<Mutex<Registry>> = std::sync::OnceLock::new();
+        let location = format!("{store_url}/{root}");
         let mut registry = REGISTRY.get_or_init(Mutex::default).lock();
         registry.retain(|_, coordinator| coordinator.strong_count() > 0);
         if let Some(coordinator) = registry.get(&location).and_then(std::sync::Weak::upgrade) {
@@ -3636,6 +3640,7 @@ pub(crate) struct PersistedRunsHold {
 pub(crate) struct PersistedRuns {
     table_name: String,
     store: Arc<dyn ObjectStore>,
+    store_url: Arc<str>,
     /// Records which runs are persisted. A run is registered only once its
     /// file is written, and unregistered before its file is deleted, so every
     /// registered run has a complete file.
@@ -3689,6 +3694,8 @@ type CoveredFiles = Arc<[String]>;
 /// files its writes hold uncommitted.
 pub(crate) struct PersistedTable {
     pub(crate) catalog: Arc<dyn MetadataCatalog>,
+    /// Which store its files are in ([`store_url`]).
+    pub(crate) store_url: Arc<str>,
     pub(crate) table_id: String,
     pub(crate) in_flight: Arc<super::uncommitted_files::UncommittedFiles>,
     pub(crate) writes: DataWriteGate,
@@ -3779,6 +3786,18 @@ impl PersistedReadError {
     }
 }
 
+/// `scheme://host` of the store that the files under `url` are in, the same for
+/// every provider of them, whether or not it reaches them through `storage`.
+pub(crate) fn store_url(
+    url: &datafusion::datasource::listing::ListingTableUrl,
+    storage: Option<&crate::dataset_storage::DatasetStorage>,
+) -> Arc<str> {
+    let registered = url.object_store();
+    (storage.map_or(registered.as_str(), |storage| storage.recorded_authority()))
+        .trim_end_matches('/')
+        .into()
+}
+
 impl PersistedRuns {
     fn new(
         table_name: String,
@@ -3791,6 +3810,7 @@ impl PersistedRuns {
     ) -> Self {
         let PersistedTable {
             catalog,
+            store_url,
             table_id,
             in_flight,
             writes,
@@ -3807,6 +3827,7 @@ impl PersistedRuns {
             writes,
             paging,
             root,
+            store_url,
             local_root: (url::Url::parse(location).ok())
                 .filter(|location| location.scheme() == "file")
                 .and_then(|location| location.to_file_path().ok()),
@@ -3832,7 +3853,7 @@ impl PersistedRuns {
         root: object_store::path::Path,
         location: String,
     ) {
-        let coordinator = PersistenceCoordinator::for_location(location.clone());
+        let coordinator = PersistenceCoordinator::for_runs(&table.store_url, &root);
         let mut generation = Arc::clone(&coordinator.owner).lock_owned().await;
         if !table.writes.allows() {
             return;
@@ -3860,8 +3881,8 @@ impl PersistedRuns {
     }
 
     /// Stops replaced providers from persisting when persistence is disabled.
-    pub(crate) async fn fence(location: String) {
-        let coordinator = PersistenceCoordinator::for_location(location);
+    pub(crate) async fn fence(store_url: &str, root: &object_store::path::Path) {
+        let coordinator = PersistenceCoordinator::for_runs(store_url, root);
         *coordinator.owner.lock().await = std::sync::Weak::new();
     }
 
@@ -4200,7 +4221,7 @@ impl PersistedRuns {
                 .remove_index_run(&self.table_id, key, name)
                 .await
                 .map_err(|e| format!("unregister {path}: {e}"))?;
-            PagedRunFile::delete(&self.store, &path).await;
+            PagedRunFile::delete(&self.store, &self.store_url, &path).await;
             return Ok(());
         };
         let id = (key.to_string(), name.to_string());
@@ -4815,7 +4836,7 @@ impl PersistedRuns {
             if kept.contains(&meta.location) {
                 continue;
             }
-            PagedRunFile::delete(&self.store, &meta.location).await;
+            PagedRunFile::delete(&self.store, &self.store_url, &meta.location).await;
         }
     }
 }
@@ -7033,6 +7054,7 @@ mod tests {
             TABLE.to_owned(),
             store,
             PersistedTable {
+                store_url: "file:".into(),
                 catalog: Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
                 table_id: table_id.clone(),
                 in_flight: Arc::default(),
@@ -7043,7 +7065,7 @@ mod tests {
             TABLE,
             vec![key.clone()],
             (
-                PersistenceCoordinator::for_location(TABLE.to_owned()),
+                PersistenceCoordinator::for_runs("file:", &TABLE.into()),
                 Arc::new(()),
             ),
         );
@@ -7124,6 +7146,7 @@ mod tests {
             .open_persisted_runs(
                 store,
                 PersistedTable {
+                    store_url: "file:".into(),
                     catalog: Arc::new(catalog),
                     table_id: "keyed".to_owned(),
                     in_flight: Arc::clone(&in_flight),
@@ -7221,6 +7244,7 @@ mod tests {
                         .open_persisted_runs(
                             Arc::clone(&store),
                             PersistedTable {
+                                store_url: "file:".into(),
                                 catalog,
                                 table_id: name.to_owned(),
                                 in_flight: Arc::default(),

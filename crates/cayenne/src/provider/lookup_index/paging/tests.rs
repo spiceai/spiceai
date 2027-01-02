@@ -21,12 +21,14 @@ use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use futures::{FutureExt, TryStreamExt};
 use object_store::local::LocalFileSystem;
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use vortex_datafusion::VortexWriteObserver;
 
-use super::super::{FileSetVersion, KeySpec, PersistedTable};
+use super::super::{FileSetVersion, KeySpec, PersistedTable, store_url};
 use super::*;
 use crate::CayenneCatalog;
 use crate::catalog::{DataWriteGate, MetadataCatalog};
+use crate::dataset_storage::DatasetStorage;
 use crate::metadata::CreateTableOptions;
 
 const POOL: usize = 64 << 20;
@@ -132,14 +134,21 @@ impl Fixture {
         )
         .expect("indexable")
         .expect("state");
+        let location = ListingTableUrl::parse(location).expect("location");
+        let scoped = location.scheme() == "cayenne";
+        let storage = scoped.then(|| {
+            let path = format!("file:///{}", location.prefix());
+            let (id, store) = ("table", Arc::clone(&store));
+            DatasetStorage::new(name, &path, id, store, DataWriteGate::open()).expect("storage")
+        });
         let table = PersistedTable {
+            store_url: store_url(&location, storage.as_ref()),
             catalog: Arc::clone(catalog) as Arc<dyn MetadataCatalog>,
             table_id: table_id.to_string(),
             in_flight: Arc::default(),
             writes: DataWriteGate::open(),
             paging: Some(IndexPaging::UnderPressure),
         };
-        let location = ListingTableUrl::parse(location).expect("location");
         let live = FILES.map(str::to_string).to_vec();
         state
             .open_persisted_runs(store, table, &location, live, None)
@@ -272,6 +281,20 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the syncs did not finish");
+    }
+
+    /// Waits for the background merging and paging, and for the syncs after it.
+    async fn settled(&self) {
+        let idle = |fixture: &Self| !fixture.state.merging.load(Ordering::Acquire);
+        assert!(self.until(idle).await);
+        self.synced().await;
+    }
+
+    /// The name of each registered run.
+    async fn names(&self) -> HashSet<String> {
+        let registered = self.catalog.list_index_runs(&self.table_id).await;
+        let registered = registered.expect("list");
+        registered.into_iter().map(|run| run.run_name).collect()
     }
 
     /// The extension of each registered run, and of each stored one.
@@ -834,4 +857,122 @@ async fn a_run_refused_at_open_goes_with_its_files() {
         registered = fixture.runs().await.0;
     }
     panic!("runs of files that are gone stay registered: {registered:?}");
+}
+
+/// A run that memory was refused to at open goes with its files even when no
+/// other run leaves with them and nothing else is left to sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_run_that_leaves_alone_is_unregistered() {
+    let name = "refused_alone";
+    let mut fixture = Fixture::large(name, 4).await;
+    let run = fixture.state.run_bytes() / fixture.large_runs();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL));
+    let account = Arc::new(CayenneMemoryAccount::new("others", &pool));
+    let mut others = account.try_reserve_lookup_index(0).expect("nothing");
+    while others.try_resize(others.bytes() + (64 << 10)) {}
+    assert!(others.try_resize(others.bytes() - run * 3 / 2));
+    let (files, catalog) = (&fixture.files, &fixture.catalog);
+    fixture.state = Fixture::open(name, files, &pool, catalog, &fixture.table_id).await;
+    fixture.reconcile(1, &FILES);
+    fixture.settled().await;
+    let (names, refused): (HashSet<String>, HashSet<String>) =
+        (fixture.persisted().refused.lock().iter())
+            .map(|((_, name), files)| (name.clone(), files.iter().cloned()))
+            .fold(Default::default(), |(mut names, mut all), (name, files)| {
+                names.insert(name);
+                all.extend(files);
+                (names, all)
+            });
+    let live: Vec<&str> = (FILES.iter().copied())
+        .filter(|file| !refused.contains(super::file_name(file)))
+        .collect();
+    assert!(!refused.is_empty() && !live.is_empty());
+    let mut kept = fixture.names().await;
+    assert!(names.is_subset(&kept));
+    kept.retain(|name| !names.contains(name));
+    fixture.reconcile(2, &live);
+    fixture.settled().await;
+    assert_eq!(fixture.names().await, kept);
+    assert_eq!(fixture.runs().await.1.len(), kept.len());
+}
+
+/// Two providers that reach a table through different URLs are one owner after
+/// the other: the newer one's removals leave a file to the older one's reader,
+/// and the older one removes nothing any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn providers_under_different_urls_share_files_and_ownership() {
+    let name = "another_url";
+    let mut fixture = Fixture::paged(name).await;
+    fixture.settled().await;
+    let view = fixture.state.published();
+    let location = format!("cayenne://table{}/", fixture.files.display());
+    let store = Arc::new(LocalFileSystem::new());
+    let (pool, catalog, id) = (&fixture.pool, &fixture.catalog, &fixture.table_id);
+    let newer = Fixture::open_at(name, &location, store, pool, catalog, id).await;
+    let older = std::mem::replace(&mut fixture.state, newer);
+    fixture.settled().await;
+    let registered = fixture.names().await;
+    assert_ne!(registered.len(), 0);
+
+    older.reconcile("snapshot", FileSetVersion::default(), std::iter::empty());
+    let newer = std::mem::replace(&mut fixture.state, older);
+    fixture.settled().await;
+    assert_eq!(fixture.names().await, registered);
+
+    fixture.state = newer;
+    fixture.reconcile(1, &[]);
+    fixture.settled().await;
+    assert!(fixture.names().await.is_empty());
+    assert_eq!(fixture.lookup_in(&view, "s1").await, (vec![1], true));
+    assert_ne!(fixture.runs().await.1.len(), 0);
+    drop(view);
+    for _ in 0..200 {
+        if fixture.runs().await.1.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the files stay after their last reader");
+}
+
+/// A writer that fails keeps what it reserved until the parts it handed on are
+/// stored.
+#[tokio::test]
+async fn a_failed_writer_stays_charged_for_parts_still_being_stored() {
+    let fixture = Fixture::new("failed_writer").await;
+    let store = Arc::new(ThrottledStore::new(
+        object_store::memory::InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let location = format!("s3://bucket{}/", fixture.files.display());
+    let (pool, catalog) = (&fixture.pool, &fixture.catalog);
+    let slow = Arc::clone(&store) as Arc<dyn ObjectStore>;
+    let state = Fixture::open_at("slow", &location, slow, pool, catalog, "slow").await;
+    let persisted = Arc::clone(state.persisted_runs.get().expect("persisted"));
+    store.config_mut(|config| config.wait_put_per_call = Duration::from_secs(600));
+    let shape = Arc::clone(&state.shapes.load()[0]);
+    let before = pool.reserved();
+    // Paused, time passes only while no blocking task runs, so the first sleep
+    // ends once the writer has failed, and the part is stored long after it.
+    tokio::time::pause();
+    let (failed, writer_failed) = tokio::sync::oneshot::channel();
+    let writing = state.write_paged_run(&persisted, &shape, 64 << 10, 0, move |mut out| {
+        let part = out.part;
+        out.write_all(&vec![0; part]).expect("hands on a part");
+        drop(out);
+        let _ = failed.send(part);
+        Err("the source cannot be read".to_string())
+    });
+    let charged = async {
+        let part = writer_failed.await.expect("the writer ran");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        (part, pool.reserved())
+    };
+    let (written, (part, during)) = tokio::join!(writing, charged);
+    assert!(written.is_err());
+    assert!(
+        during >= before + part,
+        "{during} bytes were reserved, {before} before"
+    );
+    assert_eq!(pool.reserved(), before);
 }
