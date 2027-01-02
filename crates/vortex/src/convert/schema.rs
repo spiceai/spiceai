@@ -2,12 +2,13 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use arrow_schema::DataType;
 use arrow_schema::Field;
+use arrow_schema::Fields;
 use arrow_schema::Schema;
-use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
-use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
+use arrow_schema::SchemaRef;
 use datafusion_common::Result as DFResult;
 use datafusion_common::exec_datafusion_err;
 use vortex::arrow::ArrowSession;
@@ -32,22 +33,6 @@ pub fn calculate_physical_schema(
     dtype: &DType,
     reference_logical_schema: &Schema,
     arrow_session: &ArrowSession,
-) -> DFResult<Schema> {
-    reconcile_schema(
-        dtype,
-        reference_logical_schema,
-        arrow_session,
-        physical_field,
-    )
-}
-
-/// The fields of `dtype`, each built by `reconciled` from its reference field, its Arrow type and
-/// its own dtype.
-fn reconcile_schema(
-    dtype: &DType,
-    reference_logical_schema: &Schema,
-    arrow_session: &ArrowSession,
-    reconciled: impl Fn(&Field, DataType, &DType) -> Field,
 ) -> DFResult<Schema> {
     let DType::Struct(struct_dtype, _) = dtype else {
         return Err(exec_datafusion_err!(
@@ -78,7 +63,7 @@ fn reconcile_schema(
         .zip(struct_dtype.fields())
         .map(|(name, field_dtype)| {
             let logical_field = logical_by_name.get(name.as_ref()).copied();
-            let arrow_type = match logical_field {
+            let arrow_type = match &logical_field {
                 Some(lf) => calculate_physical_field_type(&field_dtype, lf, arrow_session)?,
                 None => arrow_session
                     .to_arrow_field(name.as_ref(), &field_dtype)
@@ -88,7 +73,10 @@ fn reconcile_schema(
             };
 
             Ok(match logical_field {
-                Some(lf) => reconciled(lf, arrow_type, &field_dtype),
+                Some(lf) => lf
+                    .clone()
+                    .with_data_type(arrow_type)
+                    .with_nullable(field_dtype.is_nullable()),
                 // FieldName's Display escapes control bytes (`\x08` → `\u{8}`),
                 // so `to_string` would rename the column. `as_ref` keeps the
                 // raw name. See spiraldb/vortex#9049.
@@ -101,32 +89,6 @@ fn reconcile_schema(
         fields,
         reference_logical_schema.metadata().clone(),
     ))
-}
-
-/// The schema of the batches a scan of `scan_dtype` returns: `reference`, with the types the scan
-/// produces. Text the reference labels `arrow.json` is returned with its label, however the file
-/// stores it, and a column the reference declares nullable stays so when the file has no NULLs.
-pub fn calculate_stream_schema(
-    scan_dtype: &DType,
-    reference: &Schema,
-    arrow_session: &ArrowSession,
-) -> DFResult<Schema> {
-    reconcile_schema(
-        scan_dtype,
-        reference,
-        arrow_session,
-        |reference, arrow_type, dtype| {
-            let field = reference
-                .clone()
-                .with_nullable(reference.is_nullable() || dtype.is_nullable());
-            if differ_only_in_metadata(reference.data_type(), &arrow_type) {
-                // The same type, with the labels of the children.
-                field
-            } else {
-                field.with_data_type(arrow_type)
-            }
-        },
-    )
 }
 
 /// Calculate the physical Arrow type for a field, preferring the logical type when the
@@ -195,7 +157,11 @@ fn calculate_physical_field_type(
                         };
 
                         Ok(match logical_field {
-                            Some(lf) => physical_field(lf, arrow_type, &field_dtype),
+                            Some(lf) => lf
+                                .as_ref()
+                                .clone()
+                                .with_data_type(arrow_type)
+                                .with_nullable(field_dtype.is_nullable()),
                             None => {
                                 // Same as the top-level unmatched branch: do
                                 // not go through FieldName's Display.
@@ -327,80 +293,140 @@ fn calculate_physical_field_type(
     })
 }
 
-/// Whether the types match in everything but the metadata, such as extension labels, of their
-/// children. `DataType::equals_datatype` also ignores the names of struct children, which decide
-/// where each child's values go.
-pub(crate) fn differ_only_in_metadata(left: &DataType, right: &DataType) -> bool {
-    let fields_match = |left: &Field, right: &Field| {
-        left.name() == right.name()
-            && left.is_nullable() == right.is_nullable()
-            && differ_only_in_metadata(left.data_type(), right.data_type())
-    };
-    match (left, right) {
-        (DataType::Struct(left), DataType::Struct(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| fields_match(left, right))
-        }
-        (DataType::List(left), DataType::List(right))
-        | (DataType::LargeList(left), DataType::LargeList(right))
-        | (DataType::ListView(left), DataType::ListView(right))
-        | (DataType::LargeListView(left), DataType::LargeListView(right)) => {
-            fields_match(left, right)
-        }
-        (DataType::FixedSizeList(left, left_size), DataType::FixedSizeList(right, right_size)) => {
-            left_size == right_size && fields_match(left, right)
-        }
-        (DataType::Map(left, left_sorted), DataType::Map(right, right_sorted)) => {
-            left_sorted == right_sorted && fields_match(left, right)
-        }
-        _ => left == right,
-    }
-}
-
 /// Whether `dtype` is a text extension type (`arrow.json`) and `logical_field` carries its label.
 fn is_labelled_text(dtype: &DType, logical_field: &Field, arrow_session: &ArrowSession) -> bool {
-    dtype
-        .as_extension_opt()
-        .is_some_and(|extension| extension.storage_dtype().is_utf8())
+    is_extension_text(dtype)
         && arrow_session
             .from_arrow_field(logical_field)
             .is_ok_and(|labelled| labelled.eq_ignore_nullability(dtype))
 }
 
-/// `logical_field` as the file stores it. A text field keeps its extension label only when the file
-/// stores an extension type, rather than plain text or binary.
-fn physical_field(logical_field: &Field, arrow_type: DataType, dtype: &DType) -> Field {
-    let mut field = logical_field
-        .clone()
-        .with_data_type(arrow_type)
-        .with_nullable(dtype.is_nullable());
-    if field.data_type().is_string()
-        && dtype.as_extension_opt().is_none()
-        && field.extension_type_name().is_some()
-    {
-        let mut metadata = field.metadata().clone();
-        metadata.remove(EXTENSION_TYPE_NAME_KEY);
-        metadata.remove(EXTENSION_TYPE_METADATA_KEY);
-        field = field.with_metadata(metadata);
+fn is_extension_text(dtype: &DType) -> bool {
+    dtype
+        .as_extension_opt()
+        .is_some_and(|extension| extension.storage_dtype().is_utf8())
+}
+
+/// Metadata key of the fields [`mark_extension_text`] marks.
+const EXTENSION_TEXT_KEY: &str = "vortex.extension_text";
+
+/// `physical_schema`, the schema of a file of type `dtype`, with a mark on each text column and
+/// struct child the file stores as an extension type (`arrow.json`), for an expression convertor
+/// to read as text. An `arrow.json` label does not tell: the file may store that column as plain
+/// text. No other reader may be given the marks: a field that has one is unequal to the table's.
+pub(crate) fn mark_extension_text(physical_schema: &SchemaRef, dtype: &DType) -> SchemaRef {
+    match mark_fields(physical_schema.fields(), dtype) {
+        Some(fields) => Arc::new(Schema::new_with_metadata(
+            fields,
+            physical_schema.metadata().clone(),
+        )),
+        None => Arc::clone(physical_schema),
     }
-    field
+}
+
+/// `fields`, the fields of the struct `dtype` in its order, with their marks; `None` without any.
+fn mark_fields(fields: &Fields, dtype: &DType) -> Option<Fields> {
+    let DType::Struct(struct_dtype, _) = dtype else {
+        return None;
+    };
+    let mut marked = false;
+    let fields = fields
+        .iter()
+        .zip(struct_dtype.fields())
+        .map(|(field, field_dtype)| {
+            let with_mark = match field.data_type() {
+                DataType::Struct(children) => mark_fields(children, &field_dtype).map(|children| {
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(DataType::Struct(children))
+                }),
+                _ if is_extension_text(&field_dtype) => {
+                    let mut metadata = field.metadata().clone();
+                    metadata.insert(EXTENSION_TEXT_KEY.to_owned(), String::new());
+                    Some(field.as_ref().clone().with_metadata(metadata))
+                }
+                _ => None,
+            };
+            marked |= with_mark.is_some();
+            with_mark.map_or_else(|| Arc::clone(field), Arc::new)
+        })
+        .collect();
+    marked.then_some(fields)
+}
+
+/// Whether [`mark_extension_text`] marked `field`.
+pub(crate) fn is_marked_extension_text(field: &Field) -> bool {
+    field.metadata().contains_key(EXTENSION_TEXT_KEY)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use crate::convert::CONVERSION_SESSION;
-    use arrow_schema::Fields;
     use vortex::arrow::ArrowSessionExt;
     use vortex::dtype::Nullability;
     use vortex::dtype::PType;
     use vortex::dtype::StructFields;
 
     use super::*;
+
+    /// The label says nothing about how a file stores the text. Over a file of plain text every
+    /// field keeps it, so each equals the table's and no expression needs a cast.
+    #[test]
+    fn labels_over_plain_text_change_no_field() -> anyhow::Result<()> {
+        let schema = |labelled: bool| {
+            let doc = |name: &str| {
+                let field = Field::new(name, DataType::Utf8, true);
+                if labelled {
+                    field.with_metadata([(
+                        "ARROW:extension:name".to_owned(),
+                        "arrow.json".to_owned(),
+                    )])
+                } else {
+                    field
+                }
+            };
+            let entries = Field::new_struct(
+                "entries",
+                vec![Field::new("key", DataType::Utf8, false), doc("value")],
+                false,
+            );
+            Arc::new(Schema::new(vec![
+                doc("Top"),
+                Field::new_struct("Struct", vec![doc("Doc")], true),
+                Field::new("List", DataType::List(doc("item").into()), true),
+                Field::new("LargeList", DataType::LargeList(doc("item").into()), true),
+                Field::new("ListView", DataType::ListView(doc("item").into()), true),
+                Field::new(
+                    "FixedSizeList",
+                    DataType::FixedSizeList(doc("item").into(), 2),
+                    true,
+                ),
+                Field::new("Map", DataType::Map(entries.into(), false), true),
+            ]))
+        };
+        let arrow = CONVERSION_SESSION.arrow();
+        let table = schema(true);
+
+        let plain = arrow.from_arrow_schema(&schema(false))?;
+        let physical = Arc::new(calculate_physical_schema(&plain, &table, &arrow)?);
+        assert_eq!(physical, table);
+        assert_eq!(mark_extension_text(&physical, &plain), table);
+
+        // A file of the JSON type has the same schema; only the text an expression can read has
+        // a mark.
+        let json = arrow.from_arrow_schema(&table)?;
+        let physical = Arc::new(calculate_physical_schema(&json, &table, &arrow)?);
+        assert_eq!(physical, table);
+        let marked = mark_extension_text(&physical, &json);
+        assert!(is_marked_extension_text(marked.field(0)));
+        let DataType::Struct(children) = marked.field(1).data_type() else {
+            anyhow::bail!("a struct");
+        };
+        assert!(is_marked_extension_text(&children[0]));
+        assert_eq!(marked.fields()[2..], table.fields()[2..]);
+        Ok(())
+    }
 
     #[test]
     fn fixed_binary_keeps_its_width_for_arrow_casts() -> anyhow::Result<()> {

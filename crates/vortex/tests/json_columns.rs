@@ -268,14 +268,14 @@ async fn reads_as(
 /// batches have the table's nullability.
 ///
 /// Vortex cannot cast plain text inside a struct to the JSON type, so a labelled child is stored
-/// with the table's nullability.
+/// with the table's nullability, unless the file stores the JSON type.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_non_nullable_file_column_reads_as_the_nullable_table_column(
     #[values(ProjectionPushdown::Off, ProjectionPushdown::On)] pushdown: ProjectionPushdown,
-    #[values(false, true)] labelled: bool,
+    #[values((false, false), (true, false), (true, true))] (labelled, stored_as_json): (bool, bool),
 ) -> anyhow::Result<()> {
-    let child_nullable = labelled;
+    let child_nullable = labelled && !stored_as_json;
     let batch = |nullable: bool, labelled: bool| -> anyhow::Result<RecordBatch> {
         let mut doc = Field::new("Doc", DataType::Utf8, nullable);
         if labelled {
@@ -295,7 +295,7 @@ async fn a_non_nullable_file_column_reads_as_the_nullable_table_column(
         )?)
     };
     reads_as(
-        batch(false, false)?,
+        batch(false, stored_as_json)?,
         batch(true, labelled)?,
         pushdown,
         &[
@@ -342,13 +342,14 @@ async fn a_binary_file_column_reads_as_labelled_text(
     .await
 }
 
-/// A file stores plain text inside a list or a map whose text the table labels. Every row reads
-/// as its text, with the table's label.
+/// A file stores plain text, or the JSON type, inside a list or a map whose text the table
+/// labels. Every row reads as its text, with the table's label.
 #[rstest::rstest]
 #[tokio::test]
 async fn labelled_text_inside_lists_and_maps_reads_as_its_text(
     #[values(ProjectionPushdown::Off, ProjectionPushdown::On)] pushdown: ProjectionPushdown,
     #[values("list", "large list", "fixed-size list", "map")] container: &str,
+    #[values(false, true)] stored_as_json: bool,
 ) -> anyhow::Result<()> {
     let batch = |labelled: bool| -> anyhow::Result<RecordBatch> {
         let mut doc = Field::new("value", DataType::Utf8, true);
@@ -394,14 +395,12 @@ async fn labelled_text_inside_lists_and_maps_reads_as_its_text(
             vec![docs],
         )?)
     };
-    reads_as(
-        batch(false)?,
-        batch(true)?,
-        pushdown,
-        &[
-            r#"SELECT "Docs" FROM t"#,
-            r#"SELECT count(*) AS n FROM t WHERE "Docs" IS NOT NULL"#,
-        ],
-    )
-    .await
+    let mut queries = vec![
+        r#"SELECT "Docs" FROM t"#,
+        r#"SELECT count(*) AS n FROM t WHERE "Docs" IS NOT NULL"#,
+    ];
+    if container == "map" {
+        queries.push(r#"SELECT get_field("Docs", 'a') AS a FROM t"#);
+    }
+    reads_as(batch(stored_as_json)?, batch(true)?, pushdown, &queries).await
 }
