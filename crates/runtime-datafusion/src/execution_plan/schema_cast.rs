@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use arrow::datatypes::{Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow_tools::record_batch;
 use async_stream::stream;
 use async_trait::async_trait;
@@ -272,7 +272,9 @@ impl SchemaCastScanExec {
     ) -> Result<Option<(ProjectionExec, SchemaRef)>> {
         let exprs = projection.expr();
         if exprs.len() >= self.output_schema.fields().len()
-            && !exprs.iter().any(|expr| struct_field(&expr.expr).is_some())
+            && !exprs
+                .iter()
+                .any(|expr| struct_field(&expr.expr, &self.output_schema).is_some())
         {
             return Ok(None);
         }
@@ -298,7 +300,7 @@ impl SchemaCastScanExec {
         let mut target_fields = Vec::with_capacity(exprs.len());
         let mut selected = vec![false; self.output_schema.fields().len()];
         for (index, projected) in exprs.iter().enumerate() {
-            if let Some((column, get_field)) = struct_field(&projected.expr) {
+            if let Some((column, get_field)) = struct_field(&projected.expr, &self.output_schema) {
                 let Some(input_index) = carried.get(column.index()).copied().flatten() else {
                     return Ok(None);
                 };
@@ -353,15 +355,25 @@ impl SchemaCastScanExec {
     }
 }
 
-/// The struct column and the call, where `expr` reads a field of the column by constant names.
-fn struct_field(expr: &Arc<dyn PhysicalExpr>) -> Option<(&Column, &ScalarFunctionExpr)> {
+/// The struct column and the call, where `expr` reads a field of a column of `schema` and every
+/// step of its path names a field of a struct. `get_field` also looks up map keys, which can fail
+/// on the values, and reads a `Null` column, which a scan may not.
+fn struct_field<'a>(
+    expr: &'a Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+) -> Option<(&'a Column, &'a ScalarFunctionExpr)> {
     let get_field = ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(expr.as_ref())?;
     let (source, names) = get_field.args().split_first()?;
     let column = source.downcast_ref::<Column>()?;
-    names
-        .iter()
-        .all(|name| name.is::<Literal>())
-        .then_some((column, get_field))
+    let mut data_type = schema.fields().get(column.index())?.data_type();
+    for name in names {
+        let DataType::Struct(fields) = data_type else {
+            return None;
+        };
+        let name = name.downcast_ref::<Literal>()?.value().try_as_str()??;
+        data_type = fields.find(name)?.1.data_type();
+    }
+    Some((column, get_field))
 }
 
 /// Whether any name occurs more than once.
@@ -729,7 +741,9 @@ impl TableProvider for EnsureSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray, StructArray};
+    use arrow::array::{
+        ArrayRef, Int32Array, Int64Array, StringArray, StructArray, new_empty_array,
+    };
     use arrow::buffer::NullBuffer;
     use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, Field, Fields, Schema};
@@ -2267,8 +2281,42 @@ mod tests {
             &["b"],
         );
 
+        // `get_field(value, 'a')` over one column of `data_type`, which the cast does not change.
+        let lookup = |data_type: DataType| {
+            let schema = Arc::new(Schema::new(vec![Field::new("stored", data_type, true)]));
+            let column = new_empty_array(schema.field(0).data_type());
+            let renamed = projected(
+                storage_scan_with(&schema, vec![column]),
+                &[("stored", "value")],
+            );
+            let target = renamed.schema();
+            let cast = cast_over(renamed, target);
+            let value = physical_col("value", &cast.schema()).expect("column");
+            let field = ScalarFunctionExpr::try_new(
+                datafusion::functions::core::get_field(),
+                vec![value, Arc::new(Literal::new(ScalarValue::from("a")))],
+                &cast.schema(),
+                Arc::new(ConfigOptions::default()),
+            );
+            let exprs = vec![ProjectionExpr::new(
+                Arc::new(field.expect("get_field")),
+                "found",
+            )];
+            Arc::new(ProjectionExec::try_new(exprs, cast).expect("projection"))
+                as Arc<dyn ExecutionPlan>
+        };
+        let entries = Fields::from(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Int32, true),
+        ]);
+        let entries = Field::new("entries", DataType::Struct(entries), false);
+        let map_key = lookup(DataType::Map(Arc::new(entries), false));
+        let null_column = lookup(DataType::Null);
+
         for (case, plan) in [
             ("a computed expression", computed),
+            ("a map key", map_key),
+            ("a field of a NULL column", null_column),
             ("a field of a struct the cast retypes", retyped_struct),
             (
                 "a struct field beside a dropped column the cast retypes",
