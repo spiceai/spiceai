@@ -449,7 +449,7 @@ impl GitTableProvider {
 
         // Validate configuration by fetching a small sample
         client
-            .fetch_files(Some(1), None, false, Arc::clone(&schema))
+            .fetch_files(Some(1), None, false, false, Arc::clone(&schema))
             .await?;
 
         Ok(Self {
@@ -498,6 +498,15 @@ impl TableProvider for GitTableProvider {
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let effective_limit = limit.unwrap_or(self.max_files).min(self.max_files);
 
+        let reads = |column: &str| {
+            projection.is_none_or(|indices| {
+                indices
+                    .iter()
+                    .any(|&index| self.schema.field(index).name() == column)
+            })
+        };
+        let fetch_timestamps = reads("created_at") || reads("updated_at");
+
         // LFS content comes from the working tree, which a scan of another reference on the same
         // clone checks out anew. Those rows are read here, under the lock on the clone.
         if self.client.enable_lfs {
@@ -507,6 +516,7 @@ impl TableProvider for GitTableProvider {
                     Some(effective_limit),
                     self.include.clone(),
                     self.fetch_content,
+                    fetch_timestamps,
                     Arc::clone(&self.schema),
                 )
                 .await
@@ -516,18 +526,11 @@ impl TableProvider for GitTableProvider {
             return table.scan(state, projection, filters, limit).await;
         }
 
-        let reads = |column: &str| {
-            projection.is_none_or(|indices| {
-                indices
-                    .iter()
-                    .any(|&index| self.schema.field(index).name() == column)
-            })
-        };
         let mut options = ReadOptions {
             limit: Some(effective_limit),
             include: self.include.clone(),
             fetch_content: self.fetch_content && reads("content"),
-            fetch_timestamps: reads("created_at") || reads("updated_at"),
+            fetch_timestamps,
             max_file_bytes: self.client.max_file_bytes,
             lfs_content_root: None,
             batch_rows: state.config().batch_size(),
@@ -1276,6 +1279,7 @@ impl GitClient {
         limit: Option<usize>,
         include: Option<Arc<GlobSet>>,
         fetch_content: bool,
+        fetch_timestamps: bool,
         schema: SchemaRef,
     ) -> Result<Vec<RecordBatch>> {
         self.rate_limiter.check_rate_limit().await.ok();
@@ -1292,7 +1296,7 @@ impl GitClient {
             limit,
             include,
             fetch_content,
-            fetch_timestamps: true,
+            fetch_timestamps,
             max_file_bytes: self.max_file_bytes,
             // When LFS is enabled we must read file contents from the working
             // tree rather than the blob — `git lfs checkout` materializes the
@@ -3022,7 +3026,7 @@ mod tests {
         .await?;
         let batches = provider
             .client
-            .fetch_files(None, None, false, Arc::clone(&provider.schema))
+            .fetch_files(None, None, false, true, Arc::clone(&provider.schema))
             .await?;
         let mut paths = Vec::new();
         for batch in &batches {
@@ -3034,6 +3038,26 @@ mod tests {
         }
         paths.sort();
         Ok(paths)
+    }
+
+    /// A dataset over `remote` whose clone is in `cache_path`.
+    async fn new_provider(remote: &LocalRemote, cache_path: &Path) -> Result<GitTableProvider> {
+        GitTableProvider::new(
+            &remote.url(),
+            None,
+            None,
+            GitTableConfig {
+                fetch_content: true,
+                rate_limiter: Arc::new(TestRateLimiter),
+                cache_path: Some(cache_path.to_path_buf()),
+                max_files: DEFAULT_MAX_FILES,
+                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                credentials: GitCredentials::default(),
+                enable_lfs: false,
+                resilience: GitResilienceConfig::default(),
+            },
+        )
+        .await
     }
 
     /// A provider over a repository of `files`, with the directories that hold the repository and
@@ -3067,23 +3091,9 @@ mod tests {
             .expect("commit the files");
 
         let cache = tempfile::tempdir().expect("create the cache's parent directory");
-        let provider = GitTableProvider::new(
-            &remote.url(),
-            None,
-            None,
-            GitTableConfig {
-                fetch_content: true,
-                rate_limiter: Arc::new(TestRateLimiter),
-                cache_path: Some(cache.path().join("clone")),
-                max_files: DEFAULT_MAX_FILES,
-                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
-                credentials: GitCredentials::default(),
-                enable_lfs: false,
-                resilience: GitResilienceConfig::default(),
-            },
-        )
-        .await
-        .expect("load the dataset");
+        let provider = new_provider(&remote, &cache.path().join("clone"))
+            .await
+            .expect("load the dataset");
         (provider, (remote, cache))
     }
 
@@ -3497,12 +3507,13 @@ mod tests {
     }
 
     /// A commit or tree that the clone lost fails a query for the dates, which depend on the whole
-    /// history. Without it, `created_at` would be a later commit's date.
+    /// history. Without it, `created_at` would be a later commit's date. The dataset still loads, and
+    /// queries for other columns still answer.
     #[tokio::test]
     async fn a_lost_part_of_the_history_fails_a_scan_of_the_dates() {
         for lost in ["commit", "root tree", "directory"] {
             let files = [("src/lib.rs".to_string(), "changed".to_string())];
-            let (provider, _directories) = provider_of(&files).await;
+            let (provider, (remote, _cache)) = provider_of(&files).await;
             let id = {
                 let repo = Repository::open(&provider.client.cache_path).expect("open the clone");
                 let head = repo.head().and_then(|head| head.peel_to_commit());
@@ -3532,6 +3543,14 @@ mod tests {
             }
             let batches = read("content").await.expect("the files can still be read");
             assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+            provider
+                .client
+                .fetch_files(None, None, true, false, Arc::clone(&provider.schema))
+                .await
+                .expect("the files can still be read into memory");
+            new_provider(&remote, &provider.client.cache_path)
+                .await
+                .expect("the dataset loads again");
         }
     }
 
@@ -3575,7 +3594,12 @@ mod tests {
         std::fs::write(&secret, "not in the repository").expect("write a file outside");
         std::os::unix::fs::symlink(&secret, remote.path().join("link")).expect("write a link");
         let repo = Repository::open(remote.path()).expect("open the repository");
+        let files = repo
+            .head()
+            .and_then(|head| head.peel_to_tree())
+            .expect("find the tree of the other files");
         let mut index = repo.index().expect("open the index");
+        index.read_tree(&files).expect("keep the other files");
         index.add_path(Path::new("link")).expect("stage the link");
         let tree = index.write_tree().expect("write the tree");
         let tree = repo.find_tree(tree).expect("find the tree");
@@ -3896,7 +3920,7 @@ mod tests {
         .await?;
         let batches = provider
             .client
-            .fetch_files(None, None, true, Arc::clone(&provider.schema))
+            .fetch_files(None, None, true, true, Arc::clone(&provider.schema))
             .await?;
         Ok(arrow::compute::concat_batches(&provider.schema, &batches)
             .expect("batches of one schema"))
