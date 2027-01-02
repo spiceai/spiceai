@@ -36,7 +36,6 @@ use datafusion_table_providers::sql::{
 };
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use reqwest::{Client, ClientBuilder};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use snafu::{Snafu, prelude::*};
 use std::{
@@ -92,8 +91,13 @@ pub enum Error {
     #[snafu(display("Invalid JSON array: {field}"))]
     InvalidJsonArray { field: String },
 
-    #[snafu(display("Failed to deserialize external link: {source}"))]
-    DeserializeExternalLinkFailed { source: serde_json::Error },
+    #[snafu(display(
+        "Failed to deserialize external link: `{field}` is missing or is not {expected}"
+    ))]
+    DeserializeExternalLinkFailed {
+        field: &'static str,
+        expected: &'static str,
+    },
 
     #[snafu(display("Failed to read Arrow stream: {source}"))]
     ArrowStreamReadFailed { source: arrow::error::ArrowError },
@@ -203,6 +207,59 @@ impl FromStr for ResponseStatus {
             }),
         }
     }
+}
+
+/// A failed result chunk download. A chunk URL can carry a storage signature, which
+/// `reqwest::Error`'s `Display` would otherwise include.
+fn chunk_request_failed(source: reqwest::Error) -> Error {
+    Error::HttpRequestFailed {
+        source: source.without_url(),
+    }
+}
+
+/// Removes the query string and fragment from the URL `error` carries, which its `Display`
+/// prints. A presigned URL carries its credentials in the query string.
+fn redact_error_url(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    error
+}
+
+/// A failed request for the next result chunk's link, naming its URL without the query string
+/// or fragment. The link comes from the warehouse's response, so a presigned URL can stand in
+/// its place, and a request, status, or JSON decode error's `Display` prints the URL it carries.
+fn next_chunk_link_failed(error: Error) -> Error {
+    match error {
+        Error::HttpRequestFailed { source } => Error::HttpRequestFailed {
+            source: redact_error_url(source),
+        },
+        Error::JsonParsingFailed { source } => Error::JsonParsingFailed {
+            source: redact_error_url(source),
+        },
+        error => error,
+    }
+}
+
+/// A result chunk link without its query string or fragment, for a log line. The query string
+/// of a presigned link carries its storage credentials.
+fn url_without_query(url: &str) -> &str {
+    url.find(['?', '#']).map_or(url, |end| &url[..end])
+}
+
+/// Traces a statement response by its ID and state. The response can hold presigned result
+/// links, so it is not logged.
+fn trace_statement_response(response: &Value) {
+    tracing::trace!(
+        statement_id = response
+            .get("statement_id")
+            .and_then(serde_json::Value::as_str),
+        state = response
+            .pointer("/status/state")
+            .and_then(serde_json::Value::as_str),
+        "Parsing Databricks JSON response"
+    );
 }
 
 struct SqlWarehouseApi {
@@ -324,7 +381,7 @@ impl SqlWarehouseApi {
                 tracing::trace!(
                     "Fetching chunk {} from {}",
                     link.chunk_index,
-                    link.external_link
+                    url_without_query(&link.external_link)
                 );
 
                 let bytes = match api.fetch_chunk_data(&link.external_link).await {
@@ -340,25 +397,8 @@ impl SqlWarehouseApi {
                 let next_link = match link.next_chunk_internal_link {
                     Some(path) => {
                         let url = format!("https://{}{path}", api.host);
-                        match api
-                            .client
-                            .get(&url)
-                            .bearer_auth(&token)
-                            .send()
-                            .await
-                            .context(HttpRequestFailedSnafu)
-                            .and_then(|resp| {
-                                resp.error_for_status().context(HttpRequestFailedSnafu)
-                            }) {
-                            Ok(response) => match response
-                                .json()
-                                .await
-                                .context(JsonParsingFailedSnafu)
-                                .and_then(Self::extract_external_links)
-                            {
-                                Ok(next) => next,
-                                Err(e) => return Some((Err(e), None)),
-                            },
+                        match api.fetch_next_chunk_link(&url, &token).await {
+                            Ok(next) => next,
                             Err(e) => return Some((Err(e), None)),
                         }
                     }
@@ -417,9 +457,30 @@ impl SqlWarehouseApi {
             return Ok(None);
         };
 
-        serde_json::from_value(link)
-            .context(DeserializeExternalLinkFailedSnafu)
-            .map(Some)
+        ExternalLink::from_value(link).map(Some)
+    }
+
+    /// Requests the next result chunk's link from `url`.
+    async fn fetch_next_chunk_link(
+        &self,
+        url: &str,
+        token: &str,
+    ) -> Result<Option<ExternalLink>, Error> {
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .context(HttpRequestFailedSnafu)
+            .and_then(|resp| resp.error_for_status().context(HttpRequestFailedSnafu))
+            .map_err(next_chunk_link_failed)?;
+        let value = response
+            .json()
+            .await
+            .context(JsonParsingFailedSnafu)
+            .map_err(next_chunk_link_failed)?;
+        Self::extract_external_links(value)
     }
 
     async fn fetch_chunk_data(&self, url: &str) -> Result<bytes::Bytes, Error> {
@@ -427,12 +488,12 @@ impl SqlWarehouseApi {
             .get(url)
             .send()
             .await
-            .context(HttpRequestFailedSnafu)?
+            .map_err(chunk_request_failed)?
             .error_for_status()
-            .context(HttpRequestFailedSnafu)?
+            .map_err(chunk_request_failed)?
             .bytes()
             .await
-            .context(HttpRequestFailedSnafu)
+            .map_err(chunk_request_failed)
     }
 
     fn read_arrow_batches(
@@ -509,12 +570,72 @@ impl SqlWarehouseApi {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
 struct ExternalLink {
     chunk_index: u64,
     #[expect(clippy::struct_field_names)]
     external_link: String,
     next_chunk_internal_link: Option<String>,
+}
+
+impl ExternalLink {
+    /// Reads a link from a statement result. An error names the field, never the value: a
+    /// malformed link can carry a presigned URL wherever a value is expected.
+    fn from_value(link: Value) -> Result<Self, Error> {
+        let Value::Object(mut link) = link else {
+            return DeserializeExternalLinkFailedSnafu {
+                field: "external_links",
+                expected: "an array of objects",
+            }
+            .fail();
+        };
+        let chunk_index = link.get("chunk_index").and_then(Value::as_u64).context(
+            DeserializeExternalLinkFailedSnafu {
+                field: "chunk_index",
+                expected: "a non-negative integer",
+            },
+        )?;
+        let Some(Value::String(external_link)) = link.get_mut("external_link").map(Value::take)
+        else {
+            return DeserializeExternalLinkFailedSnafu {
+                field: "external_link",
+                expected: "a string",
+            }
+            .fail();
+        };
+        let next_chunk_internal_link =
+            match link.get_mut("next_chunk_internal_link").map(Value::take) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) => Some(path),
+                Some(_) => {
+                    return DeserializeExternalLinkFailedSnafu {
+                        field: "next_chunk_internal_link",
+                        expected: "a string or null",
+                    }
+                    .fail();
+                }
+            };
+        Ok(Self {
+            chunk_index,
+            external_link,
+            next_chunk_internal_link,
+        })
+    }
+}
+
+impl std::fmt::Debug for ExternalLink {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalLink")
+            .field("chunk_index", &self.chunk_index)
+            .field("external_link", &url_without_query(&self.external_link))
+            .field(
+                "next_chunk_internal_link",
+                &self
+                    .next_chunk_internal_link
+                    .as_deref()
+                    .map(url_without_query),
+            )
+            .finish()
+    }
 }
 
 fn schema_from_json(json_value: &Value) -> Result<SchemaRef, Error> {
@@ -698,7 +819,7 @@ impl<'a> AsyncDbConnection<Arc<SqlWarehouseApi>, &'a dyn Sync> for SqlWarehouseC
 
         let mut response = self.api.execute_sql_statement(&token, &payload).await?;
 
-        tracing::trace!("Parsing Databricks JSON response: {response}");
+        trace_statement_response(&response);
 
         let mut state = SqlWarehouseApi::extract_response_status(&response)?;
         let statement_id = SqlWarehouseApi::extract_statement_id(&response)?;
@@ -767,5 +888,636 @@ impl crate::Read for DatabricksSqlWarehouse {
                 .create_federated_table_provider()
                 .context(TableProviderCreationFailedSnafu)?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::RefCell,
+        io::{Read, Write},
+        sync::{Mutex, Once, PoisonError, mpsc},
+    };
+    use token_provider::StaticTokenProvider;
+
+    /// The path of the fake presigned result URL the tests request.
+    const PRESIGNED_PATH: &str = "/redaction-probe/presigned-result-chunk-0.arrow";
+
+    /// The query string of a fake presigned object storage URL. No value is a real credential.
+    const PRESIGNED_QUERY: &str = "X-Amz-Algorithm=AWS4-HMAC-SHA256\
+        &X-Amz-Credential=FAKEACCESSKEYID%2F20260101%2Fus-west-2%2Fs3%2Faws4_request\
+        &X-Amz-Date=20260101T000000Z\
+        &X-Amz-Expires=900\
+        &X-Amz-Security-Token=FAKE-SECURITY-TOKEN-NOT-A-SECRET\
+        &X-Amz-SignedHeaders=host\
+        &X-Amz-Signature=0000fake0signature0000";
+
+    /// Parts of [`PRESIGNED_QUERY`] that no log line or returned error may contain.
+    const PRESIGNED_QUERY_PARTS: [&str; 7] = [
+        "X-Amz-Security-Token",
+        "Signature",
+        "FAKE-SECURITY-TOKEN-NOT-A-SECRET",
+        "0000fake0signature0000",
+        "X-Amz-",
+        "FAKEACCESSKEYID",
+        "20260101T000000Z",
+    ];
+
+    fn presigned_link(origin: &str) -> String {
+        format!("{origin}{PRESIGNED_PATH}?{PRESIGNED_QUERY}")
+    }
+
+    /// Asserts that the captured text names no part of [`PRESIGNED_QUERY`].
+    fn assert_no_presigned_query(captured: &[String]) {
+        assert!(!captured.is_empty(), "nothing was captured");
+        let text = captured.join("\n");
+        for part in PRESIGNED_QUERY_PARTS {
+            assert!(
+                PRESIGNED_QUERY.contains(part),
+                "`{part}` is not in the requested URL, so its absence proves nothing"
+            );
+            assert!(
+                !text.contains(part),
+                "the captured text names `{part}` from the URL's query string:\n{text}"
+            );
+        }
+        assert!(
+            !text.contains(&format!("{PRESIGNED_PATH}?")),
+            "the captured text names the URL's query string:\n{text}"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    thread_local! {
+        /// The sink of the innermost [`capture_logs`] running on this thread.
+        static CAPTURE_SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+    }
+
+    /// Writes each event to the sink of the thread that emitted it, and discards it when that
+    /// thread has none.
+    struct ThreadSink;
+
+    impl Write for ThreadSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = CAPTURE_SINK.try_with(|current| {
+                if let Some(sink) = current.borrow().as_ref() {
+                    sink.0
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend_from_slice(buf);
+                }
+            });
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Sets this thread's sink until dropped, including by a panic, then restores the sink it
+    /// replaced, so a nested capture hands the thread back to the outer one.
+    struct SinkGuard(Option<Sink>);
+
+    impl SinkGuard {
+        fn set(sink: Sink) -> Self {
+            Self(CAPTURE_SINK.with(|current| current.replace(Some(sink))))
+        }
+    }
+
+    impl Drop for SinkGuard {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            let _ = CAPTURE_SINK.try_with(|current| current.replace(previous));
+        }
+    }
+
+    /// Runs `future` with a subscriber that records this crate's events at every level, and
+    /// returns its output with the recorded lines, which it also prints.
+    ///
+    /// The subscriber is installed globally, once per test binary, because `tracing` caches
+    /// whether a callsite is enabled process-wide: a subscriber set only on this thread misses
+    /// an event whose callsite a parallel test reached first without one. Each capture records
+    /// only the events of its own thread, so the test must run on a current-thread runtime.
+    async fn capture_logs<F: Future>(future: F) -> (F::Output, Vec<String>) {
+        static SUBSCRIBER: Once = Once::new();
+        SUBSCRIBER.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| ThreadSink)
+                .with_env_filter(tracing_subscriber::EnvFilter::new("data_components=trace"))
+                .with_ansi(false)
+                .without_time()
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other global subscriber should be set in this test binary");
+        });
+        let sink = Sink::default();
+        let guard = SinkGuard::set(sink.clone());
+        let output = future.await;
+        drop(guard);
+
+        let captured = sink
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let lines: Vec<String> = String::from_utf8_lossy(&captured)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        for line in &lines {
+            println!("captured log: {line}");
+        }
+        (output, lines)
+    }
+
+    fn test_api() -> Arc<SqlWarehouseApi> {
+        test_api_at("redaction-probe.invalid")
+    }
+
+    fn test_api_at(host: &str) -> Arc<SqlWarehouseApi> {
+        Arc::new(SqlWarehouseApi {
+            client: Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("client should build"),
+            host: host.to_string(),
+            sql_warehouse_id: "redaction-probe-warehouse".to_string(),
+            token_provider: Arc::new(StaticTokenProvider::new("fake-token".into())),
+        })
+    }
+
+    /// A statement result whose only chunk is at `link`.
+    fn chunk_result(link: &str) -> Value {
+        json!({
+            "external_links": [{
+                "chunk_index": 0,
+                "external_link": link,
+                "next_chunk_internal_link": null,
+            }]
+        })
+    }
+
+    /// Reads `result`, which must fail, and returns the error with the captured log lines
+    /// followed by the `Display` and `Debug` output of the error and each of its sources.
+    async fn read_failure(result: Value) -> (Error, Vec<String>) {
+        read_failure_with(test_api(), result).await
+    }
+
+    /// [`read_failure`] with `api`.
+    async fn read_failure_with(api: Arc<SqlWarehouseApi>, result: Value) -> (Error, Vec<String>) {
+        let (result, mut captured) = capture_logs(api.fetch_external_links(result)).await;
+        let Err(error) = result else {
+            panic!("the statement result read should fail");
+        };
+        captured.extend(error_texts(&error));
+        (error, captured)
+    }
+
+    /// The `Display` and `Debug` output of `error` and each of its sources, which it also
+    /// prints.
+    fn error_texts(error: &Error) -> Vec<String> {
+        let texts: Vec<String> = std::iter::successors(
+            Some(error as &(dyn std::error::Error + 'static)),
+            |current| current.source(),
+        )
+        .flat_map(|current| [current.to_string(), format!("{current:?}")])
+        .collect();
+        for text in &texts {
+            println!("error text: {text}");
+        }
+        texts
+    }
+
+    /// Asserts that the chunk download was traced once, by the link's path.
+    fn assert_fetch_logged(captured: &[String]) {
+        let fetches: Vec<&String> = captured
+            .iter()
+            .filter(|line| line.contains("Fetching chunk 0 from"))
+            .collect();
+        assert_eq!(fetches.len(), 1, "expected one `Fetching chunk` event");
+        assert!(
+            fetches[0].contains(PRESIGNED_PATH),
+            "the event should name the link's path: {}",
+            fetches[0]
+        );
+    }
+
+    /// Answers one connection with `response`, written as is, then closes it. Returns the
+    /// server's origin and a receiver for the request head it read.
+    fn serve_once(response: impl Into<Vec<u8>>) -> (String, mpsc::Receiver<String>) {
+        let response = response.into();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("should bind to a port");
+        let origin = format!(
+            "http://{}",
+            listener.local_addr().expect("should have a local address")
+        );
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request: Vec<u8> = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
+            let _ = stream.write_all(&response);
+        });
+        (origin, receiver)
+    }
+
+    /// A response carrying a result chunk that holds one batch of three rows.
+    fn chunk_response() -> Vec<u8> {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "id",
+                arrow::datatypes::DataType::Int64,
+                false,
+            )])),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])) as arrow::array::ArrayRef],
+        )
+        .expect("batch");
+        let mut chunk = Vec::new();
+        {
+            let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut chunk, &batch.schema())
+                .expect("stream writer");
+            writer.write(&batch).expect("write batch");
+            writer.finish().expect("finish stream");
+        }
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apache.arrow.stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            chunk.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&chunk);
+        response
+    }
+
+    /// A loopback port held by a bound socket that never listens: a connection to it is
+    /// refused, and no other socket can take the port while the socket lives.
+    fn refusing_port() -> (tokio::net::TcpSocket, u16) {
+        let socket = tokio::net::TcpSocket::new_v4().expect("should create a socket");
+        socket
+            .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("should bind to a port");
+        let port = socket
+            .local_addr()
+            .expect("should have a local address")
+            .port();
+        (socket, port)
+    }
+
+    /// Asserts that the server was asked for the link's full path and query string.
+    fn assert_full_link_requested(request: &mpsc::Receiver<String>) {
+        let request = request
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the server should receive the chunk request");
+        assert!(
+            request.starts_with(&format!(
+                "GET {PRESIGNED_PATH}?{PRESIGNED_QUERY} HTTP/1.1\r\n"
+            )),
+            "the download should request the full link: {request}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_chunk_connect_error() {
+        let (_socket, port) = refusing_port();
+        let link = presigned_link(&format!("http://127.0.0.1:{port}"));
+
+        let (error, captured) = read_failure(chunk_result(&link)).await;
+
+        assert!(
+            matches!(&error, Error::HttpRequestFailed { source } if source.is_connect()),
+            "unexpected error: {error}"
+        );
+        assert_fetch_logged(&captured);
+        assert_no_presigned_query(&captured);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_chunk_status_error() {
+        let (origin, request) =
+            serve_once("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+        let (error, captured) = read_failure(chunk_result(&presigned_link(&origin))).await;
+
+        assert!(
+            matches!(
+                &error,
+                Error::HttpRequestFailed { source }
+                    if source.status() == Some(reqwest::StatusCode::FORBIDDEN)
+            ),
+            "unexpected error: {error}"
+        );
+        assert_full_link_requested(&request);
+        assert_fetch_logged(&captured);
+        assert_no_presigned_query(&captured);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_chunk_body_error() {
+        // The response declares more body than it sends.
+        let (origin, request) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\npartial body",
+        );
+
+        let (error, captured) = read_failure(chunk_result(&presigned_link(&origin))).await;
+
+        assert!(
+            matches!(
+                &error,
+                Error::HttpRequestFailed { source } if source.is_body() || source.is_decode()
+            ),
+            "unexpected error: {error}"
+        );
+        assert_full_link_requested(&request);
+        assert_fetch_logged(&captured);
+        assert_no_presigned_query(&captured);
+    }
+
+    /// A malformed result chunk link fails the read with an error whose message, `Debug`
+    /// output, and source chain all omit the presigned URL found in its place.
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_malformed_link_errors() {
+        let link = presigned_link("https://bucket.s3.us-west-2.amazonaws.com");
+
+        for malformed in [
+            json!(link),
+            json!({"chunk_index": link, "external_link": link}),
+            json!({"chunk_index": 0, "external_link": [link]}),
+            json!({"chunk_index": 0, "external_link": link, "next_chunk_internal_link": [link]}),
+        ] {
+            let (error, captured) = read_failure(json!({ "external_links": [malformed] })).await;
+
+            assert!(
+                matches!(&error, Error::DeserializeExternalLinkFailed { .. }),
+                "unexpected error: {error}"
+            );
+            assert_no_presigned_query(&captured);
+        }
+    }
+
+    /// RFC 3986 section 3: the first `?` starts the query and the first `#` the fragment.
+    #[test]
+    fn presigned_query_redaction_url_without_query() {
+        for (url, expected) in [
+            (
+                "https://bucket.s3.us-west-2.amazonaws.com/a/b.arrow?X-Amz-Signature=fake",
+                "https://bucket.s3.us-west-2.amazonaws.com/a/b.arrow",
+            ),
+            ("https://host/a?x=1#y", "https://host/a"),
+            ("https://host/a#y?x=1", "https://host/a"),
+            ("https://host:8443/a/b", "https://host:8443/a/b"),
+            ("https://host/?", "https://host/"),
+            ("", ""),
+        ] {
+            assert_eq!(url_without_query(url), expected, "for {url}");
+        }
+    }
+
+    /// The statement API is only reachable over HTTPS, so this checks the query path's trace of
+    /// a statement response directly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_statement_response_trace() {
+        let response = json!({
+            "statement_id": "redaction-probe-statement",
+            "status": {"state": "SUCCEEDED"},
+            "result": chunk_result(&presigned_link("https://bucket.s3.us-west-2.amazonaws.com")),
+        });
+
+        let ((), captured) = capture_logs(async {
+            trace_statement_response(&response);
+        })
+        .await;
+
+        let traces: Vec<&String> = captured
+            .iter()
+            .filter(|line| line.contains("Parsing Databricks JSON response"))
+            .collect();
+        assert_eq!(traces.len(), 1, "expected one statement response event");
+        assert!(
+            traces[0].contains("redaction-probe-statement") && traces[0].contains("SUCCEEDED"),
+            "the event should name the statement and its state: {}",
+            traces[0]
+        );
+        assert_no_presigned_query(&captured);
+    }
+
+    /// A result chunk link's `Debug` output omits the query string and fragment of both the
+    /// link and the next chunk's link, either of which can carry storage credentials.
+    #[test]
+    fn presigned_query_redaction_external_link_debug() {
+        let next_path = "/api/2.0/sql/statements/redaction-probe-statement/result/chunks/1";
+        for (next_chunk_internal_link, expected_next) in [
+            (None, "None".to_string()),
+            (
+                Some(format!("{next_path}?{PRESIGNED_QUERY}")),
+                format!("Some({next_path:?})"),
+            ),
+            (
+                Some(format!("{next_path}#{PRESIGNED_QUERY}")),
+                format!("Some({next_path:?})"),
+            ),
+        ] {
+            let link = ExternalLink {
+                chunk_index: 0,
+                external_link: presigned_link("https://bucket.s3.us-west-2.amazonaws.com"),
+                next_chunk_internal_link,
+            };
+
+            let debug = format!("{link:?}");
+            println!("debug output: {debug}");
+            assert_eq!(
+                debug,
+                format!(
+                    "ExternalLink {{ chunk_index: 0, external_link: \
+                     \"https://bucket.s3.us-west-2.amazonaws.com{PRESIGNED_PATH}\", \
+                     next_chunk_internal_link: {expected_next} }}"
+                ),
+            );
+            assert_no_presigned_query(&[debug]);
+        }
+    }
+
+    /// A statement result's link keeps its chunk index and both links exactly as the warehouse
+    /// sent them, whether the next link is a string, null, or absent, and whatever other
+    /// fields the link carries.
+    #[test]
+    fn presigned_query_redaction_external_link_parser() {
+        let external_link = presigned_link("https://bucket.s3.us-west-2.amazonaws.com");
+        let next_link =
+            "/api/2.0/sql/statements/redaction-probe-statement/result/chunks/4?row_offset=400";
+
+        for (case, value, expected_chunk_index, expected_next) in [
+            (
+                "string next link",
+                json!({
+                    "chunk_index": 1,
+                    "external_link": external_link,
+                    "next_chunk_internal_link": next_link,
+                }),
+                1,
+                Some(next_link),
+            ),
+            (
+                "omitted next link",
+                json!({"chunk_index": 0, "external_link": external_link}),
+                0,
+                None,
+            ),
+            (
+                "null next link",
+                json!({
+                    "chunk_index": 2,
+                    "external_link": external_link,
+                    "next_chunk_internal_link": null,
+                }),
+                2,
+                None,
+            ),
+            (
+                "extra response metadata",
+                json!({
+                    "chunk_index": 3,
+                    "row_offset": 300,
+                    "row_count": 100,
+                    "byte_count": 4096,
+                    "next_chunk_index": 4,
+                    "expiration": "2026-01-01T00:15:00.000Z",
+                    "http_headers": {"x-ms-blob-type": "BlockBlob"},
+                    "external_link": external_link,
+                    "next_chunk_internal_link": next_link,
+                }),
+                3,
+                Some(next_link),
+            ),
+        ] {
+            let link = ExternalLink::from_value(value)
+                .unwrap_or_else(|error| panic!("{case}: the link should parse: {error}"));
+            assert_eq!(link.chunk_index, expected_chunk_index, "{case}");
+            assert_eq!(link.external_link, external_link, "{case}");
+            assert_eq!(
+                link.next_chunk_internal_link.as_deref(),
+                expected_next,
+                "{case}"
+            );
+        }
+    }
+
+    /// When the request for the next result chunk's link fails, the read fails with an error
+    /// that names the link's URL without its query string or fragment. The statement API is
+    /// only reachable over HTTPS, so the request goes to a refusing port.
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_next_chunk_link_read_error() {
+        let next_path = "/api/2.0/sql/statements/redaction-probe-statement/result/chunks/1";
+
+        for separator in ['?', '#'] {
+            let (chunk_origin, chunk_request) = serve_once(chunk_response());
+            let (_socket, port) = refusing_port();
+            let result = json!({
+                "external_links": [{
+                    "chunk_index": 0,
+                    "external_link": presigned_link(&chunk_origin),
+                    "next_chunk_internal_link": format!("{next_path}{separator}{PRESIGNED_QUERY}"),
+                }]
+            });
+
+            let (error, captured) =
+                read_failure_with(test_api_at(&format!("127.0.0.1:{port}")), result).await;
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "HTTP request failed: error sending request for url \
+                     (https://127.0.0.1:{port}{next_path})"
+                ),
+                "next link with `{separator}`"
+            );
+            assert!(
+                matches!(&error, Error::HttpRequestFailed { source } if source.is_connect()),
+                "next link with `{separator}`: unexpected error: {error}"
+            );
+            assert_full_link_requested(&chunk_request);
+            assert_fetch_logged(&captured);
+            assert_no_presigned_query(&captured);
+        }
+    }
+
+    /// A failed request for the next result chunk's link returns an error that names the
+    /// link's URL without its query string or fragment, whether the connection is refused, the
+    /// warehouse answers with an error status, or it answers with a body that is not JSON. The
+    /// request still carries the full link.
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_next_chunk_link_errors() {
+        let next_path = "/api/2.0/sql/statements/redaction-probe-statement/result/chunks/1";
+        let (_socket, refused) = refusing_port();
+
+        for separator in ['?', '#'] {
+            for (case, response, expected) in [
+                (
+                    "refused connection",
+                    None,
+                    "HTTP request failed: error sending request for url (<url>)",
+                ),
+                (
+                    "error status",
+                    Some(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    ),
+                    "HTTP request failed: HTTP status client error (404 Not Found) for url (<url>)",
+                ),
+                (
+                    "non-JSON body",
+                    Some(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json",
+                    ),
+                    // reqwest 0.12 names no URL in a JSON decode error.
+                    "JSON parsing failed: error decoding response body",
+                ),
+            ] {
+                let case = format!("{case}, next link with `{separator}`");
+                let (origin, request) = match response {
+                    Some(response) => {
+                        let (origin, request) = serve_once(response);
+                        (origin, Some(request))
+                    }
+                    None => (format!("http://127.0.0.1:{refused}"), None),
+                };
+                let url = format!("{origin}{next_path}{separator}{PRESIGNED_QUERY}");
+
+                let Err(error) = test_api().fetch_next_chunk_link(&url, "fake-token").await else {
+                    panic!("{case}: the request must fail");
+                };
+
+                let expected = expected.replace("<url>", &format!("{origin}{next_path}"));
+                assert_eq!(error.to_string(), expected, "{case}");
+                if let Some(request) = request {
+                    let request = request
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("the server should receive the request");
+                    let target = if separator == '?' {
+                        format!("{next_path}?{PRESIGNED_QUERY}")
+                    } else {
+                        next_path.to_string()
+                    };
+                    assert!(
+                        request.starts_with(&format!("GET {target} HTTP/1.1\r\n")),
+                        "{case}: the request should carry the full link: {request}"
+                    );
+                }
+                assert_no_presigned_query(&error_texts(&error));
+            }
+        }
     }
 }
