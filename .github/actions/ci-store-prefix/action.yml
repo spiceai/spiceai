@@ -6,9 +6,9 @@ description: >-
   uses the shared keys (an empty segment). Any other run (a pull request, the merge queue, a
   feature or release branch) uses `untrusted/<repository id>/<github.ref>/`, the only keys the
   store lets it write, and reads its own writes there; the repository id keeps two
-  repositories' refs apart. (On macOS, setup-sccache gives trunk's merge queue one compiler-cache
-  prefix of its own on the SMB share, which is not this store.) Sets CI_STORE_PREFIX for the
-  rest of the job and outputs it. Every
+  repositories' refs apart. (setup-sccache gives trunk's merge queue one compiler-cache prefix to
+  share: `sccache/untrusted/<repository id>/merge-queue-v1/` here, and one on the macOS SMB share,
+  which is not this store.) Sets CI_STORE_PREFIX for the rest of the job and outputs it. Every
   writer takes the segment from here, and so does every reader of the run's own writes. A build
   another ref made is read where that ref stored it: setup-spiced reads trunk's builds at the
   shared keys from any ref, and verifies each against its trunk attestation. Given `spicepod`, it also
