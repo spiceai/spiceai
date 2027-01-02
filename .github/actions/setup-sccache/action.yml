@@ -22,6 +22,8 @@ runs:
     - name: Set up sccache (Linux)
       if: runner.os == 'Linux'
       shell: bash
+      env:
+        MINIO_ENDPOINT: ${{ inputs.minio_endpoint }}
       run: |
         sudo apt-get update && sudo apt-get install wget -y
         wget -q https://github.com/mozilla/sccache/releases/download/v0.9.1/sccache-v0.9.1-x86_64-unknown-linux-musl.tar.gz
@@ -29,7 +31,11 @@ runs:
         sudo mv sccache-v0.9.1-x86_64-unknown-linux-musl/sccache /usr/local/bin
         rm -rf ~/.config/sccache/config
         mkdir -p ~/.config/sccache
-        cat <<EOF > ~/.config/sccache/config
+        if [ -z "$MINIO_ENDPOINT" ]; then
+          echo "::warning::sccache minio_endpoint is empty; using a local disk compiler cache instead of the remote S3 cache."
+          echo "[cache.disk]" > ~/.config/sccache/config
+        else
+          cat <<EOF > ~/.config/sccache/config
         [cache.s3]
         bucket = "sccache"
         endpoint = "${{ inputs.minio_endpoint }}"
@@ -38,6 +44,7 @@ runs:
         no_credentials = false
         region = "us-east-1"
         EOF
+        fi
 
     - name: Set up sccache (macOS - self-hosted only)
       if: runner.os == 'macOS' && inputs.minio_endpoint != ''
