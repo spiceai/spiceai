@@ -243,7 +243,7 @@ macro_rules! downcast_and_stringify_ts {
             .downcast_ref::<$t>()
             .ok_or_else(|| anyhow!("Failed to downcast timestamp array"))?
             .value($index);
-        let secs = ts / $scale;
+        let secs = ts.div_euclid($scale);
         let sub = ts.rem_euclid($scale);
         let sub_u32 = u32::try_from(sub)
             .map_err(|_| anyhow!("Subsecond value out of range for u32: {}", sub))?;
@@ -474,18 +474,13 @@ pub fn array_value_to_string(array: &dyn Array, index: usize) -> Result<Option<S
                 Ok(Some(dt.format("%Y-%m-%d %H:%M:%S").to_string()))
             }
             TimeUnit::Millisecond => {
-                let ts = array
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .ok_or_else(|| anyhow!("Failed to downcast TimestampMillisecondArray"))?
-                    .value(index);
-                let secs = ts / 1000;
-                let sub_ms = ts.rem_euclid(1000);
-                let sub_u32 = u32::try_from(sub_ms)?;
-                let nanos = sub_u32 * 1_000_000;
-                let dt = DateTime::from_timestamp(secs, nanos)
-                    .ok_or_else(|| anyhow!("Invalid timestamp"))?;
-                Ok(Some(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+                downcast_and_stringify_ts!(
+                    array,
+                    index,
+                    TimestampMillisecondArray,
+                    1_000,
+                    "%Y-%m-%d %H:%M:%S%.3f"
+                )
             }
             TimeUnit::Microsecond => {
                 downcast_and_stringify_ts!(
@@ -2123,6 +2118,101 @@ mod test {
                 "{expected} against {actual}"
             );
         }
+    }
+
+    #[test]
+    fn timestamps_before_1970_render_as_their_own_instant() {
+        use arrow::array::ArrayRef;
+
+        fn render(array: &ArrayRef) -> Vec<String> {
+            (0..array.len())
+                .map(|row| {
+                    array_value_to_string(array.as_ref(), row)
+                        .expect("a timestamp renders")
+                        .expect("the value is not null")
+                })
+                .collect()
+        }
+
+        let millis: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![
+            -1, 999, -1_000, -1_001, 0,
+        ]));
+        assert_eq!(
+            render(&millis),
+            [
+                "1969-12-31 23:59:59.999",
+                "1970-01-01 00:00:00.999",
+                "1969-12-31 23:59:59.000",
+                "1969-12-31 23:59:58.999",
+                "1970-01-01 00:00:00.000",
+            ]
+        );
+
+        let micros: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![
+            -1, 999_999, -1_000_000, -1_000_001, 0,
+        ]));
+        assert_eq!(
+            render(&micros),
+            [
+                "1969-12-31 23:59:59.999999",
+                "1970-01-01 00:00:00.999999",
+                "1969-12-31 23:59:59.000000",
+                "1969-12-31 23:59:58.999999",
+                "1970-01-01 00:00:00.000000",
+            ]
+        );
+
+        let nanos: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![
+            -1,
+            999_999_999,
+            -1_000_000_000,
+            -1_000_000_001,
+            i64::MIN,
+        ]));
+        assert_eq!(
+            render(&nanos),
+            [
+                "1969-12-31 23:59:59.999999999",
+                "1970-01-01 00:00:00.999999999",
+                "1969-12-31 23:59:59.000000000",
+                "1969-12-31 23:59:58.999999999",
+                "1677-09-21 00:12:43.145224192",
+            ]
+        );
+    }
+
+    #[test]
+    fn two_instants_around_1970_are_not_equal() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            false,
+        )]));
+        let batch = |value: i64| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(TimestampMicrosecondArray::from(vec![value]))],
+            )
+            .expect("the batch matches its schema")
+        };
+        let (before, after) = (batch(-1), batch(999_999));
+
+        let same = validate_batches_as_strings(&before, &before).expect("comparable");
+        assert!(
+            matches!(same, QueryValidationResult::Pass),
+            "an instant equals itself: {same:?}"
+        );
+        let different = validate_batches_as_strings(&before, &after).expect("comparable");
+        let QueryValidationResult::Fail(QueryValidationFailReason::DataMismatch {
+            expected,
+            actual,
+            ..
+        }) = different
+        else {
+            panic!("instants one second apart must differ: {different:?}");
+        };
+        assert_eq!(expected, "\"1969-12-31 23:59:59.999999\"");
+        assert_eq!(actual, "\"1970-01-01 00:00:00.999999\"");
     }
 
     #[test]
