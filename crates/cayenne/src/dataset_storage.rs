@@ -212,6 +212,15 @@ pub fn location_unreachable_message(dataset: &str, location: &str, cause: &str) 
     )
 }
 
+/// The message of [`QueryReadError::StateKeptChanging`].
+#[must_use]
+pub fn state_kept_changing_message(dataset: &str, limit: std::time::Duration) -> String {
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): writes or maintenance kept changing the table while the query read its latest state, for {}, so the query fails rather than return results that may miss acknowledged writes. Rerun the query.",
+        crate::metastore_layout::describe_duration(limit)
+    )
+}
+
 /// *Query outlived its files* (#16245): a scan read past `retention` after the
 /// state it reads was confirmed, when the files it names may be reclaimed.
 #[must_use]
@@ -244,6 +253,14 @@ pub enum QueryReadError {
         /// What the location answered, or that it did not answer in time.
         cause: String,
     },
+    /// Each read of the dataset's latest state started over, because a write or
+    /// maintenance of the table committed beside it.
+    StateKeptChanging {
+        /// The dataset queried.
+        dataset: String,
+        /// How long the read was retried.
+        limit: std::time::Duration,
+    },
     /// The scan ran past the data-file retention (see
     /// [`query_outlived_files_message`]).
     OutlivedFiles {
@@ -270,6 +287,9 @@ impl Display for QueryReadError {
                 location,
                 cause,
             } => f.write_str(&location_unreachable_message(dataset, location, cause)),
+            Self::StateKeptChanging { dataset, limit } => {
+                f.write_str(&state_kept_changing_message(dataset, *limit))
+            }
             Self::OutlivedFiles { dataset, retention } => {
                 f.write_str(&query_outlived_files_message(dataset, *retention))
             }
@@ -1577,6 +1597,14 @@ mod tests {
             }
             .to_string(),
             "Failed to query dataset 'orders' (cayenne): the shared state location 's3://bucket/state' did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds. Cause: no answer within 10 seconds"
+        );
+        assert_eq!(
+            QueryReadError::StateKeptChanging {
+                dataset: "orders".to_string(),
+                limit: std::time::Duration::from_secs(10),
+            }
+            .to_string(),
+            "Failed to query dataset 'orders' (cayenne): writes or maintenance kept changing the table while the query read its latest state, for 10 seconds, so the query fails rather than return results that may miss acknowledged writes. Rerun the query."
         );
         assert_eq!(
             QueryReadError::OutlivedFiles {

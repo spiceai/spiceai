@@ -117,8 +117,8 @@ pub(crate) enum CompactionOutcome {
     /// Another instance took the merge and did not return it in time, so the
     /// writer released its inputs.
     Expired,
-    /// A staged append is mid-finalization, so files would be neither cleanly
-    /// in nor out of the scan.
+    /// A staged append is mid-finalization, or a reload of the table was cut
+    /// short, so files would be neither cleanly in nor out of the scan.
     DeclinedStagingInflight,
     /// Neither the file-count nor the protected-snapshot trigger has fired.
     DeclinedBelowTrigger,

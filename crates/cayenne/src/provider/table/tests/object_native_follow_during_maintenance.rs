@@ -21,6 +21,9 @@ limitations under the License.
 use super::*;
 use crate::metadata::ObjectStoreConfig;
 use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use crate::provider::maintenance_metrics::{
+    CompactionKind, CompactionOutcome, recorded_compactions,
+};
 use datafusion_table_providers::util::column_reference::ColumnReference;
 use object_store::memory::InMemory;
 use object_store_sim::{
@@ -612,6 +615,52 @@ async fn a_compaction_pass_finishes_a_cancelled_reload() {
     );
 }
 
+/// A merge or a bake declines on a table whose reload was cut short, and discards
+/// its output when that happens before its commit. Each counts once, by its reason.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_or_bake_that_meets_a_cancelled_reload_is_counted(
+    #[values(CompactionKind::ProtectedSubset, CompactionKind::Bake)] kind: CompactionKind,
+    #[values(false, true)] during: bool,
+) {
+    let table = Arc::new(Table::create(true).await);
+    table
+        .insert(&[(1, 100), (101, 200), (1, 10), (301, 400), (401, 500)])
+        .await;
+    let provider = &table.provider;
+    assert!(
+        coalesced_task_try_claim(&provider.post_write_compaction_state),
+        "precondition: no other pass runs"
+    );
+    if during {
+        let reloading = Arc::clone(&table);
+        *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move { cancel_a_reload(&reloading).await })
+        }));
+    } else {
+        cancel_a_reload(&table).await;
+    }
+    recorded_compactions::take(TABLE);
+    let committed = if kind == CompactionKind::Bake {
+        provider.bake_seq_prefix_protected_snapshots().await
+    } else {
+        provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+    };
+    assert!(!committed.expect("the pass ends"), "nothing is committed");
+    assert!(
+        provider.reload_incomplete(),
+        "precondition: the pass met the cancelled reload"
+    );
+    let outcome = if during {
+        CompactionOutcome::AbortedConcurrentChange
+    } else {
+        CompactionOutcome::DeclinedStagingInflight
+    };
+    assert_eq!(recorded_compactions::take(TABLE), vec![(kind, outcome)]);
+}
+
 /// A full rewrite folds in every protected snapshot and clears their deletes. It
 /// does not start on a table whose reload was cut short. One that has read the
 /// table by then commits: the table's caches still hold all it committed.
@@ -1124,7 +1173,11 @@ async fn a_query_whose_reload_keeps_starting_over_ends() {
     let query = table.try_count("count(id + 0)");
     let read = tokio::time::timeout(Duration::from_secs(60), query).await;
     let error = read.expect("the query ends").expect_err("no whole reload");
-    assert!(error.to_string().contains("kept starting over"), "{error}");
+    let expected = crate::dataset_storage::state_kept_changing_message(
+        TABLE,
+        crate::metastore_layout::HEAD_CONFIRM_DEADLINE,
+    );
+    assert!(error.to_string().contains(&expected), "{error}");
     TEST_POST_DELETION_ROWS_READ_HOOKS
         .lock()
         .remove(table.provider.table_id());

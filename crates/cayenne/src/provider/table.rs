@@ -9005,6 +9005,9 @@ struct MergePlanSight {
 
 /// Why a protected-snapshot merge pass chose no inputs.
 enum ProtectedMergeDecline {
+    /// A reload of the table was cut short, so its snapshots and deletes may be
+    /// behind the catalog.
+    ReloadIncomplete,
     /// Fewer than two protected snapshots.
     NoCandidates,
     /// Fewer than two runs that no running merge claims.
@@ -45910,7 +45913,7 @@ impl CayenneTableProvider {
         let (candidates, fence_max_delete_seq, deletion_snapshot, snapshot_at_capture, in_flight) = {
             let _fence = self.listing_fence.read().await;
             if self.reload_incomplete() {
-                return Err(ProtectedMergeDecline::NoCandidates);
+                return Err(ProtectedMergeDecline::ReloadIncomplete);
             }
             // Observed before any input is read, so a note made from newer state
             // (a newer floor) survives this plan's retirement.
@@ -46155,6 +46158,7 @@ impl CayenneTableProvider {
     fn record_protected_merge_decline(&self, decline: &ProtectedMergeDecline) {
         let table_name = self.table_metadata.table_name.as_str();
         let outcome = match decline {
+            ProtectedMergeDecline::ReloadIncomplete => CompactionOutcome::DeclinedStagingInflight,
             ProtectedMergeDecline::NoCandidates => CompactionOutcome::DeclinedNoCandidates,
             ProtectedMergeDecline::RunsClaimed { .. }
             | ProtectedMergeDecline::RunningMergesHoldTierOrBudget => {
@@ -46173,6 +46177,13 @@ impl CayenneTableProvider {
         maintenance_metrics::track_compaction(table_name, CompactionKind::ProtectedSubset, outcome);
         match decline {
             ProtectedMergeDecline::NoCandidates | ProtectedMergeDecline::TooFewRuns => {}
+            ProtectedMergeDecline::ReloadIncomplete => {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = table_name,
+                    "Skipping protected-snapshot subset compaction: a reload of the table has not completed",
+                );
+            }
             ProtectedMergeDecline::RunsClaimed { claimed } => {
                 tracing::trace!(
                     target: "cayenne::compaction",
@@ -46747,11 +46758,23 @@ impl CayenneTableProvider {
         let full_text_runs = self
             .stage_compaction_full_text_runs(&new_snapshot_id)
             .await?;
+        #[cfg(test)]
+        self.run_test_pre_rewrite_commit_hook().await;
         let unpublished = self.hold_until_published();
         if self.reload_incomplete() {
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table = table_name,
+                "Protected-snapshot subset swap aborted (a reload of the table has not completed); discarding output"
+            );
             drop(unpublished);
             self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                 .await;
+            maintenance_metrics::track_compaction(
+                table_name,
+                CompactionKind::ProtectedSubset,
+                CompactionOutcome::AbortedConcurrentChange,
+            );
             return Ok(false);
         }
         let swapped = match self
@@ -47436,6 +47459,11 @@ impl CayenneTableProvider {
             let snapshot_at_capture = self.get_current_snapshot_id();
             let protected = self.protected_snapshots.load_full();
             if self.reload_incomplete() {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::Bake,
+                    CompactionOutcome::DeclinedStagingInflight,
+                );
                 return Ok(false);
             }
             // A burst of updates can end before the count threshold. Only
@@ -47894,11 +47922,23 @@ impl CayenneTableProvider {
         let full_text_runs = self
             .stage_compaction_full_text_runs(&new_snapshot_id)
             .await?;
+        #[cfg(test)]
+        self.run_test_pre_rewrite_commit_hook().await;
         let unpublished = self.hold_until_published();
         if self.reload_incomplete() {
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table = table_name,
+                "Seq-prefix bake swap aborted (a reload of the table has not completed); discarding output"
+            );
             drop(unpublished);
             self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                 .await;
+            maintenance_metrics::track_compaction(
+                table_name,
+                CompactionKind::Bake,
+                CompactionOutcome::AbortedConcurrentChange,
+            );
             return Ok(false);
         }
         let swapped = match self
@@ -52435,11 +52475,12 @@ impl CayenneTableProvider {
             }
             return Ok(confirmed);
         }
-        Err(self.replica_location_unreachable(format!(
-            "reading the dataset's latest state kept starting over for {}, because writes or \
-             maintenance of the table ran beside it",
-            crate::metastore_layout::describe_duration(limit)
-        )))
+        Err(Error::QueryRead {
+            source: crate::dataset_storage::QueryReadError::StateKeptChanging {
+                dataset: self.table_metadata.table_name.clone(),
+                limit,
+            },
+        })
     }
 
     async fn read_late_arrival_publication(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
@@ -59096,7 +59137,8 @@ impl CayenneTableProvider {
             *self.failed_head_confirmation.lock() = match &confirmed {
                 Err(Error::QueryRead {
                     source:
-                        source @ crate::dataset_storage::QueryReadError::LocationUnreachable { .. },
+                        source @ (crate::dataset_storage::QueryReadError::LocationUnreachable { .. }
+                        | crate::dataset_storage::QueryReadError::StateKeptChanging { .. }),
                 }) => Some((Instant::now(), source.clone())),
                 _ => None,
             };
