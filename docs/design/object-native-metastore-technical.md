@@ -924,7 +924,7 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   `RemoveDeleteFiles` removes either by id or at and below a `seq` cutoff.
   A cutoff clear is safe only under **coverage**: every live file, cold files
   included, that could hold a row the deletes hide has applied them, and no
-  inline row with a `seq` at or below the cutoff remains. `apply` does not
+  inline row they hide remains. `apply` does not
   check coverage; the maintenance that writes the clear must hold it.
   - *Coverage includes inline rows.* A seal's shadow is an inline record, not a
     file, and a later seal's delete is what hides a superseded shadow row. If a
@@ -943,7 +943,8 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
     cut the bytes a commit uploads from 239 KB to 125 KB and change lag P99.9
     from about 436 ms to about 337 ms. So the orphaned-vector sweep, the bake
     and the cold tier's clear each cap their cutoff one below the lowest `seq`
-    of an inline row (`inline_rows_floor`), and a flush writes only the rows
+    of an inline row (`inline_rows_floor`) or at the `seq` the inline rows are
+    settled through, whichever is higher, and a flush writes only the rows
     the vectors leave visible. Inside a same-record scope the delete publishes
     only after the scope's record commits, so the scope's later writes read its
     unpublished key deletes as applied at their sequence, as readers will: a
@@ -954,6 +955,48 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
     set must stay exact. Model:
     `delete-coverage-inline` holds; `delete-coverage-inline-no-inline-floor`
     finds a cleared delete bringing an inline row back.
+  - *A bake settles the inline rows before it prunes.* The inline tier flushes
+    by its size, so one small write followed only by writes too large to be
+    inline would hold every later prune below its `seq`. Before a bake takes the
+    compaction lock, which returned merges share, it takes the table's write
+    lock while no change to the inline rows is unpublished. If the deletion index
+    hides any inline row, one record drops those rows from the inline entries. The
+    visible rows stay inline at their `seq`. The rows are then settled through the
+    newest published delete, and an inline write takes its `seq` under the same lock,
+    so an inline row written after the settle is above it. No vector at or below it
+    then hides an inline row, and the prune, the sweep and the cold tier's clear may
+    pass the rows left. The prune goes no higher than the settled `seq` or the
+    floor. The writer keeps the settled `seq` in memory only: a
+    reopened table starts again from the floor. A bake does not advance
+    it while the mem tier or a seal's shadow is in use (their
+    deletes are not all in the deletion index), after a write whose outcome is
+    unknown, or when the inline rows need a memory reservation to read. The
+    model checks this rule, not the engine's locks, and assumes that deletes
+    publish in `seq` order:
+    `delete-coverage-inline-settle` holds;
+    `delete-coverage-inline-settle-keeps-rows`, which records the sequence
+    without dropping the rows, and `delete-coverage-inline-settle-unpublished`,
+    which settles past a durable delete the index does not hold yet, each find a
+    cleared delete bringing an inline row back.
+  - *A merge's cutoff stays below the deletes of a staged update.* An update takes
+    its delete `seq` when it is staged and publishes it later, and a later write can
+    publish first. The newest published delete is then above deletes the merge did not
+    apply, and a merge recorded there would hide them from its rows for good: both
+    versions of a key would show. So the writer keeps the delete `seq` of every staged
+    update until it publishes or fails, and a bake or a size-tier merge, its own or
+    handed out, records a cutoff below the oldest. Snapshots above that cutoff are
+    left out, and the end of the update asks for the pass that takes them. An update
+    that committed without publishing counts until the deletes are loaded from the
+    catalog again. The settle stops at the same place. In the model's terms the update is an upsert in the
+    publisher's memory: `compaction-handout-protected` holds, and
+    `compaction-handout-protected-cutoff-ignores-memory` and
+    `compaction-handout-protected-hands-out-above-cutoff` each find wrong rows.
+  - *A bake takes the snapshots in the order of the `seq` they are clean through.*
+    Equal ones go by id. Creation order would put a merge that a staged update held
+    back after newer snapshots, where it blocks the prune. The order only decides how
+    much one bake merges and prunes: that model merges any two runs, and no prune
+    passes the check of the live snapshots. Only the writer orders them; another
+    instance merges the snapshots it is named.
   - *A merge's cutoff counts deletes it no longer holds in memory.* A bake
     drops the deletes it applied from the in-memory index, while their vectors
     stay until a clear or the deletion-vector sweep removes them. A later merge
@@ -2729,11 +2772,13 @@ their own (decision D2). The sweeps run in the writer's process.
   records what it listed, and a replica's reload of a table holds unstamped
   from before it reads the catalog until it has published what it read, as
   does a writer's recovery of a commit whose in-memory publication was cut
-  short. That recovery publishes what it read only if memory's protected
-  snapshots have not changed since it read them, and otherwise reads them
-  again. Otherwise a merge that committed and published in between would
-  have the snapshots it retired put back in memory, and scans would read
-  them after their files are deleted at T.
+  short. The reload and the recovery publish what they read only if memory's
+  protected snapshots and deletes have not changed since they read them, and
+  otherwise read them again. Otherwise a merge that committed and published in
+  between would have the snapshots it retired put back in memory, and scans
+  would read them after their files are deleted at T; and the deletes of a
+  checkpoint that published in between would be lost from memory, and the rows
+  they deleted would show again.
   The release is due once no holder is below c. Scans and
   views listed at c or later never hold the release, so a steady query load
   does not defer it. A release with no commit, of a retired snapshot directory
@@ -3299,23 +3344,32 @@ Model: `remote-maintenance`, `remote-maintenance-prepare`, `remote-maintenance-m
 
 ### Merges the writer hands out
 
-A merge of protected snapshots runs on any instance that shares the location,
-and the writer commits it. The writer keeps the one place that commits, so a
+A merge of protected snapshots, or of the small files of a table without a
+primary key, runs on any instance that shares the location, and the writer
+commits it. The writer keeps the one place that commits, so a
 merge needs no lease and no CAS of its own, and never makes an ingest commit
 lose the head: its swap rides in the writer's next record.
 
 1. **Ask.** Each replica asks each dataset's writer for a merge every 5 seconds
-   (`TakeMerge` on the internal `PublisherService`), and runs one at a time. It
-   asks every writer again after each merge that commits, and none while it
-   merges.
-2. **Hand out.** The writer chooses inputs as for a merge of its own, claims
+   (`TakeMerge` on the internal `PublisherService`), and runs up to four at a
+   time, one for each six of its cores and at least one. An ask says how many
+   bytes of files the instance can merge now, so that its merges together stay
+   within the budget of one compaction pass, whether it can bake, so that it
+   runs one handed-out bake at a time, and whether it merges
+   [small files](#small-files-of-a-table-without-a-primary-key). It asks again
+   after each merge that commits.
+2. **Hand out.** The writer chooses inputs as for a merge of its own, or for its
+   own [bake](#the-bake-on-another-instance) when one is due, claims
    them in memory, commits what it holds buffered, and then answers with the
    inputs, their files and deletion thresholds, the id of the merged snapshot,
    and the merge's *cutoff*: the
    newest delete it saw, below any delete still only in its memory.
 3. **Merge.** The replica reads the head after the answer arrived, so its state
-   holds every delete up to the cutoff. It merges the inputs only if it holds
-   exactly the files named, uploads the outputs with create-only `PUT`s, and
+   holds every delete up to the cutoff that is still in the location. It merges
+   the inputs only if it holds exactly the files named, and the newest delete the
+   writer saw when that one is at or below the cutoff and can hide a row of theirs. The writer drops a delete
+   from the location once no live file needs it, and can keep it in memory for
+   longer. The replica uploads the outputs with create-only `PUT`s, and
    returns their names, sizes and statistics (`Publish` with `replace_files`).
    When every row was deleted it returns none, and the merge commits empty.
    It deletes nothing, since a merge whose answer was lost may have committed.
@@ -3342,20 +3396,114 @@ least 30 seconds, and the time to merge its bytes at 16 MiB/s, at most 20
 minutes, well within the orphan sweep's age floor. Past it the writer merges
 those snapshots itself, as it does a merge that no replica takes within one
 interval, and one it refused. A late result still commits if the writer has not
-merged its inputs yet. The record is lost with the writer: its successor hands
+merged its inputs yet, for up to 20 minutes more, when the writer drops its
+record. The record is also lost with the writer: its successor hands
 out anew and takes no merge the old writer handed out, whose files the orphan
 sweep removes. A return the writer has no record of, or that comes while an
 earlier one of the same merge commits, gets an error, not a refusal, since the
 merge may have committed or may yet.
 
+**Several at once.** A dataset has as many merges out as its snapshots allow, a
+bake among them: a merge of any size goes out beside the others, to the same
+instance or to another, as long as no two share an input. The rules that keep
+the writer's own merges apart, one merge for each size and one pass budget for
+all, protect the encoders and the memory of one process, so a merge that another
+instance runs is outside them. They commit in any order, except that a bake
+waits for the commits under way and holds back others until it has pruned. A
+dataset has one bake out at a time, since every bake takes the oldest snapshots.
+While merges that are out hold those, a due bake waits for them and no other
+merge goes out. An instance without room for a due bake is given a merge of the
+snapshots the bake does not need. After a merge that it did not get back to the
+writer, an instance asks that writer for none of the dataset until the writer has
+stopped waiting for it, and for at least 30 seconds, so one that cannot reach the
+location does not take every merge. It pauses for 30 seconds when it cannot know
+how long the writer waits, as after an ask that timed out.
+
 Returned merges have places of their own in the writer's queue of commits, so
 merges that wait for storage never keep a staged batch waiting.
 
-Only the merges of protected snapshots of tables that delete by key are handed
-out. The bake, merges of the current snapshot's small files, and tables with a
-lookup or full-text index stay on the writer.
+#### Small files of a table without a primary key
 
-Model: `compaction-handout-protected`, `compaction-handout-protected-reached`, `compaction-handout-protected-no-input-guard`, `compaction-handout-protected-checks-committed`, `compaction-handout-protected-cutoff-ignores-memory`, `compaction-handout-protected-cutoff-at-landing`, `compaction-handout-protected-hands-out-above-cutoff`, `compaction-handout-protected-reads-older-head`; the holds, the sweep and lost answers: `compaction-handout-keyed`, `compaction-handout-sweep-ignores-hold`, `compaction-handout-holds-retired-output`, `compaction-handout-delete-on-refusal`.
+Such a table has no protected snapshots: its appends add files to the current
+snapshot, and its deletes name a file and its rows. The writer hands out merges
+of those files by the same steps, with these differences:
+
+- The writer picks as for a merge of its own and holds the names of the picked
+  files, in memory. Merges that run at the same time, its own included, read
+  different files.
+- The replica applies the position deletes that the head it read holds on the
+  files, and returns with the outputs how many rows of each file they hid.
+- The swap is the record of the writer's own pass: one `ReplaceFiles` in the
+  current snapshot, which retires the inputs and the deletes the merge applied.
+  The outputs keep the inputs' sequence range. The writer commits it with writes
+  held off, not in a write's commit, because a delete that loses to a merge does
+  not plan again. With writes held off it checks that the deletes on the inputs
+  are the ones the merge applied, in memory and in the catalog, and it holds
+  writes off from that check until the record is written. A delete that came
+  after the replica read drops the merge.
+- A merge that lost an input or gained a delete, before the replica read or
+  after, is answered as overtaken by another change, never as refused, so that the
+  replica asks again at once. An expiry each hour would otherwise pause every
+  replica.
+- While other instances ask, the writer merges its own share the same way: it
+  holds the files, merges without the compaction lock, and takes the lock shared
+  for the commit. A pass that held the lock alone for its whole merge would keep
+  every returned merge waiting. While none asks, that pass runs.
+- Wherever it ran, a merge that wrote one file and dropped no row hands that file
+  the partial aggregates the writer has cached for its inputs, as that pass does.
+  Repeated aggregates on the writer then do not read the merged rows again.
+
+A table whose layout only a whole rewrite keeps (`cayenne_cluster_by`, inferred
+sort columns) or with a datalake tier merges its small files on the writer.
+
+An instance says in its ask whether it merges such files. One of a build that
+does not is handed none, and a writer of such a build ignores what the ask says
+and answers with none.
+
+Tables with a lookup or full-text index stay on the writer.
+
+Model: `compaction-handout-protected`, `compaction-handout-protected-reached`, `compaction-handout-protected-no-input-guard`, `compaction-handout-protected-checks-committed`, `compaction-handout-protected-cutoff-ignores-memory`, `compaction-handout-protected-cutoff-at-landing`, `compaction-handout-protected-hands-out-above-cutoff`, `compaction-handout-protected-reads-older-head`; small files, where the writer's own share is one more worker: `compaction-handout`, `compaction-handout-reached`, `compaction-handout-work`, `compaction-handout-no-input-guard`, `compaction-handout-no-applied-deletes-guard`; the holds, the sweep and lost answers: `compaction-handout-keyed`, `compaction-handout-sweep-ignores-hold`, `compaction-handout-holds-retired-output`, `compaction-handout-delete-on-refusal`.
+
+#### The bake on another instance
+
+An object-native table links no file into a snapshot, so its bake is a merge of
+the oldest protected snapshots, followed by a prune of the deletes that merge
+applied from the writer's in-memory index. The other instance runs the merge, and
+the writer prunes.
+
+- **Hand out.** A bake that is due goes out before any other merge. The writer
+  chooses it as it chooses its own: the oldest snapshots but the newest few, up to
+  the pass budget, below any delete still only in its memory, and only when every
+  other live snapshot has applied the deletes up to the *prefix*, the newest row
+  in the inputs, or holds no row that old. The inputs also end before the first
+  snapshot that another merge holds. The writer keeps the prefix in its record.
+- **Commit.** As for any merge, but with the compaction lock held alone, as the
+  writer holds it for a bake of its own: no merge of its own or another
+  instance commits between the check below and the prune.
+- **Prune.** The writer checks the live snapshots against the prefix again, with
+  those of the time of the commit. If they pass, it prunes the deletes up to the
+  lowest of the prefix, the merge's cutoff, the oldest datalake file and what the
+  inline rows allow. If they do not, the merge stands and nothing is pruned.
+- **Inline rows.** The other instance does not merge them, so the writer settles
+  them (*A bake settles the inline rows before it prunes*) before it takes the
+  compaction lock for the commit, as before a bake of its own. The settle can wait
+  for writes, and other returned merges commit meanwhile. If it cannot settle them, the bake
+  commits all the same and the prune stays below the oldest inline row.
+- **When none comes back.** The writer leaves a due bake while an instance runs
+  it, and otherwise for one interval, as for a merge. Then it bakes itself.
+  After a bake that ran out of time or was not valid, the next is the writer's:
+  it hands out none, and no merge of those snapshots, until it has tried, or has
+  put its bake off because its writes are behind. A table without a periodic
+  compactor tries again on a timer when a due bake did not start or failed. The
+  writer does not leave a bake when the index is over its memory ceiling. An
+  instance runs one bake at a time, its own included, and drops a handed-out
+  merge that it cannot start by about when the writer takes it back.
+- **When it does not fit in memory.** A bake that runs out of memory on the writer
+  pauses the writer's bakes, so that its merges go on. The bake is not handed out
+  during the pause either: a claim would keep the merges off its snapshots.
+
+The model needs no run of its own for this: it hands out any two snapshots, and
+its prune can come at any step, right after a bake's swap included.
 
 ### Lost races
 

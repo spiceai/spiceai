@@ -1005,6 +1005,7 @@ async fn an_auto_tables_position_reclaim_takes_no_encode_permit() {
         2,
         crate::provider::delta_encoding::WriteClass::Delta,
         false,
+        crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT,
     )
     .await
     .expect("the budget is installed");
@@ -1493,6 +1494,7 @@ async fn an_auto_tables_reclaim_on_key_deletes_within_its_bound_takes_no_encode_
         2,
         crate::provider::delta_encoding::WriteClass::Delta,
         false,
+        crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT,
     )
     .await
     .expect("the budget is installed");
@@ -1592,6 +1594,7 @@ async fn an_auto_tables_reclaim_past_its_bound_takes_no_encode_permit() {
         2,
         crate::provider::delta_encoding::WriteClass::Delta,
         false,
+        crate::provider::write_budget::DELTA_FULL_WIDTH_WAIT,
     )
     .await
     .expect("the budget is installed");

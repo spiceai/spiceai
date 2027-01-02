@@ -45,7 +45,7 @@ use datafusion_physical_plan::{RecordBatchStream, SendableRecordBatchStream};
 use datafusion_table_providers::util::on_conflict::OnConflict;
 use hash_index::PrehashedBuildHasher;
 use parking_lot::Mutex as ParkingMutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,6 +70,76 @@ pub(crate) struct StagedInlineTombstones {
     pub(crate) abandoned: AtomicU64,
 }
 
+/// The key-delete sequences of a table's staged upserts that the deletion index does
+/// not hold yet, and whether each is known to have committed. A merge keeps its delete
+/// fence below them (#18647).
+#[derive(Default)]
+pub(crate) struct StagedKeyDeletes(ParkingMutex<BTreeMap<i64, bool>>);
+
+impl StagedKeyDeletes {
+    pub(crate) fn oldest(&self) -> Option<i64> {
+        self.0.lock().keys().next().copied()
+    }
+
+    /// The committed ones, which a load of the catalog that starts now holds.
+    pub(crate) fn committed(&self) -> Vec<i64> {
+        let held = self.0.lock();
+        held.iter()
+            .filter_map(|(sequence, committed)| committed.then_some(*sequence))
+            .collect()
+    }
+
+    /// Lets go of `loaded`, which the deletion index now holds from the catalog.
+    pub(crate) fn release_loaded(&self, loaded: &[i64]) {
+        self.0
+            .lock()
+            .retain(|sequence, _| !loaded.contains(sequence));
+    }
+
+    pub(crate) fn hold(self: &Arc<Self>, sequence: i64) -> StagedKeyDelete {
+        self.0.lock().insert(sequence, false);
+        StagedKeyDelete {
+            deletes: Arc::clone(self),
+            sequence,
+            may_have_committed: false,
+        }
+    }
+}
+
+/// One sequence in [`StagedKeyDeletes`], until this drops. One that may have committed
+/// without its publish stays until the deletes are loaded from the catalog again.
+pub(crate) struct StagedKeyDelete {
+    deletes: Arc<StagedKeyDeletes>,
+    sequence: i64,
+    may_have_committed: bool,
+}
+
+impl StagedKeyDelete {
+    /// Keeps the sequence should this drop: its catalog commit may have landed.
+    pub(crate) fn hold_until_publish(&mut self) {
+        self.may_have_committed = true;
+    }
+
+    pub(crate) fn committed(&mut self) {
+        self.may_have_committed = true;
+        if let Some(committed) = self.deletes.0.lock().get_mut(&self.sequence) {
+            *committed = true;
+        }
+    }
+
+    fn published(mut self) {
+        self.may_have_committed = false;
+    }
+}
+
+impl Drop for StagedKeyDelete {
+    fn drop(&mut self) {
+        if !self.may_have_committed {
+            self.deletes.0.lock().remove(&self.sequence);
+        }
+    }
+}
+
 /// Prepared deletion metadata and process-local visibility state for a staged upsert.
 pub struct PreparedOnConflictDeletionPublish {
     pub(crate) durable_payload: Option<PreparedOnConflictDurablePayload>,
@@ -78,6 +148,8 @@ pub struct PreparedOnConflictDeletionPublish {
     /// The counts that hold this value's inline tombstone as pending, from its
     /// staging until the publish or a rollback, which lower them.
     pub(crate) counted_in: Option<Arc<StagedInlineTombstones>>,
+    /// Holds merges' delete fences below this value's key deletes until its publish.
+    pub(crate) staged_key_delete: Option<StagedKeyDelete>,
     pub(crate) table: CayenneTableProvider,
     pub(crate) publish_as_protected_snapshot: bool,
     pub(crate) target_snapshot_id: String,
@@ -190,6 +262,20 @@ impl PreparedOnConflictDeletionPublish {
     pub fn mark_catalog_committed(&mut self) {
         self.cleanup_armed = false;
         self.pending_inline_tombstone_owned = false;
+        if let Some(staged) = &mut self.staged_key_delete {
+            staged.committed();
+        }
+    }
+
+    /// Lets merges count the key deletes as published. The caller holds the listing
+    /// fence it published them under.
+    pub(crate) fn release_staged_key_delete(&mut self) -> bool {
+        let staged = self.staged_key_delete.take();
+        let held = staged.is_some();
+        if let Some(staged) = staged {
+            staged.published();
+        }
+        held
     }
 
     /// Relinquish process-local bookkeeping without deleting physical files.
@@ -201,6 +287,9 @@ impl PreparedOnConflictDeletionPublish {
     pub fn retain_files_for_wal_recovery(&mut self) {
         self.roll_back_bookkeeping();
         self.cleanup_armed = false;
+        if let Some(staged) = &mut self.staged_key_delete {
+            staged.hold_until_publish();
+        }
     }
 
     fn roll_back_bookkeeping(&mut self) {
@@ -242,6 +331,9 @@ impl Drop for PreparedOnConflictDeletionPublish {
     fn drop(&mut self) {
         if self.cleanup_armed {
             self.roll_back_bookkeeping();
+            if self.staged_key_delete.take().is_some() {
+                self.table.pending_delete_left();
+            }
         }
         if let Some(counts) = self.counted_in.take() {
             counts.abandoned.fetch_add(1, Ordering::Release);

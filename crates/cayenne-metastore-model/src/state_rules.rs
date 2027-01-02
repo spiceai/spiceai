@@ -54,6 +54,14 @@ pub(crate) struct State {
     /// record. A key delete hides them through its tombstone and leaves them in
     /// place; a flush writes the visible ones into a new file.
     inline: Vec<(usize, usize)>,
+    /// No inline row is hidden by a tombstone at or below this sequence: the
+    /// rows those tombstones hid left the record.
+    settled: usize,
+    /// Deletes at or below this sequence are in the writer's deletion index. One
+    /// above it is durable only, so a settle does not see it.
+    published: usize,
+    /// A clear dropped a tombstone above an inline row that stayed inline.
+    cleared_past_inline: bool,
     tombstones: Vec<(usize, usize)>,
     expected: [bool; 2],
     floor: usize,
@@ -82,6 +90,9 @@ pub(crate) enum Action {
     Compact(usize),
     Promote,
     Clear,
+    Settle,
+    PublishDeletes,
+    Reopen,
     Collect,
     SetKey(usize, bool),
     Index,
@@ -98,6 +109,8 @@ impl Protocol {
     fn clear_covered(&self, n: &mut State, cutoff: usize) {
         let files = &n.files;
         let inline = &n.inline;
+        let settled = n.settled;
+        let before = n.tombstones.clone();
         n.tombstones.retain(|&(_, d)| {
             d > cutoff
                 || files.iter().any(|f| {
@@ -107,9 +120,14 @@ impl Protocol {
                     f.min_seq <= d && f.applied.is_none_or(|c| c < d)
                 })
                 // table.rs::inline_rows_floor: a tombstone may hide an inline
-                // row at or below its sequence.
-                || (!self.has("no-inline-floor") && inline.iter().any(|&(_, e)| e <= d))
+                // row at or below its sequence, unless it is settled.
+                || (!self.has("no-inline-floor")
+                    && d > settled
+                    && inline.iter().any(|&(_, e)| e <= d))
         });
+        n.cleared_past_inline |= before
+            .iter()
+            .any(|t| !n.tombstones.contains(t) && n.inline.iter().any(|&(_, e)| e <= t.1));
     }
     fn identity_actions(&self, s: &State, a: &mut Vec<Action>) {
         if s.step < self.bound {
@@ -278,6 +296,15 @@ impl Model for Protocol {
                 }
                 if !s.inline.is_empty() {
                     a.push(Action::Flush);
+                    if self.has("settle") && s.settled < s.high {
+                        a.push(Action::Settle);
+                    }
+                }
+                if self.has("settle") && s.published < s.high {
+                    a.push(Action::PublishDeletes);
+                }
+                if s.settled > 0 {
+                    a.push(Action::Reopen);
                 }
                 // `rewrite` compacts warm files only, so a mask with a cold bit
                 // repeats the successor of the same mask without it.
@@ -417,6 +444,32 @@ impl Model for Protocol {
                 self.clear_covered(&mut next, state.high);
                 next.step += 1;
             }
+            // table.rs::settle_inline_rows: one commit drops the inline rows the
+            // tombstones hide and leaves the visible ones inline.
+            Action::Settle => {
+                if !self.has("settle-keeps-rows") {
+                    next.inline.retain(|&(k, e)| {
+                        !state
+                            .tombstones
+                            .iter()
+                            .any(|&(t, d)| t == k && d >= e && d <= state.published)
+                    });
+                }
+                // table.rs: a bake's cutoff is at most its delete fence.
+                next.settled = if self.has("settle-unpublished") {
+                    state.high
+                } else {
+                    state.published
+                };
+                next.step += 1;
+            }
+            Action::PublishDeletes => next.published = state.high,
+            // The index is rebuilt from the durable vectors; the settled sequence
+            // is not durable.
+            Action::Reopen => {
+                next.published = state.high;
+                next.settled = 0;
+            }
             Action::Collect => {
                 next.records.drain(..state.floor - state.collected);
                 next.collected = state.floor;
@@ -469,6 +522,9 @@ impl Model for Protocol {
             Action::Compact(mask) => format!("compact warm files (selection {mask:b})"),
             Action::Promote => "rewrite every cold file in the cold tier".into(),
             Action::Clear => "clear tombstones every file has applied".into(),
+            Action::Settle => "drop the inline rows the published tombstones hide".into(),
+            Action::PublishDeletes => "publish the deletes to the deletion index".into(),
+            Action::Reopen => "reopen the table".into(),
             Action::Collect => "collect key records below the floor".into(),
             Action::SetKey(k, true) => format!("record key {k} present"),
             Action::SetKey(k, false) => format!("record key {k} absent"),
@@ -529,6 +585,13 @@ impl Model for Protocol {
             for (k, d) in &s.tombstones {
                 lines.push(format!("  tombstone k{k} at or below seq {d}"));
             }
+            for (k, e) in &s.inline {
+                lines.push(format!("  inline row k{k} seq {e}"));
+            }
+            lines.push(format!(
+                "deletes published through seq {}; inline rows settled through seq {}",
+                s.published, s.settled
+            ));
             lines.push(format!("expected keys present: {:?}", s.expected));
         }
         if s.checkpoint.is_some() || !s.records.is_empty() {
@@ -633,7 +696,7 @@ impl Model for Protocol {
                 }),
             ]
         } else if self.has("coverage") {
-            vec![
+            let mut properties = vec![
                 Property::always("at most one live row per table key", |_, s: &State| {
                     (0..2).all(|key| {
                         s.files
@@ -667,7 +730,14 @@ impl Model for Protocol {
                 Property::sometimes("cold promotion completes", |_, s: &State| {
                     !s.files.iter().any(|f| f.cold)
                 }),
-            ]
+            ];
+            if self.has("settle") {
+                properties.push(Property::sometimes(
+                    "tombstones above an inline row cleared",
+                    |_, s: &State| s.cleared_past_inline && !s.inline.is_empty(),
+                ));
+            }
+            properties
         } else {
             vec![
                 Property::always(

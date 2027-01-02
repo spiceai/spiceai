@@ -20,6 +20,7 @@ limitations under the License.
 
 use std::any::Any;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
@@ -83,6 +84,26 @@ pub enum PublishOutcome {
     /// against) in a way the batch does not fit. Staged again from its rows
     /// against the dataset as it is now, it may commit.
     Conflict { reason: String },
+}
+
+/// What an instance can merge now for the instance that writes a dataset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeRoom {
+    /// `None` when nothing bounds the bytes it reads.
+    pub max_bytes: Option<u64>,
+    pub can_bake: bool,
+    /// Whether it merges small files of a dataset without a primary key, which an
+    /// instance on an earlier version does not.
+    pub current_files: bool,
+}
+
+/// What a merge takes of the [`MergeRoom`] of the instance that runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeNeeds {
+    /// How long the writer waits for it.
+    pub claimed_for: Duration,
+    pub bytes: u64,
+    pub bake: bool,
 }
 
 /// What the dataset's writer did with files another instance merged for it
@@ -378,11 +399,22 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
 
     /// On the dataset's writer: files that are due to be merged, encoded for
     /// [`Self::run_handed_out_merge`] on another instance, which has a bounded
-    /// time to return them. `None` when no merge is due.
+    /// time to return them. `None` when no merge that fits `room` is due.
     ///
     /// # Errors
     /// Returns an error if the state the merge reads cannot be committed.
-    async fn hand_out_merge(&self) -> Result<Option<Vec<u8>>, BoxError>;
+    async fn hand_out_merge(&self, room: MergeRoom) -> Result<Option<Vec<u8>>, BoxError>;
+
+    /// On another instance: the most bytes of files that the merges it runs at
+    /// once may read together. `None` when nothing bounds them.
+    fn merge_budget_bytes(&self) -> Option<u64>;
+
+    /// On another instance: what a merge that [`Self::hand_out_merge`] returned
+    /// takes to run.
+    ///
+    /// # Errors
+    /// Returns an error if this instance cannot read `merge`.
+    fn merge_needs(&self, merge: &[u8]) -> Result<MergeNeeds, BoxError>;
 
     /// On another instance: merges what [`Self::hand_out_merge`] returned into
     /// new files nothing reads yet, encoded for

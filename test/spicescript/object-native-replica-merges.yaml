@@ -1,5 +1,5 @@
 name: object-native-replica-merges
-duration: 80s
+duration: 104s
 tags: []
 description: >
   Two instances share one state location (`runtime.params.cayenne_vnext:
@@ -7,9 +7,11 @@ description: >
   replicates it and merges files for A while the source inserts, updates and
   deletes rows. B is killed while it holds a merge: A takes the merge back and
   merges the files itself. Started again, B merges and A commits the results.
-  B merges for a dataset whose name needs quotes as well.
+  B merges for a dataset whose name needs quotes as well, and runs a bake, after
+  which A drops the deletes the bake applied.
   When B loses the location it says once for each dataset that A merges the
-  files. Both instances answer as the source does.
+  files, and C, started then, merges others. The instances answer as the source
+  does.
 
 sources:
   src: { kind: postgres, shared: true }
@@ -25,6 +27,9 @@ variants:
     env: { SPICED_LOG: 'info,cayenne=debug' }
     spicepod:
       runtime: { state: { params: { s3_endpoint: '${sources.lake.endpoint}' } } }
+  # C starts for the last steps, to merge beside B.
+  c:
+    env: { SPICED_LOG: 'info,cayenne=debug' }
 
 spicepod:
   version: v1
@@ -52,6 +57,8 @@ spicepod:
         refresh_mode: changes
         primary_key: o_id
         params:
+          # Reached only by the updates of a step that means to.
+          cayenne_bake_deletion_index_trigger: '20000'
           cayenne_cdc_mem_tier_min_flush_bytes: '0'
           cayenne_inline_flush_max_segments: '1'
     - from: postgres:public.quoted
@@ -95,6 +102,7 @@ steps:
     only: b
   - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
     eventually: 30s
+    only: [a, b]
 
   # B loses the location, so the first merge A hands it stays with B while B
   # tries to read the head, and B is killed holding it. Each round adds rows,
@@ -162,9 +170,34 @@ steps:
     only: a
   - <<: *same_rows
     only: [a, b]
+
+  # Enough deletes for a bake, which B runs while the source changes more rows. The
+  # index holds a key once however often it changes, so the rows outnumber the trigger.
+  - source-exec:
+      src: INSERT INTO orders SELECT 3000000 + i, 'B', i FROM generate_series(1, 40000) AS i
+    only: a
+  - background:
+      id: churn_bake
+      source-exec:
+        src: |
+          UPDATE orders SET o_status = 'C', o_total = o_total + 1 WHERE o_id > 3000000 AND o_id % 4 = ${round} % 4;
+          DELETE FROM orders WHERE o_id % 107 = ${round} % 107;
+      every: 500ms
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: bake, outcome: committed, ran_on: replica }, above: 1, timeout: 90s }
+    only: a
+  - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: orders, kind: bake, ran_on: replica }, above: 1, timeout: 10s }
+    only: b
+  - assert-log: { contains: "Committed a seq-prefix bake another instance ran.*tombstones_reclaimed=[1-9]" }
+    only: a
+  - stop-background: { id: churn_bake }
+    only: a
+  - <<: *same_rows
+    only: [a, b]
   - query: SELECT id, v FROM "Quoted" ORDER BY id
     oracle-sql: SELECT id, v FROM quoted ORDER BY id
     eventually: 60s
+    only: [a, b]
 
   # B says once for each dataset that it cannot merge, and A's writes go on.
   - background:
@@ -181,6 +214,35 @@ steps:
   - stop-background: { id: churn_warn }
     only: a
   - *same_rows
-  - assert-log:
+  - &said_once
+    assert-log:
       count: { "Dataset 'orders' \\(cayenne\\) could not merge files for instance": 1, "Dataset 'Quoted' \\(cayenne\\) could not merge files for instance": '<=1' }
     only: b
+
+  # B still takes merges and loses them, and C, started now, merges others.
+  - start: {}
+    only: c
+  - query: SELECT count(*) AS n, sum(o_total) AS total FROM orders
+    eventually: 60s
+    only: c
+  - mark-metrics: c_ready
+    only: a
+  - background:
+      id: churn_two
+      source-exec: { src: "INSERT INTO orders SELECT 4000000 + ${round} * 20 + i, 'X', i FROM generate_series(1, 20) AS i" }
+      every: 100ms
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: subset, outcome: committed, ran_on: replica }, increases: true, since: c_ready, timeout: 90s }
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: orders, kind: subset, outcome: expired, ran_on: replica }, increases: true, since: c_ready, timeout: 120s }
+    only: a
+  - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: orders, ran_on: replica }, above: 1, timeout: 60s }
+    only: c
+  # Several merges of the dataset were out at once.
+  - assert-log: { contains: 'table="?orders"?.*outstanding=[2-9]' }
+    only: a
+  - stop-background: { id: churn_two }
+    only: a
+  - <<: *same_rows
+    only: [a, c]
+  - *said_once
