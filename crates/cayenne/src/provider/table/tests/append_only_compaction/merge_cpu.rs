@@ -237,9 +237,79 @@ fn files_opened(plan: &dyn ExecutionPlan) -> usize {
         .sum()
 }
 
+// Text decompression calls that a build with a counting Zstd decoder appends to
+// VX_COUNT_FILE: frames, values, requested rows, compressed and uncompressed bytes.
+fn text_decoded() -> [u64; 6] {
+    let mut total = [0; 6];
+    if let Some(bytes) = std::env::var_os("VX_COUNT_FILE").and_then(|path| std::fs::read(path).ok())
+    {
+        for call in bytes.as_chunks::<40>().0 {
+            total[0] += 1;
+            for (sum, value) in total[1..].iter_mut().zip(call.as_chunks::<8>().0) {
+                *sum += u64::from_le_bytes(*value);
+            }
+        }
+    }
+    total
+}
+
+fn query_only() -> bool {
+    std::env::var_os("MERGE_BENCH_QUERY_ONLY").is_some()
+}
+
+// Chunk sizes of the text column and the encodings of its first chunk.
+async fn describe_text(provider: &CayenneTableProvider, dataset: &str) {
+    let listed = list_current(provider).await;
+    let (path, _) = &listed.files[0];
+    let bytes = provider
+        .read_data_file_bytes(&listed.snapshot_id, path)
+        .await
+        .expect("read file");
+    let session = VortexSession::default();
+    let file = session.open_options().open_buffer(bytes).expect("open");
+    if let Some(dir) = std::env::var_os("MERGE_BENCH_LAYOUT_DIR") {
+        std::fs::write(
+            std::path::Path::new(&dir).join(format!("{dataset}.txt")),
+            file.footer()
+                .layout()
+                .display_tree_verbose(true)
+                .to_string(),
+        )
+        .expect("write layout");
+    }
+    let stream = file
+        .scan()
+        .expect("scan")
+        .with_projection(
+            vortex::expr::col("body")
+                .bind(file.dtype())
+                .expect("bind body"),
+        )
+        .into_array_stream()
+        .expect("chunks");
+    futures::pin_mut!(stream);
+    let mut rows = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.expect("chunk");
+        if rows.is_empty() {
+            println!("text {dataset}\n{}", chunk.display_tree_encodings_only());
+        }
+        rows.push(chunk.len());
+    }
+    println!(
+        "text {dataset} files={} scan_chunks={} rows={:?}",
+        listed.files.len(),
+        rows.len(),
+        &rows[..rows.len().min(12)]
+    );
+}
+
 struct QueryCase {
+    // A tenth of the tenant's time span, and the matches the first data set returned.
+    window: Option<[datafusion::scalar::ScalarValue; 2]>,
+    later_matches: BTreeMap<&'static str, i64>,
     tenant: &'static str,
-    default_cpu: [Option<f64>; 3],
+    default_cpu: [Option<f64>; 7],
     scope: String,
     term: &'static str,
     rows: i64,
@@ -288,7 +358,9 @@ impl QueryCase {
                 .expect("selective body substring");
             Self {
                 tenant,
-                default_cpu: [None; 3],
+                window: None,
+                later_matches: BTreeMap::new(),
+                default_cpu: [None; 7],
                 scope,
                 term,
                 rows: count.rows,
@@ -307,7 +379,33 @@ impl QueryCase {
         let ctx = table.create_session_context();
         ctx.register_table("logs", Arc::clone(table) as Arc<dyn TableProvider>)
             .expect("register logs");
+        describe_text(table, dataset).await;
+        if self.window.is_none() {
+            let batches = ctx
+                .sql("SELECT min(timestamp), max(timestamp) FROM logs WHERE scope_name = $1")
+                .await
+                .expect("plan span")
+                .with_param_values(vec![ScalarValue::from(self.scope.as_str())])
+                .expect("bind scope")
+                .collect()
+                .await
+                .expect("time span");
+            let [low, high] = [0, 1]
+                .map(|i| ScalarValue::try_from_array(batches[0].column(i), 0).expect("time bound"));
+            let number = |v: &ScalarValue| match v.cast_to(&DataType::Int64) {
+                Ok(ScalarValue::Int64(Some(v))) => v,
+                other => panic!("time bound: {other:?}"),
+            };
+            let (from, span) = (number(&low), number(&high) - number(&low));
+            self.window = Some([from + span * 45 / 100, from + span * 55 / 100].map(|t| {
+                ScalarValue::Int64(Some(t))
+                    .cast_to(&low.data_type())
+                    .expect("window bound")
+            }));
+        }
         let like = "SELECT count(*) FROM logs WHERE scope_name = $1 AND body LIKE $2";
+        let like_window = "SELECT count(*) FROM logs WHERE scope_name = $1 AND body LIKE $2 AND timestamp >= $3 AND timestamp < $4";
+        let like_last = "SELECT count(*) FROM logs WHERE scope_name = $1 AND timestamp >= $3 AND timestamp < $4 AND body LIKE $2";
         for (baseline, (kind, sql, expected)) in self.default_cpu.iter_mut().zip([
             ("like", like, self.matches),
             ("like_refill", like, self.matches),
@@ -316,11 +414,28 @@ impl QueryCase {
                 "SELECT count(*) FROM logs WHERE scope_name = $1",
                 self.rows,
             ),
+            ("window_refill", like_window, -1),
+            ("window_last_refill", like_last, -1),
+            (
+                "and_refill",
+                "SELECT count(*) FROM logs WHERE scope_name = $1 AND body LIKE $2 AND body LIKE '%e%'",
+                -1,
+            ),
+            (
+                "or_refill",
+                "SELECT count(*) FROM logs WHERE scope_name = $1 AND (body LIKE $2 OR body LIKE '%timeout%')",
+                -1,
+            ),
         ]) {
             let mut params = vec![ScalarValue::from(self.scope.as_str())];
-            if sql == like {
+            if kind != "scope" {
                 params.push(ScalarValue::from(format!("%{}%", self.term)));
             }
+            if sql.contains("$3") {
+                params.extend(self.window.clone().expect("time window"));
+            }
+            let mut expected = (expected >= 0).then_some(expected).or_else(|| self.later_matches.get(kind).copied());
+            let mut decoded = [0; 6];
             let mut wall = [0.0; 20];
             let mut cpu = [0.0; 20];
             let mut before = table.predicate_cache_counters();
@@ -330,9 +445,10 @@ impl QueryCase {
                 if i == 2 {
                     before = table.predicate_cache_counters();
                     kept_before = kept_rows(reader);
+                    decoded = text_decoded();
                 }
                 // A repeated LIKE can reuse matching positions instead of reading text.
-                if kind == "like_refill" {
+                if kind.ends_with("refill") {
                     table.drop_predicate_cache_entries();
                 }
                 let start_cpu = process_cpu();
@@ -354,6 +470,7 @@ impl QueryCase {
                 let result = batches[0]
                     .column(0)
                     .as_primitive::<arrow::datatypes::Int64Type>();
+                let expected = *expected.get_or_insert(result.value(0));
                 assert_eq!(result, &Int64Array::from(vec![expected]));
                 if i >= 2 {
                     wall[i - 2] = elapsed * 1e3;
@@ -364,9 +481,21 @@ impl QueryCase {
             let after = table.predicate_cache_counters();
             let hits = after.hits - before.hits;
             let reused = after.rows_reused - before.rows_reused;
-            if kind == "like_refill" {
+            let now = text_decoded();
+            let expected = expected.expect("counted");
+            self.later_matches.insert(kind, expected);
+            if kind.ends_with("refill") {
                 assert_eq!((hits, reused), (0, 0));
             }
+            let [calls, frames, values, asked, packed, text] =
+                std::array::from_fn(|i| number(now[i] - decoded[i]) / 20.0);
+            let mut sorted = cpu;
+            sorted.sort_by(f64::total_cmp);
+            println!(
+                "decode {dataset} {kind} tenant={} calls={calls} frames={frames} values={values} asked_rows={asked} packed_bytes={packed} text_bytes={text} cpu_median_ms={:.3}",
+                self.tenant,
+                f64::midpoint(sorted[9], sorted[10])
+            );
             let mean = cpu.iter().sum::<f64>() / 20.0;
             if dataset == "Default" {
                 *baseline = Some(mean);
@@ -541,6 +670,7 @@ async fn inputs() -> (PlacedTable, usize, u64, bool, [QueryCase; 2]) {
     let mut counts = BTreeMap::new();
     // Appends can schedule their own merge even with the periodic worker idle.
     let guard = placed.provider.compaction_lock.write().await;
+    let mut ingest_cpu = 0.0;
     for run in 0..runs {
         let batch = if let Some(data) = &real {
             let indices = UInt64Array::from_iter_values((run as u64..rows).step_by(runs));
@@ -550,8 +680,11 @@ async fn inputs() -> (PlacedTable, usize, u64, bool, [QueryCase; 2]) {
             logs(&schema, run as u64)
         };
         QueryCase::observe(&mut counts, &batch);
+        let start = process_cpu();
         insert_batch(&placed.provider, batch).await;
+        ingest_cpu += process_cpu() - start;
     }
+    println!("ingest cpu_s={ingest_cpu:.3} runs={runs}");
 
     release_compaction_quiet(&placed.provider, guard).await;
     (
@@ -794,7 +927,7 @@ async fn run_arm(
     real: bool,
     arm: Arm,
     compare: Option<&mut Option<RecordBatch>>,
-    query: Option<&mut Queries>,
+    mut query: Option<&mut Queries>,
 ) -> [Sample; 2] {
     let mut writer = provider.clone_for_write();
     writer.merge_string_views = arm == Arm::StringViews;
@@ -814,7 +947,7 @@ async fn run_arm(
         .uniform_snapshot_manifest_rows(&mid, 0, 0)
         .await
         .expect("first merge records");
-    if let Some(query) = query {
+    if let Some(query) = query.as_deref_mut() {
         let table = query_table(&writer, &mid, &manifest).await;
         query.measure(table, &format!("{arm:?}")).await;
     }
@@ -835,6 +968,17 @@ async fn run_arm(
     };
     let second = merge(&writer, Tier::Mid, &mid, &last, &[final_group], keys, None).await;
     assert_eq!(second.input, first.output);
+    if query_only()
+        && arm == Arm::Default
+        && let Some(query) = query
+    {
+        let manifest = writer
+            .uniform_snapshot_manifest_rows(&last, 0, 0)
+            .await
+            .expect("last merge records");
+        let table = query_table(&writer, &last, &manifest).await;
+        query.measure(table, "Final").await;
+    }
     for snapshot in [&mid, &last] {
         writer
             .discard_uncommitted_snapshot(snapshot)
@@ -932,6 +1076,9 @@ async fn small_file_merge_cpu() {
         for offset in 0..arms.len() {
             let index = (round + offset) % arms.len();
             let arm = arms[index];
+            if query_only() && (round > 0 || !matches!(arm, Arm::Default | Arm::LightFirst)) {
+                continue;
+            }
             println!("merging {arm:?} round={}", round + 1);
             let compare = (round == 0 && matches!(arm, Arm::Default | Arm::StringViews))
                 .then_some(&mut reference);
@@ -950,9 +1097,11 @@ async fn small_file_merge_cpu() {
             if round == 0 && arm == Arm::Default {
                 // The merge writes to a private snapshot. The inputs are still unmerged.
                 query.measure(Arc::clone(&small), "Small").await;
-                query
-                    .measure(joined_table(provider, &listed).await, "Joined")
-                    .await;
+                if !query_only() {
+                    query
+                        .measure(joined_table(provider, &listed).await, "Joined")
+                        .await;
+                }
             }
             for (stage, s) in results[index].iter().enumerate() {
                 println!(
@@ -968,6 +1117,9 @@ async fn small_file_merge_cpu() {
                 );
             }
         }
+    }
+    if query_only() {
+        return;
     }
     println!("median mean [min, max], n={ROUNDS}, MB=1000000 bytes");
     let total = |i: usize| samples.map(|r| r[i][0].cpu + r[i][1].cpu);
