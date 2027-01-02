@@ -565,7 +565,10 @@ fn apply_layout_option(args: &DatasetTestArgs, app: &mut App) -> anyhow::Result<
     Ok(())
 }
 
-async fn start_request_from_app(args: &CommonArgs, app: App) -> anyhow::Result<StartRequest> {
+pub(crate) async fn start_request_from_app(
+    args: &CommonArgs,
+    app: App,
+) -> anyhow::Result<StartRequest> {
     let mut spicepod = from_app(app);
     // `from_app` writes the newest spicepod version, which releases before 2.0
     // reject; `spiced` gets the version the spicepod file declares.

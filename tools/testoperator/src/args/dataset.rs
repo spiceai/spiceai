@@ -113,6 +113,14 @@ pub struct DatasetTestArgs {
     #[arg(long, action = ArgAction::Set, default_value_t = true, default_missing_value = "true", num_args = 0..=1, require_equals = false)]
     pub(crate) snapshots: bool,
 
+    /// `run bench` only: time each query once on a newly started `spiced`, with no
+    /// warmup run, as searchbench's Hippodrome protocol does. Each round runs every
+    /// query once; `--iterations` sets the rounds, and a query's result is the
+    /// median of its rounds. Keep `runtime.state.location` on a fixed path, so each
+    /// start reuses the accelerated data and does not load it again.
+    #[arg(long, conflicts_with_all = ["layout", "distributed", "validate"])]
+    pub(crate) cold: bool,
+
     /// Whether to disable results caching, by supplying the cache control header through flight
     #[arg(long, action = ArgAction::Set, default_value_t = false, default_missing_value = "true", num_args = 0..=1, require_equals = false)]
     pub(crate) disable_caching: bool,

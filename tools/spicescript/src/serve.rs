@@ -19,14 +19,17 @@ limitations under the License.
 //! `testoperator run htap` whose spicepod keeps `runtime.state` in S3. It is
 //! the same store and proxy a script starts, so both measure the same delay.
 
-use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::{io::Write, num::NonZeroU64, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::{
     script::Latency,
-    source::{Source, object_store::ObjectStore},
+    source::{
+        Source,
+        object_store::{ObjectStore, Throughput},
+    },
 };
 
 #[derive(clap::Args)]
@@ -36,6 +39,18 @@ pub struct ObjectStoreArgs {
     /// fixed duration such as `20ms`. Unset, requests reach the store directly.
     #[arg(long, value_parser = parse_latency)]
     latency: Option<Latency>,
+
+    /// Cap each response body at this many MiB/s, as S3 caps one connection.
+    /// Needs `--latency s3-standard`.
+    #[arg(long, value_name = "MIB_PER_SEC", requires = "latency")]
+    request_throughput: Option<NonZeroU64>,
+
+    /// Cap all response bodies together at this many MiB/s, as a host's
+    /// network link caps them. Envoy's token bucket holds one second of the
+    /// cap, so after an idle second up to one second's worth passes at once.
+    /// Needs `--latency s3-standard`.
+    #[arg(long, value_name = "MIB_PER_SEC", requires = "latency")]
+    total_throughput: Option<NonZeroU64>,
 
     /// The bucket to create.
     #[arg(long, default_value = "benchmarks")]
@@ -48,6 +63,11 @@ pub struct ObjectStoreArgs {
 
 fn parse_latency(text: &str) -> Result<Latency> {
     Ok(serde_json::from_value(Value::String(text.to_string()))?)
+}
+
+fn mib_to_kib(mib: NonZeroU64) -> Result<NonZeroU64> {
+    mib.checked_mul(NonZeroU64::new(1024).context("1024 is not zero")?)
+        .context("the throughput cap is too large")
 }
 
 /// The `export` lines that point a spicepod's `${ secrets:S3_* }` at the store.
@@ -102,7 +122,18 @@ pub async fn serve(args: ObjectStoreArgs) -> Result<()> {
     crate::cleanup::install_signal_handler();
     let pid = std::process::id();
     let staging = std::env::temp_dir().join(format!("testoperator-object-store-{pid}"));
-    let store = ObjectStore::start("store", &format!("serve-{pid}"), staging, args.latency).await?;
+    let throughput = Throughput {
+        per_request_kib: args.request_throughput.map(mib_to_kib).transpose()?,
+        total_kib: args.total_throughput.map(mib_to_kib).transpose()?,
+    };
+    let store = ObjectStore::start(
+        "store",
+        &format!("serve-{pid}"),
+        staging,
+        args.latency,
+        throughput,
+    )
+    .await?;
     let namespace = store.create_namespace(&args.bucket).await?;
     let field = |name: &str| {
         namespace.extra[name]
@@ -121,7 +152,7 @@ pub async fn serve(args: ObjectStoreArgs) -> Result<()> {
         field("bucket")?,
         args.latency.map_or_else(
             || "the store itself".to_string(),
-            |l| format!("{l:?} latency")
+            |l| format!("{l:?} latency, {throughput:?}")
         ),
         names.join(", ")
     );
