@@ -44,7 +44,10 @@ use object_store::{GetResult, ObjectMeta, ObjectStore, ObjectStoreExt, path::Pat
 use snafu::ResultExt;
 use std::{fmt, sync::Arc};
 
-use crate::object::filter::filter_object_meta;
+use crate::{
+    file_schema_drift::{is_acceleration_refresh, is_appending_acceleration_refresh},
+    object::filter::filter_object_meta,
+};
 
 use super::{ObjectStoreContext, metadata::MetadataColumn};
 use url::Url;
@@ -57,6 +60,9 @@ pub struct ObjectStoreTextTable {
 
     metadata_columns: Vec<MetadataColumn>,
     constraints: Constraints,
+
+    /// The path of the dataset's `from`, for errors. The rest of the URL can hold credentials.
+    source_path: String,
 }
 
 impl std::fmt::Debug for ObjectStoreTextTable {
@@ -81,6 +87,7 @@ impl ObjectStoreTextTable {
             metadata_columns: metadata_columns.unwrap_or_default(),
 
             constraints: Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]),
+            source_path: url.path().to_string(),
         })
     }
 
@@ -112,11 +119,13 @@ impl ObjectStoreTextTable {
         Ok(Arc::new(StringArray::from(vec![utf8])))
     }
 
+    /// The objects to read, and whether the listing held a file of this dataset at all, which
+    /// `filters` can leave out.
     async fn list_and_filter_objects(
         &self,
         filters: &[Expr],
         limit: Option<usize>,
-    ) -> DataFusionResult<Vec<ObjectMeta>> {
+    ) -> DataFusionResult<(Vec<ObjectMeta>, bool)> {
         let mut object_stream = self
             .ctx
             .store
@@ -124,6 +133,7 @@ impl ObjectStoreTextTable {
             .chunks(128);
 
         let mut all_metas = Vec::new();
+        let mut has_file = false;
 
         while let Some(items) = object_stream.next().await {
             if limit.is_some_and(|l| all_metas.len() >= l) {
@@ -135,6 +145,7 @@ impl ObjectStoreTextTable {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| DataFusionError::Execution(format!("{e}")))?;
 
+            has_file |= metas.iter().any(|meta| self.ctx.filename_in_scan(meta));
             let filtered = filter_object_meta(filters, &metas)?
                 .into_iter()
                 .filter(|meta| self.ctx.filename_in_scan(meta))
@@ -142,7 +153,7 @@ impl ObjectStoreTextTable {
             all_metas.extend(filtered);
         }
 
-        Ok(all_metas)
+        Ok((all_metas, has_file))
     }
 
     async fn to_record_batch(
@@ -203,12 +214,27 @@ impl TableProvider for ObjectStoreTextTable {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let mut object_metas = self.list_and_filter_objects(filters, limit).await?;
+        let (mut object_metas, has_file) = self.list_and_filter_objects(filters, limit).await?;
+        // A full refresh would replace the accelerated rows with none. An appending one replaces
+        // nothing, and a limit of zero lists nothing.
+        if !has_file
+            && limit != Some(0)
+            && is_acceleration_refresh(state)
+            && !is_appending_acceleration_refresh(state)
+        {
+            return Err(DataFusionError::External(Box::new(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "No data files are yet available at '{}'. The source path is missing or has no matching files.",
+                    self.source_path
+                ),
+            ))));
+        }
         if let Some(l) = limit {
             object_metas.truncate(l);
         }
@@ -395,5 +421,73 @@ pub(crate) fn to_sendable_stream(
                 Err(e) => yield Err(DataFusionError::Execution(format!("{e}"))),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_schema_drift::{
+        mark_acceleration_refresh, mark_appending_acceleration_refresh,
+    };
+    use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
+    use object_store::memory::InMemory;
+
+    /// Only a full refresh of a source without a file is refused.
+    #[tokio::test]
+    async fn a_full_refresh_of_a_source_without_files_fails() {
+        let store = Arc::new(InMemory::new());
+        let url = Url::parse("s3://key:CANARY@bucket/notes/").expect("valid url");
+        let table = ObjectStoreTextTable::try_new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            &url,
+            Some(".txt".to_string()),
+            None,
+            None,
+        )
+        .expect("a table");
+
+        let query = SessionConfig::new();
+        let (mut full, mut append) = (query.clone(), query.clone());
+        mark_acceleration_refresh(&mut full);
+        mark_appending_acceleration_refresh(&mut append);
+        let sessions = [query, append, full].map(SessionContext::new_with_config);
+        let other_file = [col("location").eq(lit("notes/other.txt"))];
+
+        // A file with another extension is not one of the dataset's.
+        let path = Path::from("notes/n.csv");
+        store.put(&path, "x".into()).await.expect("written");
+        for (session, refused) in sessions.iter().zip([false, false, true]) {
+            for filters in [&[][..], &other_file] {
+                let scan = table.scan(&session.state(), None, filters, None).await;
+                assert_eq!(scan.is_err(), refused, "{scan:?}");
+                if let Err(error) = scan {
+                    let error = error.to_string();
+                    assert!(
+                        error.contains("No data files are yet available at '/notes/'"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+
+        // An empty file is a row with no text, and a filter that no file matches is no error.
+        let path = Path::from("notes/n.txt");
+        store.put(&path, "".into()).await.expect("written");
+        for session in &sessions {
+            for filters in [&[][..], &other_file] {
+                table
+                    .scan(&session.state(), None, filters, None)
+                    .await
+                    .expect("the source has a file");
+            }
+        }
+
+        // A refresh that reads no row lists nothing.
+        let session = sessions[2].state();
+        table
+            .scan(&session, None, &[], Some(0))
+            .await
+            .expect("no row is wanted");
     }
 }
