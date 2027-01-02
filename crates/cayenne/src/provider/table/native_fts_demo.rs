@@ -29,7 +29,7 @@ use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
 use cayenne_text_search::object_path;
 use cayenne_text_search::query::{
-    FileMatches, FileVisibility, MatchPlan, RunHeaderCache, RunObject, SearchRequest, Snapshot,
+    FileVisibility, MatchPlan, RunHeaderCache, RunObject, SearchRequest, Snapshot,
     TextSearchConfig, count_matches, plan_matches, search, use_posting_count,
 };
 use datafusion::catalog::{Session, TableProvider};
@@ -62,10 +62,12 @@ use datafusion::physical_plan::{
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
-use roaring::RoaringBitmap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
+use vortex::file::VortexFile;
 use vortex_datafusion::VortexFormat;
+use vortex_scan::selection::Selection;
 
 use super::CayenneTableProvider;
 use crate::full_text_index::{NativeTextSearchConfig, SIMPLE_ANALYZER, demo_analyzer};
@@ -998,6 +1000,14 @@ struct DataFiles {
     url: ObjectStoreUrl,
 }
 
+impl DataFiles {
+    async fn open(&self, object: &ObjectMeta) -> Result<VortexFile> {
+        self.format
+            .open_file(&self.runtime_env, &self.store, &self.url, object)
+            .await
+    }
+}
+
 /// The hit `rows` of `fields` of the Vortex file `object`, as one batch of `schema`.
 async fn read_hit_rows(
     data: &DataFiles,
@@ -1006,7 +1016,10 @@ async fn read_hit_rows(
     schema: &SchemaRef,
     rows: &RoaringBitmap,
 ) -> Result<RecordBatch> {
-    let batches = read_file_rows(data, object, fields, rows).await?;
+    let file = data.open(object).await?;
+    let batches = read_file_rows(data, &file, fields, indexed_rows(rows)?)?
+        .try_collect::<Vec<_>>()
+        .await?;
     let batch = arrow::compute::concat_batches(schema, &batches)?;
     if batch.num_rows() as u64 != rows.len() {
         return Err(invalid("Native text hit points outside its Vortex file"));
@@ -1819,25 +1832,59 @@ async fn match_partition(
     if inputs.limit == Some(sent) || names.is_empty() {
         return Ok(());
     }
-    let mut files = plan.stream(inputs.data.store.as_ref(), &inputs.runs, names, keep, reads);
-    let mut pending = futures::stream::FuturesOrdered::new();
-    let mut exhausted = false;
-    loop {
-        while !exhausted && pending.len() < hydrates {
-            match files.try_next().await.map_err(external)? {
-                Some(file) => pending.push_back(spawned(read_matched(
-                    Arc::clone(&inputs),
-                    file,
-                    check.clone(),
-                    Arc::clone(&schema),
-                ))),
-                None => exhausted = true,
+    // If the answer fits in one output batch, stop within a file as
+    // soon as enough rows survive. For larger results keep the parallel
+    // whole-file scans below so we do not replan a scan per phrase batch.
+    if let Some(limit) = inputs
+        .limit
+        .filter(|limit| *limit <= inputs.output_batch_rows)
+    {
+        let data = &inputs.data;
+        let runs = &inputs.runs;
+        let mut files = futures::stream::iter(names)
+            .filter(move |name| futures::future::ready(keep(name)))
+            .map(|name| async move {
+                let batches = plan
+                    .unordered_batches(data.store.as_ref(), runs, &name)
+                    .await
+                    .map_err(external)?;
+                Ok::<_, DataFusionError>((name, batches))
+            })
+            .buffered(reads);
+        while let Some((name, mut batches)) = files.try_next().await? {
+            let mut file = MatchedFile::new(&inputs, &name)?;
+            while let Some(rows) = batches.try_next().await.map_err(external)? {
+                for batch in file
+                    .read(rows, check.as_ref(), &schema, Some(limit - sent))
+                    .await?
+                {
+                    sent += batch.num_rows();
+                    if tx.send(Ok(batch)).await.is_err() || sent == limit {
+                        return Ok(());
+                    }
+                }
             }
         }
-        let Some(batches) = pending.next().await else {
-            return Ok(());
-        };
-        for batch in batches? {
+        return Ok(());
+    }
+    // Poll hydration alongside the next posting reads. Waiting for a full
+    // window of matching files first stalls projections on sparse matches.
+    let mut pending = plan
+        .stream(inputs.data.store.as_ref(), &inputs.runs, names, keep, reads)
+        .map_err(external)
+        .map_ok(|file| {
+            let inputs = Arc::clone(&inputs);
+            let check = check.clone();
+            let schema = Arc::clone(&schema);
+            spawned(async move {
+                MatchedFile::new(&inputs, &file.file)?
+                    .read(file.rows, check.as_ref(), &schema, inputs.limit)
+                    .await
+            })
+        })
+        .try_buffered(hydrates);
+    while let Some(batches) = pending.try_next().await? {
+        for batch in batches {
             let batch = match inputs.limit {
                 Some(limit) => batch.slice(0, batch.num_rows().min(limit - sent)),
                 None => batch,
@@ -1846,69 +1893,158 @@ async fn match_partition(
             if batch.num_rows() > 0 && tx.send(Ok(batch)).await.is_err() {
                 return Ok(());
             }
-            if inputs.limit.is_some_and(|limit| sent >= limit) {
+            if inputs.limit == Some(sent) {
                 return Ok(());
             }
         }
     }
+    Ok(())
 }
 
-/// The output rows of one file's matches: the rows that pass `check`, with the columns of
-/// `schema`. Reads the check's columns, then the projected columns of the rows that pass.
-async fn read_matched(
-    inputs: Arc<MatchInputs>,
-    file: FileMatches,
-    check: Option<RowCheck>,
-    schema: SchemaRef,
-) -> Result<Vec<RecordBatch>> {
-    let object = live_object(&inputs.live, &file.file)?;
-    let rows = match check {
-        None => file.rows,
-        Some(check) => {
-            let batch = read_hit_rows(
-                &inputs.data,
-                &object,
-                &check.fields,
-                &check.schema,
-                &file.rows,
+/// One Vortex reader per file, shared by predicate and projection scans
+/// across phrase batches. An index-only count never opens the data file.
+struct MatchedFile<'a> {
+    inputs: &'a MatchInputs,
+    live: &'a LiveFile,
+    opened: Option<VortexFile>,
+}
+
+impl<'a> MatchedFile<'a> {
+    fn new(inputs: &'a MatchInputs, name: &str) -> Result<Self> {
+        let live = inputs
+            .live
+            .get(name)
+            .ok_or_else(|| invalid("Native text hit names a file the scan does not read"))?;
+        Ok(Self {
+            inputs,
+            live,
+            opened: None,
+        })
+    }
+
+    /// The output rows of one file's matches. Apply row filters before trimming
+    /// to the remaining limit, then read projected columns only for the survivors.
+    async fn read(
+        &mut self,
+        mut rows: RoaringBitmap,
+        check: Option<&RowCheck>,
+        schema: &SchemaRef,
+        remaining: Option<usize>,
+    ) -> Result<Vec<RecordBatch>> {
+        let inputs = self.inputs;
+        if check.is_none() && schema.fields().is_empty() {
+            let n = usize::try_from(rows.len()).map_err(external)?;
+            return count_batches(
+                schema,
+                n.min(remaining.unwrap_or(usize::MAX)),
+                inputs.output_batch_rows,
             )
-            .await?;
-            let mask = check
+            .collect();
+        }
+        let file = if let Some(file) = &self.opened {
+            file
+        } else {
+            let file = inputs.data.open(&self.live.object).await?;
+            // Check the whole file before a LIMIT can hide an invalid address.
+            if file.row_count() != self.live.row_count {
+                return Err(invalid(
+                    "Native text Vortex row count disagrees with the manifest",
+                ));
+            }
+            self.opened.insert(file)
+        };
+        if let Some(check) = check {
+            rows = check.filter(&inputs.data, file, &rows, remaining).await?;
+        } else if let Some(limit) = remaining {
+            rows.remove_biggest(rows.len().saturating_sub(limit as u64));
+        }
+        let row_count = usize::try_from(rows.len()).map_err(external)?;
+        if row_count == 0 {
+            return Ok(Vec::new());
+        }
+        if schema.fields().is_empty() {
+            return count_batches(schema, row_count, inputs.output_batch_rows).collect();
+        }
+        // A full projection (including GROUP BY keys) can pass the bitmap
+        // directly to Vortex. For a limited scan retain the sparse index path.
+        let selection = if remaining.is_some() {
+            indexed_rows(&rows)?
+        } else {
+            Selection::IncludeRoaring(RoaringTreemap::from_bitmaps([(0, rows)]))
+        };
+        let mut batches = read_file_rows(&inputs.data, file, schema.fields(), selection)?;
+        let mut output = Vec::new();
+        let mut read = 0_usize;
+        while let Some(batch) = batches.try_next().await? {
+            read = read
+                .checked_add(batch.num_rows())
+                .ok_or_else(|| invalid("Native text row count overflow"))?;
+            output.push(RecordBatch::try_new(
+                Arc::clone(schema),
+                batch.columns().to_vec(),
+            )?);
+        }
+        if read != row_count {
+            return Err(invalid("Native text hit points outside its Vortex file"));
+        }
+        Ok(output)
+    }
+}
+
+impl RowCheck {
+    /// The predicate sees only matched rows, in increasing physical order.
+    /// Read its columns in Vortex batches until enough rows survive or the
+    /// file is exhausted. NULL, like false, rejects a row.
+    async fn filter(
+        &self,
+        data: &DataFiles,
+        file: &VortexFile,
+        rows: &RoaringBitmap,
+        remaining: Option<usize>,
+    ) -> Result<RoaringBitmap> {
+        let selection =
+            Selection::IncludeRoaring(RoaringTreemap::from_bitmaps([(0, rows.clone())]));
+        let mut batches = read_file_rows(data, file, &self.fields, selection)?;
+        let mut addresses = rows.iter();
+        let mut selected = RoaringBitmap::new();
+        let mut needed = remaining.unwrap_or(usize::MAX);
+        let mut unread = usize::try_from(rows.len()).map_err(external)?;
+        while let Some(batch) = batches.try_next().await? {
+            let batch = RecordBatch::try_new_with_options(
+                Arc::clone(&self.schema),
+                batch.columns().to_vec(),
+                &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+            )?;
+            let mask = self
                 .predicate
                 .evaluate(&batch)?
                 .into_array(batch.num_rows())?;
             let mask = mask
                 .as_boolean_opt()
                 .ok_or_else(|| invalid("Native text filter is not a boolean"))?;
-            file.rows
-                .iter()
-                .zip(mask.iter())
-                .filter(|(_, keep)| keep.unwrap_or(false))
-                .map(|(row, _)| row)
-                .collect::<RoaringBitmap>()
+            if mask.len() != batch.num_rows() {
+                return Err(invalid("Native text filter row count mismatch"));
+            }
+            unread = unread
+                .checked_sub(mask.len())
+                .ok_or_else(|| invalid("Native text filter row count mismatch"))?;
+            let survivors = addresses
+                .by_ref()
+                .take(mask.len())
+                .zip(mask)
+                .filter_map(|(row, keep)| (keep == Some(true)).then_some(row))
+                .take(needed);
+            let added = selected.append(survivors).map_err(external)?;
+            needed -= usize::try_from(added).map_err(external)?;
+            if needed == 0 {
+                return Ok(selected);
+            }
         }
-    };
-    let row_count = usize::try_from(rows.len()).unwrap_or(usize::MAX);
-    if row_count == 0 {
-        return Ok(Vec::new());
+        if unread != 0 {
+            return Err(invalid("Native text hit points outside its Vortex file"));
+        }
+        Ok(selected)
     }
-    if schema.fields().is_empty() {
-        // Only the row count is needed, as for `count(*)`.
-        return count_batches(&schema, row_count, inputs.output_batch_rows).collect();
-    }
-    let batches = read_file_rows(&inputs.data, &object, schema.fields(), &rows).await?;
-    if batches.iter().map(RecordBatch::num_rows).sum::<usize>() != row_count {
-        return Err(invalid("Native text hit points outside its Vortex file"));
-    }
-    batches
-        .into_iter()
-        .map(|batch| {
-            Ok(RecordBatch::try_new(
-                Arc::clone(&schema),
-                batch.columns().to_vec(),
-            )?)
-        })
-        .collect()
 }
 
 /// The UTF-8 bytes of the indexed column over the live rows of `files`, from
@@ -1961,19 +2097,22 @@ async fn live_field_bytes(
     Ok(sum)
 }
 
-/// The rows `rows` of `fields` of the Vortex file `object`, in row order. Vortex reads only
-/// the segments that hold those rows.
-async fn read_file_rows(
+fn indexed_rows(rows: &RoaringBitmap) -> Result<Selection> {
+    let indices = vortex::scan::strict_sorted_buffer::StrictSortedBuffer::try_new(
+        vortex::buffer::Buffer::from_iter(rows.iter().map(u64::from)),
+    )
+    .map_err(external)?;
+    Ok(Selection::IncludeByIndex(indices))
+}
+
+/// Read selected rows in physical order, touching only their Vortex segments.
+fn read_file_rows(
     data: &DataFiles,
-    object: &ObjectMeta,
+    file: &VortexFile,
     fields: &Fields,
-    rows: &RoaringBitmap,
-) -> Result<Vec<RecordBatch>> {
+    selection: Selection,
+) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
     let session = data.format.session().clone();
-    let file = data
-        .format
-        .open_file(&data.runtime_env, &data.store, &data.url, object)
-        .await?;
     let projection = vortex::expr::pack(
         fields.iter().map(|field| {
             (
@@ -1983,30 +2122,30 @@ async fn read_file_rows(
         }),
         vortex::dtype::Nullability::NonNullable,
     );
-    let rows = vortex::scan::strict_sorted_buffer::StrictSortedBuffer::try_new(
-        vortex::buffer::Buffer::from_iter(rows.iter().map(u64::from)),
-    )
-    .map_err(external)?;
+    if selection.row_count_in_range(&(0..file.row_count())) != selection.row_count(file.row_count())
+    {
+        return Err(invalid("Native text hit points outside its Vortex file"));
+    }
     let stream = file
         .scan()
         .map_err(external)?
         .with_projection(projection.bind(file.dtype()).map_err(external)?)
-        .with_row_indices(rows)
+        .with_selection(selection)
         .into_array_stream()
         .map_err(external)?;
-    futures::pin_mut!(stream);
     let target = Field::new("", DataType::Struct(fields.clone()), false);
-    let mut batches = Vec::new();
-    while let Some(chunk) = stream.try_next().await.map_err(external)? {
-        let mut execution = session.create_execution_ctx();
-        let arrow_session = execution.session().clone();
-        let array = arrow_session
-            .arrow()
-            .execute_arrow(chunk, Some(&target), &mut execution)
-            .map_err(external)?;
-        batches.push(RecordBatch::from(array.as_struct().clone()));
-    }
-    Ok(batches)
+    Ok(stream
+        .map(move |chunk| {
+            let chunk = chunk.map_err(external)?;
+            let mut execution = session.create_execution_ctx();
+            let arrow_session = execution.session().clone();
+            let array = arrow_session
+                .arrow()
+                .execute_arrow(chunk, Some(&target), &mut execution)
+                .map_err(external)?;
+            Ok(RecordBatch::from(array.as_struct().clone()))
+        })
+        .boxed())
 }
 
 /// The `fields` (table columns, by name) of every row of the Vortex file.

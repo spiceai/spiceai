@@ -2436,3 +2436,152 @@ async fn concurrent_phrase_streams_share_a_plan_but_not_candidate_batches() {
     assert_eq!(only_b, [hits_b()]);
     store.check_released();
 }
+
+#[tokio::test]
+async fn dense_postings_preserve_physical_rows_across_bitmap_containers() {
+    use cayenne_text_search::query::count_matches;
+
+    // Cross both the 128-posting and 2^16-row boundaries with nonconsecutive
+    // terms, overlapping hits, deleted rows and a final partial block.
+    let rows = (0..65_829_u64)
+        .map(|row| match row % 6 {
+            0 => "red fox",
+            2 | 4 => "red",
+            3 => "fox red",
+            _ => "",
+        })
+        .collect::<Vec<_>>();
+    let deleted = [0, 127, 128, 255, 65_534, 65_535, 65_536, 65_826];
+    let store = InMemory::new();
+    let runs = [upload(&store, "run", build_run(&[("a", &rows)])).await];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: rows.len() as u64,
+            deleted_rows: &deleted,
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 0,
+    };
+    let config = TextSearchConfig::default();
+    for (query, accepted) in [
+        ("+red +fox", &["red fox", "fox red"][..]),
+        ("+red -fox", &["red"][..]),
+        ("red fox", &["red fox", "fox red", "red"][..]),
+        ("\"red fox\"", &["red fox"][..]),
+    ] {
+        let expected = rows
+            .iter()
+            .zip(0_u64..)
+            .filter_map(|(text, row)| {
+                (accepted.contains(text) && !deleted.contains(&row)).then_some(row)
+            })
+            .collect::<Vec<_>>();
+        let count = count_matches(
+            &store,
+            &headers(),
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &SearchRequest::new(query, "Body", usize::MAX),
+            &config,
+        )
+        .await
+        .expect("count live rows");
+        assert_eq!(count, expected.len() as u64, "{query}");
+        assert_eq!(
+            match_rows(&store, &runs, &snapshot, query, &config).await,
+            expected,
+            "{query}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unordered_batches_defer_phrase_positions_until_demand() {
+    use futures::TryStreamExt;
+    use std::num::NonZeroUsize;
+
+    // Each block contains 128 rows of "red red", so its two position gaps
+    // are both zero per row. The format stores only the width byte per block.
+    let rows = red_rows(384, &[]);
+    let (_root, store, run) = counted_run(&rows, red_positions).await;
+    let runs = [run];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 384,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 0,
+    };
+    let config = TextSearchConfig {
+        match_batch_size: NonZeroUsize::new(128).expect("one block"),
+        ..lazy_positions()
+    };
+    let plan = plan_matches(
+        &store,
+        &headers(),
+        &runs,
+        &snapshot,
+        &mut analyzer(),
+        &SearchRequest::new("\"red red\"", "Body", usize::MAX),
+        &config,
+    )
+    .await
+    .expect("plan phrase")
+    .expect("non-empty query");
+    let mut batches = plan
+        .unordered_batches(&store, &runs, "a")
+        .await
+        .expect("load postings");
+    assert_eq!(store.take_length_bytes(), 0);
+    for start in [0, 128, 256] {
+        let rows = batches
+            .try_next()
+            .await
+            .expect("read positions")
+            .expect("phrase matches");
+        assert_eq!(store.take_length_bytes(), 1);
+        assert_eq!(rows, (start..start + 128).collect());
+    }
+    assert_eq!(batches.try_next().await.expect("end of file"), None);
+}
+
+#[tokio::test]
+async fn unordered_batches_reject_an_invalid_last_row_before_returning_the_first() {
+    let store = InMemory::new();
+    let mut bytes = build_run(&[("a", &["red", "", "red"])]);
+    // The two postings use varint pairs (row gap, frequency minus one).
+    // Keep the first row valid and move the second from row 2 to row 3.
+    let start = usize::try_from(Header::byte_len(&bytes, bytes.len() as u64).expect("header size"))
+        .expect("ROWS offset");
+    assert_eq!(&bytes[start..start + 4], &[0, 0, 1, 0]);
+    bytes[start + 2] = 2;
+    let runs = [upload(&store, "run", bytes).await];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 3,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 0,
+    };
+    let plan = count_plan(&store, &runs, &snapshot, "red").await;
+    assert!(matches!(
+        plan.unordered_batches(&store, &runs, "a").await,
+        Err(Error::Format {
+            source: cayenne_text_search::Error::InvalidRun {
+                reason: "posting row outside the file"
+            }
+        })
+    ));
+}

@@ -1039,15 +1039,23 @@ fn bitmap_row(row: u64) -> Result<u32> {
     u32::try_from(row).ok().context(OverflowSnafu)
 }
 
-/// Appends `row` to `bitmap`. Rows of one listing are strictly increasing, so a
-/// row at or below the bitmap's maximum means the run is corrupt.
-fn push_row(bitmap: &mut RoaringBitmap, row: u64) -> Result<()> {
+/// Add the live rows of one posting block. Roaring's checked single-row push
+/// searches a dense container for its maximum each time. A sorted append does
+/// that once, then checks each row against the preceding row in this block.
+fn append_block(bitmap: &mut RoaringBitmap, rows: impl Iterator<Item = u64>) -> Result<()> {
+    let mut block = [0_u32; POSTING_BLOCK];
+    let mut len = 0;
+    for row in rows {
+        *block.get_mut(len).context(OverflowSnafu)? = bitmap_row(row)?;
+        len += 1;
+    }
     bitmap
-        .try_push(bitmap_row(row)?)
+        .append(block[..len].iter().copied())
         .ok()
         .context(InvalidSnapshotSnafu {
             reason: "posting rows are not strictly increasing",
-        })
+        })?;
+    Ok(())
 }
 
 /// The live rows of `rows`, an increasing run of one listing's rows, added to `bitmap`.
@@ -1069,12 +1077,10 @@ fn push_live(bitmap: &mut RoaringBitmap, rows: &[u64], live: &mut LiveRows<'_>) 
         bitmap.insert_range(first..=last);
         return Ok(());
     }
-    for &row in rows {
-        if live.contains(row) {
-            push_row(bitmap, row)?;
-        }
-    }
-    Ok(())
+    append_block(
+        bitmap,
+        rows.iter().copied().filter(|&row| live.contains(row)),
+    )
 }
 
 /// Decode one listing's ROWS slice into its live rows, skipping frequencies.
@@ -1196,12 +1202,12 @@ fn decode_postings(
             last_row,
             positions_bytes.start + offset..positions_bytes.start + end,
         ));
+        let base = postings.len();
         for ordinal in first..last {
             let row = listing.rows[ordinal];
             let frequency = listing.frequencies[ordinal];
             if live.contains(row) {
                 uniform_frequency &= *first_frequency.get_or_insert(frequency) == frequency;
-                push_row(&mut rows, row)?;
                 postings.push(Posting {
                     row,
                     frequency,
@@ -1209,6 +1215,10 @@ fn decode_postings(
                 });
             }
         }
+        append_block(
+            &mut rows,
+            postings[base..].iter().map(|posting| posting.row),
+        )?;
     }
     Ok(DecodedPostings {
         postings,

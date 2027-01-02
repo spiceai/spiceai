@@ -228,13 +228,7 @@ impl MatchPlan {
                     if !keep(read.name()) {
                         return Ok(None);
                     }
-                    let path = &runs[read.run_id()].path;
-                    let plan = Arc::clone(&self.plan);
-                    let decided =
-                        load_file_then(store, path, read, Arc::clone(&self.shape), move |file| {
-                            Ok(decide(file, &plan))
-                        })
-                        .await?;
+                    let decided = self.load(store, runs, read).await?;
                     let (file, rows) =
                         verify(store, runs, &self.plan, self.match_batch_size, decided).await?;
                     Ok::<_, Error>((!rows.is_empty()).then_some(FileMatches { file, rows }))
@@ -245,6 +239,57 @@ impl MatchPlan {
             .buffered(concurrency.max(1))
             .try_filter_map(|file| std::future::ready(Ok(file)))
             .boxed()
+    }
+
+    async fn load(
+        &self,
+        store: &dyn ObjectStore,
+        runs: &[RunObject],
+        read: FileRead,
+    ) -> Result<Decided> {
+        let path = &runs
+            .get(read.run_id())
+            .ok_or(Error::InvalidSnapshot {
+                reason: "run is absent from the match snapshot",
+            })?
+            .path;
+        let plan = Arc::clone(&self.plan);
+        load_file_then(store, path, read, Arc::clone(&self.shape), move |file| {
+            Ok(decide(file, &plan))
+        })
+        .await
+    }
+
+    /// The same matches as [`Self::stream`] for one file, in disjoint batches
+    /// without an ordering guarantee between batches. A scan with an unordered
+    /// limit can stop after applying its own filters, before reading positions
+    /// for the remaining batches. The first batch contains all certain hits.
+    ///
+    /// # Errors
+    /// Returns an error for a file outside this plan or a failed posting read.
+    /// Errors reading phrase positions are returned on the stream.
+    pub async fn unordered_batches<'a>(
+        &'a self,
+        store: &'a dyn ObjectStore,
+        runs: &'a [RunObject],
+        file: &str,
+    ) -> Result<BoxStream<'a, Result<RoaringBitmap>>> {
+        let read = self.reads.get(file).ok_or(Error::InvalidSnapshot {
+            reason: "file is absent from the match plan",
+        })?;
+        let decided = self.load(store, runs, read.clone()).await?;
+        let (certain, remaining) = match decided {
+            Decided::Rows { rows, .. } => (rows, futures::stream::empty().boxed()),
+            Decided::Unsure { file, yes, unsure } => (
+                yes,
+                phrase_batches(store, runs, &self.plan, self.match_batch_size, file, unsure),
+            ),
+        };
+        Ok(
+            futures::stream::iter((!certain.is_empty()).then_some(Ok(certain)))
+                .chain(remaining)
+                .boxed(),
+        )
     }
 
     /// Split a partition into its count from the dictionary and the files that still
@@ -388,24 +433,47 @@ async fn verify(
             yes: mut rows,
             unsure,
         } => {
-            let path = &runs[file.run_id].path;
-            let mut unsure = unsure.iter().map(u64::from);
-            let mut reader = CandidateReader::new(store, path);
-            loop {
-                let batch = unsure.by_ref().take(match_batch_size).collect::<Vec<_>>();
-                if batch.is_empty() {
-                    break;
-                }
-                for hit in reader
-                    .find_candidates(&file, plan, &batch, None, PhraseCounts::First)
-                    .await?
-                {
-                    rows.insert(u32::try_from(hit.row).map_err(|_| Error::Overflow)?);
-                }
+            let name = file.name.clone();
+            let mut batches = phrase_batches(store, runs, plan, match_batch_size, file, unsure);
+            while let Some(batch) = batches.try_next().await? {
+                rows |= &batch;
             }
-            Ok((file.name, rows))
+            Ok((name, rows))
         }
     }
+}
+
+/// Only `unsure` rows require positions. They are disjoint from the certain
+/// matches and from other batches, including for negated phrases.
+fn phrase_batches<'a>(
+    store: &'a dyn ObjectStore,
+    runs: &'a [RunObject],
+    plan: &'a Plan,
+    match_batch_size: usize,
+    file: Box<FilePostings>,
+    unsure: RoaringBitmap,
+) -> BoxStream<'a, Result<RoaringBitmap>> {
+    let reader = CandidateReader::new(store, &runs[file.run_id].path);
+    let state = (reader, file, unsure.into_iter().map(u64::from));
+    futures::stream::try_unfold(state, move |(mut reader, file, mut unsure)| async move {
+        loop {
+            let batch = unsure.by_ref().take(match_batch_size).collect::<Vec<_>>();
+            if batch.is_empty() {
+                return Ok(None);
+            }
+            let mut rows = RoaringBitmap::new();
+            for hit in reader
+                .find_candidates(&file, plan, &batch, None, PhraseCounts::First)
+                .await?
+            {
+                rows.insert(u32::try_from(hit.row).map_err(|_| Error::Overflow)?);
+            }
+            if !rows.is_empty() {
+                return Ok(Some((rows, (reader, file, unsure))));
+            }
+        }
+    })
+    .boxed()
 }
 
 /// A file's rows as the posting lists decide them.

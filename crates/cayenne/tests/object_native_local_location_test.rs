@@ -2306,6 +2306,30 @@ async fn native_text_match_applies_exact_filters_and_limits() {
     };
     let all = "SELECT count(*) FROM red_notes";
     let filtered = "SELECT count(*) FROM red_notes WHERE id > 3";
+    // A phrase has to survive a row predicate even when an earlier certain
+    // term hit in the same file fills the limit before filtering.
+    ctx.register_table(
+        "mixed_notes",
+        table
+            .local_text_match("apple OR \"red car\"")
+            .expect("mixed query"),
+    )
+    .expect("register mixed hits");
+    let late = "SELECT id FROM mixed_notes WHERE NULLIF(id, 1) > 0 LIMIT 1";
+    let plan = explain(late.to_owned()).await;
+    assert!(
+        plan.contains("NativeMatchExec") && plan.contains("limit=Some(1)"),
+        "{plan}"
+    );
+    assert_eq!(ids(late).await, vec![3]);
+    assert_eq!(
+        ids("SELECT id FROM mixed_notes WHERE NULLIF(id, 1) > 0 LIMIT 10000").await,
+        vec![3]
+    );
+    assert_eq!(
+        ids("SELECT count(*) FROM red_notes GROUP BY id % 2").await,
+        vec![2, 4]
+    );
     let plan = explain(all.to_owned()).await;
     assert!(plan.contains("count=Some(6)"), "{plan}");
     let plan = explain(filtered.to_owned()).await;
