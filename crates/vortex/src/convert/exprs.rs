@@ -75,6 +75,7 @@ use vortex::scalar_fn::builtin::operators::{BinaryOperator, BooleanOperator, Com
 use vortex_utils::aliases::dash_map::DashMap;
 
 use crate::convert::FromDataFusion;
+use crate::convert::schema::is_marked_extension_text;
 
 /// Result of splitting a projection into Vortex expressions and leftover `DataFusion` projections.
 pub struct ProcessedProjection {
@@ -241,6 +242,9 @@ impl DefaultExpressionConvertor {
                 .ok_or_else(|| exec_datafusion_err!("get_field missing source expression"))?;
 
             let mut result = self.convert(source_expr.as_ref(), schema)?;
+            // The field read so far, from the file's schema: the call's own return field is the
+            // one it was planned with.
+            let mut field = source_expr.return_field(schema)?;
             for expr in field_names {
                 let field_name = expr
                     .downcast_ref::<df_expr::Literal>()
@@ -252,8 +256,13 @@ impl DefaultExpressionConvertor {
                         exec_datafusion_err!("get_field field name must be a UTF-8 string")
                     })?;
                 result = get_item(field_name.to_string(), result);
+                if let DataType::Struct(children) = field.data_type()
+                    && let Some((_, child)) = children.find(field_name)
+                {
+                    field = Arc::clone(child);
+                }
             }
-            return Ok(result);
+            return Ok(read_as_text(result, &field));
         }
 
         Err(exec_datafusion_err!(
@@ -502,7 +511,11 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
         }
 
         if let Some(col_expr) = df.downcast_ref::<df_expr::Column>() {
-            return Ok(get_item(col_expr.name().to_owned(), root()));
+            let read = get_item(col_expr.name().to_owned(), root());
+            return Ok(match schema.field_with_name(col_expr.name()) {
+                Ok(field) => read_as_text(read, field),
+                Err(_) => read,
+            });
         }
 
         if let Some(like) = df.downcast_ref::<df_expr::LikeExpr>() {
@@ -656,6 +669,16 @@ impl ExpressionConvertor for DefaultExpressionConvertor {
             leftover_projection: leftover_projection.into(),
             pushed_down: true,
         })
+    }
+}
+
+/// `read`, or its text when the file stores `field`'s text as an extension type (`arrow.json`),
+/// which compares with no text literal.
+fn read_as_text(read: Expression, field: &Field) -> Expression {
+    if is_marked_extension_text(field) {
+        ext_storage(read)
+    } else {
+        read
     }
 }
 

@@ -87,6 +87,7 @@ use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::ProcessedProjection;
 use crate::convert::exprs::make_vortex_predicate;
 use crate::convert::schema::calculate_physical_schema;
+use crate::convert::schema::mark_extension_text;
 use crate::metrics::PARTITION_LABEL;
 use crate::metrics::PATH_LABEL;
 use crate::persistent::cache::CachedVortexMetadata;
@@ -464,6 +465,7 @@ impl FileOpener for VortexOpener {
             let filter = filter.map(rewrite_for_file).transpose()?;
             let projection = projection.try_map_exprs(rewrite_for_file)?;
 
+            let convertor_schema = mark_extension_text(&this_file_schema, vxf.dtype());
             let ProcessedProjection {
                 scan_projection,
                 leftover_projection,
@@ -471,7 +473,7 @@ impl FileOpener for VortexOpener {
             } = if projection_pushdown {
                 expr_convertor.split_projection(
                     projection.clone(),
-                    &this_file_schema,
+                    &convertor_schema,
                     &projected_physical_schema,
                 )?
             } else {
@@ -600,7 +602,7 @@ impl FileOpener for VortexOpener {
                     } = match split_vortex_pushdown_conjuncts(
                         expr_convertor.as_ref(),
                         &f,
-                        &this_file_schema,
+                        &convertor_schema,
                     ) {
                         Ok(conjuncts) => conjuncts,
                         Err(err) => return Some(Err(err)),
@@ -639,7 +641,7 @@ impl FileOpener for VortexOpener {
                             Arc::clone(&layout_reader),
                             &pushed,
                             expr_convertor.as_ref(),
-                            &this_file_schema,
+                            &convertor_schema,
                             |conjunct| rewrite_for_file(replace_partition_columns(conjunct)?),
                         ) {
                             Ok(reader) => reader,
@@ -649,10 +651,10 @@ impl FileOpener for VortexOpener {
                     followed = dynamic_filters
                         .iter()
                         .filter_map(|dynamic_filter| {
-                            bound_filters.live_sources.first_key_bound(&expr_convertor, dynamic_filter, &this_file_schema)
+                            bound_filters.live_sources.first_key_bound(&expr_convertor, dynamic_filter, &convertor_schema)
                         })
                         .collect();
-                    match make_vortex_predicate(expr_convertor.as_ref(), &pushed, &this_file_schema) {
+                    match make_vortex_predicate(expr_convertor.as_ref(), &pushed, &convertor_schema) {
                         Ok(predicate) => predicate.map(Ok),
                         Err(err) => Some(Err(err)),
                     }

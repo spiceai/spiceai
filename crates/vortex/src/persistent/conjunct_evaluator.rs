@@ -54,6 +54,7 @@ use crate::VortexConjunctEvaluator;
 use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::make_vortex_predicate;
 use crate::convert::schema::calculate_physical_schema;
+use crate::convert::schema::mark_extension_text;
 use crate::persistent::opener::NaturalSplits;
 use crate::persistent::opener::bound_conjuncts;
 use crate::persistent::opener::contains_dynamic_filter;
@@ -450,14 +451,15 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
         )?;
         let conjunct =
             PhysicalExprSimplifier::new(&this_file_schema).simplify(adapter.rewrite(conjunct)?)?;
+        let convertor_schema = mark_extension_text(&this_file_schema, vxf.dtype());
         if !self
             .expr_convertor
-            .can_be_pushed_down(&conjunct, &this_file_schema)
+            .can_be_pushed_down(&conjunct, &convertor_schema)
         {
             return Ok(None);
         }
         let Some(predicate) =
-            make_vortex_predicate(self.expr_convertor.as_ref(), &[conjunct], &this_file_schema)?
+            make_vortex_predicate(self.expr_convertor.as_ref(), &[conjunct], &convertor_schema)?
         else {
             return Ok(None);
         };
