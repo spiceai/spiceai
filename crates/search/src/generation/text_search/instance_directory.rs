@@ -38,6 +38,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tantivy::TantivyError;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
     Directory, DirectoryLock, FileHandle, INDEX_WRITER_LOCK, Lock, MmapDirectory, WatchCallback,
@@ -48,7 +49,6 @@ const PARENT_LOCK_FILE: &str = ".spice-fts-instances.lock";
 const MARKER_FILE: &str = ".spice-fts-instance";
 const DIRECTORY_PREFIX: &str = "instance-";
 const TANTIVY_META_FILE: &str = "meta.json";
-/// Lists the files tantivy created in a directory.
 const TANTIVY_MANAGED_FILE: &str = ".managed.json";
 
 /// A directory this process holds the marker lock of.
@@ -162,11 +162,10 @@ impl InstanceDirectory {
     }
 }
 
-/// Removes the files of a tantivy index stored in `parent` itself, and nothing else there. An
-/// index whose writer is open is left alone.
+/// Removes a tantivy index stored in `parent` itself: the files it names, and nothing else
+/// there. Files that are no index, or one whose writer is open, are left alone.
 fn remove_index_in(parent: &Path) -> io::Result<()> {
-    let managed = parent.join(TANTIVY_MANAGED_FILE);
-    if !parent.join(TANTIVY_META_FILE).try_exists()? && !managed.try_exists()? {
+    if !parent.join(TANTIVY_META_FILE).try_exists()? {
         return Ok(());
     }
     let directory = MmapDirectory::open(parent).map_err(io::Error::other)?;
@@ -175,24 +174,28 @@ fn remove_index_in(parent: &Path) -> io::Result<()> {
         Err(LockError::LockBusy) => return Ok(()),
         Err(e) => return Err(io::Error::other(e)),
     };
+    let index = match tantivy::Index::open(directory.clone()).and_then(|index| index.load_metas()) {
+        Ok(index) => index,
+        Err(e @ (TantivyError::DataCorruption(_) | TantivyError::IncompatibleIndex(_))) => {
+            tracing::debug!(
+                "No full text search index to remove in '{}': {e}",
+                parent.display()
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(io::Error::other(e)),
+    };
     // First, and durably: without it the other files are no index.
     remove_if_present(&parent.join(TANTIVY_META_FILE))?;
     directory.sync_directory()?;
-
-    let files: Vec<PathBuf> = match std::fs::read(&managed) {
-        Ok(list) => serde_json::from_slice(&list).unwrap_or_else(|e| {
-            warn_not_removed(parent, &e.into());
-            Vec::new()
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e),
-    };
-    for file in files {
-        if file.file_name() == Some(file.as_os_str()) {
-            remove_if_present(&parent.join(file))?;
-        }
+    for file in index
+        .segments
+        .iter()
+        .flat_map(tantivy::SegmentMeta::list_files)
+    {
+        remove_if_present(&parent.join(file))?;
     }
-    remove_if_present(&managed)
+    remove_if_present(&parent.join(TANTIVY_MANAGED_FILE))
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -457,6 +460,27 @@ mod tests {
         let second = InstanceDirectory::create_in(parent.path()).expect("create");
         assert_eq!(files(), ["notes.txt"]);
         drop((first, second));
+    }
+
+    #[test]
+    fn an_open_keeps_a_file_that_is_no_index_but_is_named_like_one() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let meta = parent.path().join("meta.json");
+        std::fs::write(&meta, r#"{"owner":"someone else"}"#).expect("write");
+        std::fs::write(parent.path().join(".managed.json"), r#"["notes.txt"]"#).expect("write");
+        std::fs::write(parent.path().join("notes.txt"), "kept").expect("write");
+
+        drop(InstanceDirectory::create_in(parent.path()).expect("create"));
+        for (name, content) in [
+            ("meta.json", r#"{"owner":"someone else"}"#),
+            (".managed.json", r#"["notes.txt"]"#),
+            ("notes.txt", "kept"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(parent.path().join(name)).expect("read"),
+                content
+            );
+        }
     }
 
     #[test]

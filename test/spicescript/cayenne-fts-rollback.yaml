@@ -1,0 +1,67 @@
+name: cayenne-fts-rollback
+duration: 9s
+description: >
+  An upgrade, a rollback and an upgrade again of a dataset with full-text
+  columns, whose index an older version keeps in the dataset's index directory
+  and reopens. Rows change under each version, and text_search covers exactly
+  the rows of the table after every step (spiceai/spiceai#17498).
+
+matrix:
+  from: [2.4.x]
+from: '${matrix.from}'
+
+sources:
+  pg: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-fts-rollback
+  runtime: { params: { cayenne_vnext: enabled } }
+  datasets:
+    # Two full-text columns, which Cayenne's native index does not cover.
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.pg.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, index_store: file, row_id: [id] }
+        - name: title
+          full_text_search: { enabled: true, index_store: file, row_id: [id] }
+
+steps:
+  - source-exec:
+      pg: |
+        CREATE TABLE docs (id bigint PRIMARY KEY, title text, body text);
+        INSERT INTO docs SELECT g, 'title ' || g, CASE WHEN g % 2 = 0 THEN 'apple ' || g ELSE 'pear ' || g END FROM generate_series(1, 20) g;
+  - start: {}
+  - query: &search SELECT id FROM text_search(docs, 'apple', body, 10000) ORDER BY id
+    expect: { oracle: pg }
+    oracle-sql: &matches SELECT id FROM docs WHERE body LIKE '%apple%' ORDER BY id
+
+  - stop: {}
+  - upgrade: {}
+  - source-exec: { pg: "INSERT INTO docs SELECT g, 'title ' || g, 'apple ' || g FROM generate_series(21, 30) g; DELETE FROM docs WHERE id IN (2, 4); UPDATE docs SET body = 'apple 1' WHERE id = 1" }
+  - refresh: docs
+  - query: *search
+    expect: { oracle: pg }
+    oracle-sql: *matches
+
+  # Nothing refreshes before the search, so an index reopened from disk would show.
+  - stop: {}
+  - downgrade: {}
+  - query: SELECT (SELECT count(*) FROM text_search(docs, 'apple', body, 10000)) - (SELECT count(*) FROM docs WHERE body LIKE '%apple%') AS missed
+    expect: { rows: [['0']] }
+  - source-exec: { pg: "INSERT INTO docs SELECT g, 'title ' || g, 'apple ' || g FROM generate_series(31, 35) g; DELETE FROM docs WHERE id = 6" }
+  - refresh: docs
+  - query: *search
+    expect: { oracle: pg }
+    oracle-sql: *matches
+
+  - stop: {}
+  - upgrade: {}
+  - refresh: docs
+  - query: *search
+    expect: { oracle: pg }
+    oracle-sql: *matches
