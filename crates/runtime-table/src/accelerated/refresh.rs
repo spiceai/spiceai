@@ -947,6 +947,13 @@ pub enum AccelerationRefreshMode {
     Snapshot(Receiver<Option<RefreshOverrides>>),
 }
 
+/// Whether [`Refresher::rebuild_indexes_from_accelerator`] succeeded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexRebuild {
+    Due,
+    Done,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SearchedOn {
     ThisInstance,
@@ -955,8 +962,7 @@ enum SearchedOn {
 }
 
 pub struct Refresher {
-    /// Set once [`Self::rebuild_indexes_from_accelerator`] succeeded.
-    indexes_rebuilt: bool,
+    index_rebuild: IndexRebuild,
     searched_on: SearchedOn,
     /// The last replay of a replica's indexes failed, so they trail the table.
     indexes_behind: AtomicBool,
@@ -1111,7 +1117,7 @@ impl Refresher {
             initial_status: None,
             append_cursor_store: None,
             source_schema_evolution: None,
-            indexes_rebuilt: false,
+            index_rebuild: IndexRebuild::Due,
             searched_on: SearchedOn::ThisInstance,
             indexes_behind: AtomicBool::new(false),
         }
@@ -1391,11 +1397,11 @@ impl Refresher {
     /// row ids and match counts of rows another principal cached. Cached rows never reach these
     /// indexes through the caching write path either.
     pub(crate) async fn rebuild_indexes_from_accelerator(&mut self) -> super::Result<()> {
-        if self.indexes_rebuilt {
+        if self.index_rebuild == IndexRebuild::Done {
             return Ok(());
         }
         self.replay_into_empty_indexes().await?;
-        self.indexes_rebuilt = true;
+        self.index_rebuild = IndexRebuild::Done;
         Ok(())
     }
 
