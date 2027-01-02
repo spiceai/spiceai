@@ -25,7 +25,7 @@ use app::App;
 use tokio::sync::RwLock;
 
 use arrow::datatypes::SchemaRef;
-use datafusion::{common::TableReference, datasource::DefaultTableSource};
+use datafusion::{catalog::TableProvider, common::TableReference, datasource::DefaultTableSource};
 use datafusion_expr::TableScan;
 use runtime_cluster::ExecutorRegistry;
 use runtime_datafusion::analyzer_rule::{PartitionProviders, TablePartitionProvider};
@@ -79,11 +79,13 @@ impl AcceleratedPartitionProvider {
 /// how to unwrap every such decorator.
 fn executor_held_table(scan: &TableScan) -> Option<&AcceleratedTable> {
     let default = scan.source.downcast_ref::<DefaultTableSource>()?;
-    spice_table::find_layer::<AcceleratedTable>(
-        default.table_provider.as_ref(),
-        spice_table::LayerWalk::Read,
-    )
-    .filter(|table| !table.is_node_local())
+    executor_held(default.table_provider.as_ref())
+}
+
+/// [`executor_held_table`] of a registered provider.
+pub(super) fn executor_held(table_provider: &dyn TableProvider) -> Option<&AcceleratedTable> {
+    spice_table::find_layer::<AcceleratedTable>(table_provider, spice_table::LayerWalk::Read)
+        .filter(|table| !table.is_node_local())
 }
 
 impl TablePartitionProvider for AcceleratedPartitionProvider {
