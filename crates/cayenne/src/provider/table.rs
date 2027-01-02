@@ -185,6 +185,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 use tokio::task;
 use vortex_datafusion::FileUpload;
+use vortex_datafusion::StoreFooters;
 
 use super::sorted_runs::SortedScanOrdering;
 use vortex_datafusion::VortexFormat;
@@ -18093,32 +18094,59 @@ impl CayenneTableProvider {
     /// post-move listing meta is known (`Some`), re-inserts the same footer
     /// under the moved location with exactly the meta the delta-applied
     /// listing will present (`is_valid_for` compares size and mtime exactly).
-    /// Best-effort in every direction: a missing source entry, or a `None`
-    /// meta, degrades to the cold footer read the scan always paid.
+    /// Best-effort in every direction: a missing source entry, a `None` meta, or
+    /// another store's footer at the source path ([`StoreFooters::relocate`])
+    /// degrades to the cold footer read the scan always paid.
     pub(super) fn rekey_moved_footer_cache_entries(
         &self,
         moves: Vec<(object_store::path::Path, Option<ObjectMeta>)>,
     ) {
-        use datafusion_execution::cache::cache_manager::CachedFileMetadataEntry;
-
-        let cache = self
-            .context
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache();
+        let footers = self.data_file_footers();
         for (source, dst_meta) in moves {
-            let Some(entry) = cache.remove(&source) else {
-                continue;
-            };
-            let Some(dst_meta) = dst_meta else {
-                continue;
-            };
-            let dst = dst_meta.location.clone();
-            cache.put(
-                &dst,
-                CachedFileMetadataEntry::new(dst_meta, entry.file_metadata),
-            );
+            if let Some(footers) = &footers {
+                footers.relocate(&source, dst_meta);
+            } else {
+                self.context
+                    .runtime_env()
+                    .cache_manager
+                    .get_file_metadata_cache()
+                    .remove(&source);
+            }
         }
+    }
+
+    /// The cached footers of this table's data files outside the cold tier, in the
+    /// store its scans read them through; `None` when that store does not resolve.
+    fn data_file_footers(&self) -> Option<StoreFooters> {
+        let url = ListingTableUrl::parse(Self::snapshot_dir_url(
+            self.data_root(),
+            self.table_id(),
+            &self.get_current_snapshot_id(),
+        ))
+        .ok()?;
+        let store = self.context.runtime_env().object_store(&url).ok()?;
+        Some(self.footers_in(store))
+    }
+
+    /// The cached footers of this table's cold files, one of which is at `file`.
+    /// The table's own cold store is used when it has one: the runtime holds one
+    /// store for each bucket, which another table may have replaced.
+    fn cold_file_footers(&self, file: &ListingTableUrl) -> Option<StoreFooters> {
+        let store = match &self.cold_object_store_config {
+            Some(config) => Arc::clone(&config.store),
+            None => self.context.runtime_env().object_store(file).ok()?,
+        };
+        Some(self.footers_in(store))
+    }
+
+    fn footers_in(&self, store: Arc<dyn ObjectStore>) -> StoreFooters {
+        StoreFooters::new(
+            self.context
+                .runtime_env()
+                .cache_manager
+                .get_file_metadata_cache(),
+            store,
+        )
     }
 
     pub(super) fn record_current_snapshot_files_added(&self, file_count: usize) {
@@ -71142,7 +71170,7 @@ impl CayenneTableProvider {
     /// dictionary ([`json_shred::stores_dictionary`]), read from the dictionary
     /// columns its writer recorded with it ([`RecordedFileStatistics`]), else from
     /// those a scan read from its footer ([`Self::file_dictionary_columns`]), else
-    /// from its cached Vortex footer. `false` without a view, when the view has no
+    /// from the Vortex footer its own store cached. `false` without a view, when the view has no
     /// data file, and when some file has none of them: such an unknown is not
     /// remembered, so a later call answers once a scan has recorded the file's
     /// columns or cached its footer.
@@ -71164,12 +71192,8 @@ impl CayenneTableProvider {
                 return stores;
             }
         }
-        let cache = self
-            .context
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache();
-        let stores_dictionary = |meta: &ObjectMeta,
+        let stores_dictionary = |footers: Option<&StoreFooters>,
+                                 meta: &ObjectMeta,
                                  recorded: Option<&RecordedFileStatistics>|
          -> Option<bool> {
             if let Some(columns) =
@@ -71186,16 +71210,8 @@ impl CayenneTableProvider {
             {
                 return Some(stores);
             }
-            let entry = cache.get(&meta.location)?;
-            if !entry.is_valid_for(meta) {
-                return None;
-            }
-            let footer = entry
-                .file_metadata
-                .as_any()
-                .downcast_ref::<vortex_datafusion::CachedVortexMetadata>()?
-                .footer();
-            Some(json_shred::stores_dictionary(footer, column))
+            let footer = footers?.get(meta)?;
+            Some(json_shred::stores_dictionary(footer.footer(), column))
         };
         let raw = &view.raw;
         let mut files = 0usize;
@@ -71204,10 +71220,12 @@ impl CayenneTableProvider {
                 .values()
                 .flat_map(|captured| captured.files.iter()),
         );
+        let footers = self.data_file_footers();
         let mut every = true;
         for file in warm {
             files += 1;
             match stores_dictionary(
+                footers.as_ref(),
                 &file.object_meta,
                 file.extensions.get::<RecordedFileStatistics>(),
             ) {
@@ -71220,16 +71238,20 @@ impl CayenneTableProvider {
             }
         }
         if every && let Some(cold) = &raw.cold_files {
+            let mut footers = None;
             for file in cold.iter().filter(|file| file.file_size_bytes > 0) {
                 files += 1;
                 let Ok(url) = ListingTableUrl::parse(&file.file_url) else {
                     return false;
                 };
+                if footers.is_none() {
+                    footers = self.cold_file_footers(&url);
+                }
                 let meta = vortex_datafusion::synthetic_object_meta(
                     url.prefix().clone(),
                     u64::try_from(file.file_size_bytes).unwrap_or(0),
                 );
-                match stores_dictionary(&meta, None) {
+                match stores_dictionary(footers.as_ref(), &meta, None) {
                     Some(true) => {}
                     Some(false) => {
                         every = false;
@@ -123876,6 +123898,7 @@ mod tests {
     mod deleted_key_conflicts;
     mod failed_bake;
     mod final_key_append_compaction;
+    mod footer_store;
     mod full_rewrite_statistics;
     mod grouped_inline_checkpoint;
     mod grouped_write_publish;

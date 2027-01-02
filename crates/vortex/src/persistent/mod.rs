@@ -9,6 +9,7 @@ mod conjunct_evaluator;
 mod decimal_round_trip;
 mod write_observer;
 pub use cache::CachedVortexMetadata;
+pub use cache::StoreFooters;
 pub use cache::synthetic_object_meta;
 pub use conjunct_evaluator::{CachedTerm, KnownRows, RecordRows};
 mod deferred_projection;

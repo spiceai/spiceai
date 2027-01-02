@@ -260,28 +260,60 @@ pub(super) fn can_cache_footer_after_open(footer: &Footer, file_size: u64) -> bo
 ///
 /// [`FileFormat::infer_schema`]: datafusion_datasource::file_format::FileFormat::infer_schema
 #[derive(Clone)]
-pub(crate) struct StoreFooters {
+pub struct StoreFooters {
     cache: Arc<FileMetadataCache>,
     store: Arc<dyn ObjectStore>,
 }
 
 impl StoreFooters {
-    pub(crate) fn new(cache: Arc<FileMetadataCache>, store: Arc<dyn ObjectStore>) -> Self {
+    /// The footers of `store`'s files in `cache`.
+    #[must_use]
+    pub fn new(cache: Arc<FileMetadataCache>, store: Arc<dyn ObjectStore>) -> Self {
         Self { cache, store }
     }
 
     /// The cached footer of the file `meta` describes.
-    pub(crate) fn get(&self, meta: &ObjectMeta) -> Option<CachedVortexMetadata> {
+    #[must_use]
+    pub fn get(&self, meta: &ObjectMeta) -> Option<CachedVortexMetadata> {
         let entry = self.cache.get(&meta.location)?;
         if !entry.is_valid_for(meta) {
             return None;
         }
+        self.own_footer(&entry).cloned()
+    }
+
+    /// The footer `entry` holds, when it describes a file of this store.
+    fn own_footer<'a>(
+        &self,
+        entry: &'a CachedFileMetadataEntry,
+    ) -> Option<&'a CachedVortexMetadata> {
         let cached = entry
             .file_metadata
             .as_any()
             .downcast_ref::<CachedVortexMetadata>()?;
         let store = cached.store.as_ref()?;
-        std::ptr::addr_eq(store.as_ptr(), Arc::as_ptr(&self.store)).then(|| cached.clone())
+        std::ptr::addr_eq(store.as_ptr(), Arc::as_ptr(&self.store)).then_some(cached)
+    }
+
+    /// Carries the cached footer of a file this store moved from `from` to its new location,
+    /// which `to` describes as later reads will. The entry at `from` is dropped in any case: with
+    /// no `to`, or when it is another store's footer and so not the moved file's, the next read
+    /// of the file reads its footer.
+    pub fn relocate(&self, from: &Path, to: Option<ObjectMeta>) {
+        let Some(entry) = self.cache.remove(from) else {
+            return;
+        };
+        let Some(to) = to else {
+            return;
+        };
+        if self.own_footer(&entry).is_none() {
+            return;
+        }
+        let location = to.location.clone();
+        self.cache.put(
+            &location,
+            CachedFileMetadataEntry::new(to, entry.file_metadata),
+        );
     }
 
     /// Caches the footer of a file in this store. The accounted size it logs is what fills the
