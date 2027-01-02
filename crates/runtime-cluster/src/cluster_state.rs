@@ -286,6 +286,9 @@ pub struct ClusterStateStore {
     store: Arc<dyn ObjectStore>,
     /// Full path of the cluster document, e.g. `prefix/cluster.json`.
     path: Path,
+    /// The newest version read or written here. Reads and writes overlap and
+    /// can end in another order than the versions they carry, so each replaces
+    /// only the version it knows to be older than its own.
     cache: RwLock<Option<CachedState>>,
     conflict_retry: ConflictRetry,
 }
@@ -343,8 +346,7 @@ impl ClusterStateStore {
         .await
         {
             Ok(result) => {
-                let version = UpdateVersion::from(result);
-                self.update_cache(state, version);
+                self.cache_written(state, UpdateVersion::from(result), None);
                 Ok(())
             }
             Err(err) if err.is_conflict() => Ok(()),
@@ -483,7 +485,7 @@ impl ClusterStateStore {
         state: ClusterState,
         version: UpdateVersion,
     ) -> Result<Attempt<MutateOk>> {
-        let expected = Expected::at_version(version).context(UnversionedSnafu {
+        let expected = Expected::at_version(version.clone()).context(UnversionedSnafu {
             path: self.path.to_string(),
         })?;
         let payload = serde_json::to_vec(&state).context(SerdeSnafu {
@@ -491,7 +493,7 @@ impl ClusterStateStore {
         })?;
         match conditional_put(self.store.as_ref(), &self.path, payload.into(), &expected).await {
             Ok(result) => {
-                self.update_cache(state, UpdateVersion::from(result));
+                self.cache_written(state, UpdateVersion::from(result), Some(&version));
                 Ok(Attempt::Done(MutateOk::Committed))
             }
             Err(err) if err.is_conflict() => Ok(Attempt::Conflict),
@@ -499,14 +501,35 @@ impl ClusterStateStore {
         }
     }
 
+    /// Reads the document and caches it.
+    ///
+    /// When another version is cached during the read, either of the two can be
+    /// the newer one, so the document is read again. When that happens a second
+    /// time, the version cached last comes from a read or write that began after
+    /// this call, and is returned.
     async fn fetch_and_cache(&self) -> Result<(Arc<ClusterState>, UpdateVersion)> {
-        let (state, version) = self.fetch().await?;
-        let state = Arc::new(state);
-        *self.cache.write() = Some(CachedState {
-            value: Arc::clone(&state),
-            version: version.clone(),
-        });
-        Ok((state, version))
+        let mut overtaken = false;
+        loop {
+            let before = self.read_cached();
+            let (state, version) = self.fetch().await?;
+            let mut cache = self.cache.write();
+            if let Some(cached) = cache.as_ref() {
+                let changed = before.is_none_or(|before| !Arc::ptr_eq(&before, &cached.value));
+                if same_version(&cached.version, &version) || (changed && overtaken) {
+                    return Ok((Arc::clone(&cached.value), cached.version.clone()));
+                }
+                if changed {
+                    overtaken = true;
+                    continue;
+                }
+            }
+            let state = Arc::new(state);
+            *cache = Some(CachedState {
+                value: Arc::clone(&state),
+                version: version.clone(),
+            });
+            return Ok((state, version));
+        }
     }
 
     fn cached_pair(&self) -> Option<(Arc<ClusterState>, UpdateVersion)> {
@@ -516,11 +539,23 @@ impl ClusterStateStore {
             .map(|c| (Arc::clone(&c.value), c.version.clone()))
     }
 
-    fn update_cache(&self, value: ClusterState, version: UpdateVersion) {
-        *self.cache.write() = Some(CachedState {
-            value: Arc::new(value),
-            version,
-        });
+    /// Caches `value`, written here as `version` in place of `replaced`, unless
+    /// a later version is cached already.
+    fn cache_written(
+        &self,
+        value: ClusterState,
+        version: UpdateVersion,
+        replaced: Option<&UpdateVersion>,
+    ) {
+        let mut cache = self.cache.write();
+        if cache.as_ref().is_none_or(|cached| {
+            replaced.is_some_and(|replaced| same_version(&cached.version, replaced))
+        }) {
+            *cache = Some(CachedState {
+                value: Arc::new(value),
+                version,
+            });
+        }
     }
 
     async fn fetch(&self) -> Result<(ClusterState, UpdateVersion)> {
@@ -562,6 +597,17 @@ impl ClusterStateStore {
     }
 }
 
+/// Whether `a` and `b` name one version of the document. A store can report the
+/// `ETag` and a version on reads but only one of them on writes, so they are
+/// compared by what both report.
+fn same_version(a: &UpdateVersion, b: &UpdateVersion) -> bool {
+    let e_tags = a.e_tag.as_ref().zip(b.e_tag.as_ref());
+    let versions = a.version.as_ref().zip(b.version.as_ref());
+    (e_tags.is_some() || versions.is_some())
+        && e_tags.is_none_or(|(a, b)| a == b)
+        && versions.is_none_or(|(a, b)| a == b)
+}
+
 /// Returns the current time as milliseconds since the Unix epoch.
 ///
 /// # Errors
@@ -577,6 +623,7 @@ pub fn now_ms() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::held_answer::{HeldAnswer, Operation};
     use crate::metadata::TablePartitionMetadata;
     use object_store::memory::InMemory;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -722,6 +769,150 @@ mod tests {
             .await
             .expect("a mutate");
         assert_eq!(result, MutateOk::AlreadySatisfied);
+    }
+
+    /// The answer of a write can arrive after a later version was cached.
+    #[tokio::test]
+    async fn a_late_write_answer_does_not_replace_a_later_version() {
+        let objects = Arc::new(HeldAnswer::default());
+        let s = Arc::new(ClusterStateStore::new(
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            "",
+        ));
+        s.bootstrap().await.expect("bootstrap");
+
+        objects.hold_next(Operation::Write);
+        let writer = Arc::clone(&s);
+        let first = tokio::spawn(async move {
+            writer
+                .mutate(|cs| {
+                    cs.schedulers
+                        .insert("a".to_string(), entry("a", Uuid::new_v4()));
+                    MutationOutcome::Apply
+                })
+                .await
+        });
+        objects.held().await;
+        s.mutate(|cs| {
+            cs.schedulers
+                .insert("b".to_string(), entry("b", Uuid::new_v4()));
+            MutationOutcome::Apply
+        })
+        .await
+        .expect("write a later version");
+
+        objects.release();
+        first.await.expect("join").expect("the first write ends");
+        let cached = s.read_cached().expect("cached");
+        assert!(cached.schedulers.contains_key("a"));
+        assert!(cached.schedulers.contains_key("b"));
+    }
+
+    /// A store can report more about a version when it is read than when it is
+    /// written; the version is still the one a write replaces.
+    #[tokio::test]
+    async fn a_write_replaces_its_version_read_again_with_more_detail() {
+        let objects = Arc::new(HeldAnswer::default());
+        let s = Arc::new(ClusterStateStore::new(
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            "",
+        ));
+        s.bootstrap().await.expect("bootstrap");
+
+        objects.hold_next(Operation::Write);
+        let writer = Arc::clone(&s);
+        let write = tokio::spawn(async move {
+            writer
+                .mutate(|cs| {
+                    cs.schedulers
+                        .insert("a".to_string(), entry("a", Uuid::new_v4()));
+                    MutationOutcome::Apply
+                })
+                .await
+        });
+        objects.held().await;
+        if let Some(cached) = s.cache.write().as_mut() {
+            assert!(cached.version.e_tag.is_some() && cached.version.version.is_none());
+            cached.version.version = Some("1".to_string());
+        }
+
+        objects.release();
+        write.await.expect("join").expect("the write ends");
+        let cached = s.read_cached().expect("cached");
+        assert!(cached.schedulers.contains_key("a"));
+    }
+
+    #[test]
+    fn versions_are_compared_by_what_both_report() {
+        let version = |e_tag: Option<&str>, version: Option<&str>| UpdateVersion {
+            e_tag: e_tag.map(str::to_string),
+            version: version.map(str::to_string),
+        };
+        let both = version(Some("a"), Some("1"));
+        assert!(same_version(&both, &both));
+        assert!(same_version(&both, &version(Some("a"), None)));
+        assert!(same_version(&both, &version(None, Some("1"))));
+        assert!(!same_version(&both, &version(Some("a"), Some("2"))));
+        assert!(!same_version(&both, &version(Some("b"), Some("1"))));
+        assert!(!same_version(&both, &version(Some("b"), None)));
+        assert!(!same_version(
+            &version(Some("a"), None),
+            &version(None, Some("1"))
+        ));
+        assert!(!same_version(
+            &version(Some("a"), None),
+            &version(None, None)
+        ));
+        assert!(!same_version(&version(None, None), &version(None, None)));
+    }
+
+    /// A read during which another version is cached twice ends with the one
+    /// cached last, and a write that starts from it is cached as well.
+    #[tokio::test]
+    async fn an_overtaken_read_ends_with_the_cached_version() {
+        let objects = Arc::new(HeldAnswer::default());
+        let s = Arc::new(ClusterStateStore::new(
+            Arc::clone(&objects) as Arc<dyn ObjectStore>,
+            "",
+        ));
+        s.bootstrap().await.expect("bootstrap");
+
+        objects.hold_next(Operation::Read);
+        let writer = Arc::clone(&s);
+        let write = tokio::spawn(async move {
+            writer
+                .mutate(|cs| {
+                    if !cs.schedulers.contains_key("2") {
+                        return MutationOutcome::NoChange;
+                    }
+                    cs.schedulers
+                        .insert("3".to_string(), entry("3", Uuid::new_v4()));
+                    MutationOutcome::Apply
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for id in ["1", "2"] {
+                objects.held().await;
+                s.mutate(|cs| {
+                    cs.schedulers
+                        .insert(id.to_string(), entry(id, Uuid::new_v4()));
+                    MutationOutcome::Apply
+                })
+                .await
+                .expect("write another version");
+                objects.hold_next(Operation::Read);
+                objects.release();
+            }
+            write.await.expect("join").expect("mutate");
+        })
+        .await
+        .expect("no third read");
+
+        let cached = s.read_cached().expect("cached");
+        let mut ids: Vec<&str> = cached.schedulers.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["1", "2", "3"]);
     }
 
     #[tokio::test]

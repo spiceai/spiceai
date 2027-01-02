@@ -177,6 +177,11 @@ pub struct LoadedPartitions {
     pub partitions: HashSet<PartitionKey>,
 }
 
+/// How often a query is routed when what its table's executors have loaded
+/// changes each time before its complete set is recorded. Routing takes far less
+/// time than passes between two load reports, so a query rarely needs a second.
+const MAX_ROUTINGS: usize = 10;
+
 /// What a scheduler knows of the data executors hold for one accelerated table.
 #[derive(Debug, Default)]
 struct TableCoverage {
@@ -186,7 +191,7 @@ struct TableCoverage {
     /// loaded on a ready executor, and those reported loaded since. Empty when
     /// the table had none at that query.
     last_complete: Option<HashSet<PartitionKey>>,
-    /// How often `loaded` changed.
+    /// How often `loaded` or `last_complete` changed.
     changes: u64,
 }
 
@@ -1457,12 +1462,15 @@ impl ExecutorRegistry {
     ) {
         let mut coverage = self.coverage.write();
         let coverage = coverage.entry(normalized_table_name(table)).or_default();
+        let mut changed = coverage.loaded != loaded;
         if let Some(complete) = &mut coverage.last_complete
             && !complete.is_empty()
         {
+            let before = complete.len();
             complete.extend(loaded.values().flat_map(|l| l.partitions.iter().cloned()));
+            changed |= complete.len() != before;
         }
-        if coverage.loaded != loaded {
+        if changed {
             coverage.loaded = loaded;
             coverage.changes += 1;
         }
@@ -1470,9 +1478,10 @@ impl ExecutorRegistry {
 
     /// Records `complete`, the partitions of `table` a query found loaded, as
     /// its last complete set. Returns `false`, recording nothing, when what is
-    /// loaded changed after the query read it, at `changes`: the set may lack a
-    /// partition reported meanwhile, whose rows later queries would leave out.
-    /// An empty set lets them leave out nothing, so it is always recorded.
+    /// loaded or the last complete set changed after the query read it, at
+    /// `changes`: the set may lack a partition added meanwhile, whose rows later
+    /// queries would leave out. An empty set lets them leave out nothing, so it
+    /// is always recorded.
     fn record_complete(
         &self,
         table: &TableReference,
@@ -1484,7 +1493,10 @@ impl ExecutorRegistry {
         if coverage.changes != changes && !complete.is_empty() {
             return false;
         }
-        coverage.last_complete = Some(complete);
+        if coverage.last_complete.as_ref() != Some(&complete) {
+            coverage.last_complete = Some(complete);
+            coverage.changes += 1;
+        }
         true
     }
 
@@ -1661,8 +1673,20 @@ impl ExecutorRegistry {
         discovered: bool,
         shared: bool,
     ) -> DataFusionResult<PartitionProviders> {
-        loop {
-            let (routed, changes) = self.route_partitions(table, schema, discovered, shared)?;
+        self.route_until_recorded(table, || {
+            self.route_partitions(table, schema, discovered, shared)
+        })
+    }
+
+    /// Routes a query until the complete set it found could be recorded, at most
+    /// [`MAX_ROUTINGS`] times.
+    fn route_until_recorded(
+        &self,
+        table: &TableReference,
+        mut route: impl FnMut() -> DataFusionResult<(Routed, u64)>,
+    ) -> DataFusionResult<PartitionProviders> {
+        for _ in 0..MAX_ROUTINGS {
+            let (routed, changes) = route()?;
             let recorded = routed
                 .complete
                 .is_none_or(|complete| self.record_complete(table, changes, complete));
@@ -1670,11 +1694,12 @@ impl ExecutorRegistry {
                 return Ok(routed.providers);
             }
         }
+        Err(executors_changing(table))
     }
 
     /// Resolves as [`Self::resolve_accelerated_partitions`] without recording
-    /// the complete set it found. Returns also how often what is loaded had
-    /// changed when it read it.
+    /// the complete set it found. Returns also [`TableCoverage::changes`] when it
+    /// read what is loaded.
     fn route_partitions(
         &self,
         table: &TableReference,
@@ -1973,8 +1998,9 @@ async fn send_ack(
     }
 }
 
-/// The error for a query planned while an executor connects or disconnects. Planning cannot
-/// wait for the registry's locks, and a partial executor list would drop rows.
+/// The error for a query planned while an executor connects or disconnects, or while what
+/// executors have loaded keeps changing. Planning cannot wait for the registry's locks, and a
+/// partial executor list would drop rows.
 fn executors_changing(table: &TableReference) -> DataFusionError {
     partitions_unavailable(format!(
         "Cannot query {table}: the scheduler's executors are changing; retry the query"
@@ -2457,6 +2483,7 @@ mod tests {
     use object_store::{ObjectStore, ObjectStoreExt};
 
     use crate::cluster_state::ClusterStateStore;
+    use crate::held_answer::{HeldAnswer, Operation};
 
     use super::*;
 
@@ -4423,6 +4450,142 @@ mod tests {
                 .to_string()
                 .contains("no ready executor serves 1 of its 2 partitions"),
             "unexpected error: {error}"
+        );
+    }
+
+    /// A query that routed while discovery did not list a partition cannot
+    /// record its set once that partition is part of the last complete set again,
+    /// whether the same load report or another query put it back.
+    #[tokio::test]
+    async fn a_partition_put_back_while_a_query_routes_is_not_skipped() {
+        for reported_again in [true, false] {
+            let registry = make_registry().await;
+            ready_executor(&registry, "executor-1", "").await;
+            ready_executor(&registry, "executor-2", "").await;
+            let table = seed_assigned(&registry, &["executor-1", "executor-2"]).await;
+            let first = ("executor-1".to_string(), loaded("", &[0]));
+            let both = HashMap::from([first.clone(), ("executor-2".to_string(), loaded("", &[1]))]);
+            registry.set_loaded_partitions(&table, both.clone());
+            let resolve =
+                || registry.resolve_accelerated_partitions(&table, &id_schema(), true, false);
+
+            let store = registry.accelerations_partition_store();
+            let expressions = ["bucket(2, id)".to_string()];
+            store
+                .apply_discovery(&table, &expressions, &[], &[bucket(1)])
+                .await
+                .expect("discover that a partition is gone");
+            resolve().expect("the partition left is loaded");
+            let (routed, changes) = registry
+                .route_partitions(&table, &id_schema(), true, false)
+                .expect("the partition left is loaded");
+            let complete = routed.complete.expect("every listed partition is loaded");
+
+            store
+                .apply_discovery(&table, &expressions, &[bucket(1)], &[])
+                .await
+                .expect("discover the partition again");
+            store
+                .assign_partition(&table, &bucket(1), "executor-2")
+                .await
+                .expect("assign partition");
+            if reported_again {
+                registry.set_loaded_partitions(&table, both);
+            } else {
+                resolve().expect("both partitions are loaded");
+            }
+            assert!(
+                !registry.record_complete(&table, changes, complete),
+                "reported again: {reported_again}"
+            );
+
+            registry.set_loaded_partitions(&table, HashMap::from([first]));
+            let error = resolve().expect_err("no executor serves partition 1");
+            assert!(
+                error.to_string().contains("no ready executor serves"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    /// A query whose complete set can never be recorded, because what is loaded
+    /// changes each time it is routed, fails with an error a retry can overcome.
+    #[tokio::test]
+    async fn a_query_is_not_routed_without_end() {
+        let registry = make_registry().await;
+        ready_executor(&registry, "executor-1", "").await;
+        ready_executor(&registry, "executor-2", "").await;
+        let table = seed_assigned(&registry, &["executor-1"]).await;
+        let first = ("executor-1".to_string(), loaded("", &[0]));
+        let second = ("executor-2".to_string(), loaded("", &[0]));
+        registry.set_loaded_partitions(&table, HashMap::from([first.clone()]));
+
+        let mut routings = 0;
+        let error = registry
+            .route_until_recorded(&table, || {
+                let routed = registry.route_partitions(&table, &id_schema(), true, false);
+                routings += 1;
+                let mut reported = HashMap::from([first.clone()]);
+                if routings % 2 == 1 {
+                    reported.extend([second.clone()]);
+                }
+                registry.set_loaded_partitions(&table, reported);
+                routed
+            })
+            .expect_err("what is loaded changes each time");
+        assert_eq!(routings, MAX_ROUTINGS);
+        assert!(
+            error
+                .to_string()
+                .contains("executors are changing; retry the query"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A read of the shared state that began before a partition was added and
+    /// ends after it does not take the partition out of later queries.
+    #[tokio::test]
+    async fn a_read_from_before_a_new_partition_does_not_hide_it() {
+        let objects = Arc::new(HeldAnswer::default());
+        let registry = registry_over(&(Arc::clone(&objects) as Arc<dyn ObjectStore>)).await;
+        ready_executor(&registry, "executor-1", "").await;
+        ready_executor(&registry, "executor-2", "").await;
+        let table = seed_assigned(&registry, &["executor-1"]).await;
+        let first = ("executor-1".to_string(), loaded("", &[0]));
+        registry.set_loaded_partitions(&table, HashMap::from([first.clone()]));
+        let store = registry.accelerations_partition_store();
+
+        objects.hold_next(Operation::Read);
+        let reader = Arc::clone(&store);
+        let read = tokio::spawn(async move { reader.refresh().await });
+        objects.held().await;
+
+        store
+            .apply_discovery(&table, &["bucket(2, id)".to_string()], &[bucket(1)], &[])
+            .await
+            .expect("discover a partition");
+        store
+            .assign_partition(&table, &bucket(1), "executor-2")
+            .await
+            .expect("assign partition");
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([first, ("executor-2".to_string(), loaded("", &[1]))]),
+        );
+        let partitions = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect("both partitions are loaded");
+        assert_eq!(partitions.len(), 2);
+
+        objects.release();
+        read.await.expect("join").expect("the earlier read ends");
+        let partitions = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect("both partitions are still loaded");
+        assert_eq!(
+            partitions.len(),
+            2,
+            "partitions read after the earlier read"
         );
     }
 

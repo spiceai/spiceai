@@ -16,10 +16,9 @@ limitations under the License.
 
 //! Service layer: stateful partition reconciliation.
 //!
-//! Computes a [`PartitionDiff`] by querying the source via the
-//! [`PartitionOperations`] trait and diffing against the [`PartitionStore`],
-//! then applies it: assigns unassigned partitions to connected executors and
-//! notifies executors of load/unload events.
+//! Queries the source via the [`PartitionOperations`] trait and records in the
+//! [`PartitionStore`] what it found, then assigns unassigned partitions to
+//! connected executors and notifies executors of load/unload events.
 //!
 //! Public entry points:
 //! - [`PartitionService::seed_table`] – write the diff to the store only.
@@ -137,21 +136,6 @@ enum AssignmentLimit {
     /// Cap total assignments at `max_assignments_per_cycle` from
     /// [`AssignmentConfig`].
     PerCycleCap,
-}
-
-/// Difference between source partitions and what is tracked in the store.
-#[derive(Debug, Default, Clone)]
-struct PartitionDiff {
-    /// Partitions present in the source but not yet tracked in the store.
-    new: Vec<PartitionValue>,
-    /// Partitions tracked in the store but no longer present in the source.
-    removed: Vec<PartitionValue>,
-}
-
-impl PartitionDiff {
-    fn is_empty(&self) -> bool {
-        self.new.is_empty() && self.removed.is_empty()
-    }
 }
 
 struct CycleState {
@@ -410,7 +394,7 @@ impl PartitionService {
         let mut reconciled_tables: Vec<TableReference> = Vec::new();
         for (table, partition_by) in tables {
             match self.record_diff(&table, &partition_by, ops, &config).await {
-                Ok(_) => reconciled_tables.push(table),
+                Ok(()) => reconciled_tables.push(table),
                 Err(e) if e.is_dataset_not_loaded() => {
                     tracing::debug!(table = %table, error = %e, "Per-table diff skipped");
                 }
@@ -452,23 +436,30 @@ impl PartitionService {
         result.map(|()| ReconcileOutcome::Assigned)
     }
 
-    /// Step 1: query the source via `ops`, diff against the store, and apply the diff.
+    /// Step 1: query the source via `ops` and record in the store what it found.
     ///
-    /// - Queries the source for current partition values.
-    /// - Diffs against store metadata (new = in source but not store; removed = in store but not source).
-    /// - When metadata is absent, treats all source partitions as new.
-    /// - Writes the table's entry, the new partitions (unassigned) and the
-    ///   removal of stale ones in one OCC write, then emits unload
-    ///   notifications to executors that held the removed partitions.
-    ///
-    /// Returns the computed diff for logging/metrics in the caller.
+    /// Writes the table's entry, the new partitions (unassigned) and the removal
+    /// of stale ones in one OCC write, then emits unload notifications to
+    /// executors that held the removed partitions.
     async fn record_diff(
         &self,
         table: &TableReference,
         partition_by: &[PartitionedBy],
         ops: &dyn PartitionOperations,
         config: &AssignmentConfig,
-    ) -> Result<PartitionDiff> {
+    ) -> Result<()> {
+        // Only a partition listed before the source is read can count as removed:
+        // one that another discovery adds meanwhile may be newer than what this
+        // one finds.
+        let listed = self
+            .partition_store
+            .get_table_metadata(table)
+            .await
+            .map_err(|e| Error::DiscoveryFailed {
+                table: table.to_string(),
+                source: Box::new(e),
+            })?;
+
         // Query source partitions via the trait (with timeout).
         let discovery_start = std::time::Instant::now();
         let discovery_result = timeout(
@@ -499,52 +490,13 @@ impl PartitionService {
             }
         };
 
-        // Diff against store metadata.
-        let stored = self.partition_store.get_table_metadata(table).await;
-        let has_entry = matches!(stored, Ok(Some(_)));
-        let existing_partitions: Vec<crate::PartitionMetadata> = match stored {
-            Ok(Some(m)) => m.partitions,
-            Ok(None) => {
-                tracing::debug!(
-                    table = %table,
-                    count = source_partitions.len(),
-                    "No partition metadata found, treating all source partitions as new"
-                );
-                Vec::new()
-            }
-            Err(e) => {
-                return Err(Error::DiscoveryFailed {
-                    table: table.to_string(),
-                    source: Box::new(e),
-                });
-            }
-        };
-
-        let existing: HashSet<PartitionKey> = existing_partitions
-            .iter()
-            .map(|p| partition_key(&p.partition_value))
+        let found: HashSet<PartitionKey> = source_partitions.iter().map(partition_key).collect();
+        let removed: Vec<PartitionValue> = listed
+            .into_iter()
+            .flat_map(|m| m.partitions)
+            .map(|p| p.partition_value)
+            .filter(|value| !found.contains(&partition_key(value)))
             .collect();
-
-        let source_set: HashSet<PartitionKey> =
-            source_partitions.iter().map(partition_key).collect();
-
-        let new: Vec<PartitionValue> = source_partitions
-            .iter()
-            .filter(|p| !existing.contains(&partition_key(p)))
-            .cloned()
-            .collect();
-
-        let removed: Vec<PartitionValue> = existing_partitions
-            .iter()
-            .filter(|p| !source_set.contains(&partition_key(&p.partition_value)))
-            .map(|p| p.partition_value.clone())
-            .collect();
-
-        let diff = PartitionDiff { new, removed };
-
-        if has_entry && diff.is_empty() {
-            return Ok(diff);
-        }
 
         // One write publishes the discovered set: the entry (with
         // `updated_at > 0` even when the source has no partitions, which the
@@ -555,7 +507,7 @@ impl PartitionService {
             partition_by.iter().map(|p| p.expression.clone()).collect();
         let changes = self
             .partition_store
-            .apply_discovery(table, &partition_expressions, &diff.new, &diff.removed)
+            .apply_discovery(table, &partition_expressions, &source_partitions, &removed)
             .await
             .context(WriteMetadataSnafu {
                 table: table.to_string(),
@@ -596,7 +548,7 @@ impl PartitionService {
             }
         }
 
-        Ok(diff)
+        Ok(())
     }
 
     /// Refresh and emit the `scheduler_partitions_count` gauge for `table`
@@ -1413,6 +1365,7 @@ mod tests {
 
     use crate::PartitionMetadata;
     use crate::cluster_state::ClusterStateStore;
+    use crate::held_answer::{HeldAnswer, Operation};
 
     use super::*;
 
@@ -2168,6 +2121,184 @@ mod tests {
         {
             Ok(self.0.clone())
         }
+    }
+
+    /// `PartitionOperations` stub whose discovery returns `found`, after another
+    /// discovery changed the store by `added` and `removed`.
+    struct OvertakenSourceOps {
+        store: Arc<PartitionStore>,
+        found: Vec<PartitionValue>,
+        added: Vec<PartitionValue>,
+        removed: Vec<PartitionValue>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::context::PartitionExprResolver for OvertakenSourceOps {
+        async fn try_parse_expr(
+            &self,
+            _tbl: &TableReference,
+            expr: &str,
+        ) -> std::result::Result<::datafusion_expr::Expr, datafusion::error::DataFusionError>
+        {
+            Ok(::datafusion_expr::col(expr))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::context::PartitionDiscoverer for OvertakenSourceOps {
+        async fn table_partition_values(
+            &self,
+            table: &TableReference,
+            _partition_by: &[PartitionedBy],
+        ) -> std::result::Result<Vec<PartitionValue>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            self.store
+                .apply_discovery(table, &["date".to_string()], &self.added, &self.removed)
+                .await?;
+            Ok(self.found.clone())
+        }
+    }
+
+    /// Two discoveries of a table can overlap, on one scheduler or on two. The one
+    /// that ends last does not remove a partition added meanwhile, and adds again
+    /// one removed meanwhile that it found.
+    #[tokio::test]
+    async fn overlapping_discoveries_keep_the_partitions_either_found() {
+        let (first, second) = (pv("date", "2024-01-01"), pv("date", "2024-01-02"));
+        let both = vec![first.clone(), second.clone()];
+        let only_first = vec![first];
+        let only_second = vec![second];
+        let none = Vec::new();
+        let table = TableReference::parse_str("t");
+        let partition_by = [PartitionedBy {
+            name: "date".to_string(),
+            expression: "date".to_string(),
+        }];
+        for (listed, added, removed, found, expected) in [
+            (&only_first, &only_second, &none, &only_first, &both),
+            (&both, &none, &only_second, &both, &both),
+            (&both, &none, &only_second, &only_second, &only_second),
+        ] {
+            for on_one_scheduler in [true, false] {
+                let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let scheduler_store = || {
+                    Arc::new(PartitionStore::accelerations(Arc::new(
+                        ClusterStateStore::new(Arc::clone(&objects), ""),
+                    )))
+                };
+                let store = scheduler_store();
+                store.cluster_state().bootstrap().await.expect("bootstrap");
+                store
+                    .apply_discovery(&table, &["date".to_string()], listed, &[])
+                    .await
+                    .expect("list the first partitions");
+                let service = PartitionService::new(
+                    Arc::clone(&store),
+                    Arc::new(ExecutorRegistry::new(
+                        Arc::clone(&store),
+                        make_store().await,
+                    )),
+                    Arc::new(tokio::sync::RwLock::new(None)),
+                );
+
+                service
+                    .seed_table(
+                        &table,
+                        &partition_by,
+                        &OvertakenSourceOps {
+                            store: if on_one_scheduler {
+                                Arc::clone(&store)
+                            } else {
+                                scheduler_store()
+                            },
+                            found: found.clone(),
+                            added: added.clone(),
+                            removed: removed.clone(),
+                        },
+                    )
+                    .await
+                    .expect("seed_table");
+
+                let kept: Vec<PartitionValue> = store
+                    .get_table_metadata(&table)
+                    .await
+                    .expect("read")
+                    .expect("table metadata")
+                    .partitions
+                    .into_iter()
+                    .map(|p| p.partition_value)
+                    .collect();
+                assert_eq!(
+                    &kept, expected,
+                    "listed {listed:?}, found {found:?}, on one scheduler: {on_one_scheduler}"
+                );
+            }
+        }
+    }
+
+    /// A partition that is removed before a discovery asks the source, and comes
+    /// back while it does, stays, also when the scheduler still held the list from
+    /// before the removal.
+    #[tokio::test]
+    async fn a_discovery_keeps_a_partition_that_came_back() {
+        let (first, second) = (pv("date", "2024-01-01"), pv("date", "2024-01-02"));
+        let both = [first.clone(), second.clone()];
+        let table = TableReference::parse_str("t");
+        let expressions = ["date".to_string()];
+        let objects = Arc::new(HeldAnswer::default());
+        let scheduler_store = || {
+            Arc::new(PartitionStore::accelerations(Arc::new(
+                ClusterStateStore::new(Arc::clone(&objects) as Arc<dyn ObjectStore>, ""),
+            )))
+        };
+        let (store, other) = (scheduler_store(), scheduler_store());
+        other.cluster_state().bootstrap().await.expect("bootstrap");
+        other
+            .apply_discovery(&table, &expressions, &both, &[])
+            .await
+            .expect("list both");
+        let service = PartitionService::new(
+            Arc::clone(&store),
+            Arc::new(ExecutorRegistry::new(
+                Arc::clone(&store),
+                make_store().await,
+            )),
+            Arc::new(tokio::sync::RwLock::new(None)),
+        );
+
+        objects.hold_next(Operation::Read);
+        let partition_by = [PartitionedBy {
+            name: "date".to_string(),
+            expression: "date".to_string(),
+        }];
+        let source = OvertakenSourceOps {
+            store: Arc::clone(&other),
+            found: vec![first],
+            added: vec![second.clone()],
+            removed: Vec::new(),
+        };
+        let (seeded, ()) =
+            tokio::join!(service.seed_table(&table, &partition_by, &source), async {
+                objects.held().await;
+                other
+                    .apply_discovery(&table, &expressions, &[], &[second])
+                    .await
+                    .expect("remove the second");
+                objects.release();
+            });
+        seeded.expect("seed_table");
+
+        let metadata = store
+            .get_table_metadata(&table)
+            .await
+            .expect("read")
+            .expect("table metadata");
+        let kept: Vec<PartitionValue> = metadata
+            .partitions
+            .into_iter()
+            .map(|p| p.partition_value)
+            .collect();
+        assert_eq!(kept, both);
     }
 
     /// A table's first discovery publishes its entry together with every
