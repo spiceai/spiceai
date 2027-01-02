@@ -403,6 +403,9 @@ pub(crate) enum RetentionFailureAction {
 pub(crate) struct PostWriteMaintenance {
     pub(crate) state: ParkingMutex<PostWriteMaintenanceState>,
     pub(crate) scheduled: AtomicBool,
+    /// Held while a pass takes the queued state and applies it, so that a drain
+    /// waits for a pass already applying some of what it is to wait for.
+    pub(crate) pass: tokio::sync::Mutex<()>,
     /// Backoff after failed background retention passes.
     pub(crate) retention_backoff: ParkingMutex<RetentionBackoff>,
     /// How many live-row deltas the persisted `num_rows` does not include yet.

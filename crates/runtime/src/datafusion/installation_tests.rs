@@ -545,6 +545,125 @@ async fn rejected_build_releases_the_generation() {
     .expect("rejected builds must finish");
 }
 
+/// A table takes writes between the drain of its generation and its removal. The table
+/// that replaces it opens with the row count they left, not the one from before them.
+#[tokio::test]
+async fn a_removed_table_leaves_the_row_count_of_its_last_writes() {
+    use crate::component::dataset::acceleration::{Engine, Mode};
+
+    tokio::time::timeout(HANG_GUARD, async {
+        let runtime = Arc::new(Runtime::builder().build().await);
+        let df = runtime.datafusion();
+        let app = Arc::new(app::AppBuilder::new("last-writes-test").build());
+        let root = tempfile::tempdir().expect("fixture directory");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let provider: Arc<dyn TableProvider> = Arc::new(
+            data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                .expect("Arrow source"),
+        );
+        let source = Arc::new(FlakySetup {
+            provider: Arc::clone(&provider),
+            failures: AtomicUsize::new(0),
+        });
+        let accelerator = runtime
+            .accelerator_engine_registry()
+            .get_accelerator_engine(Engine::Cayenne)
+            .await
+            .expect("registered Cayenne engine");
+        let name = TableReference::bare("last_writes_test");
+        let open = || async {
+            let mut builder = DatasetBuilder::try_new("test:memory".into(), name.table())
+                .expect("dataset")
+                .with_app(Arc::clone(&app))
+                .with_runtime(Arc::clone(&runtime));
+            builder.acceleration = Some(Acceleration {
+                engine: Engine::Cayenne,
+                mode: Mode::File,
+                refresh_mode: Some(RefreshMode::Disabled),
+                params: ["cayenne_file_path", "cayenne_metadata_dir"]
+                    .map(|param| {
+                        let path = root.path().join(param);
+                        (param.to_string(), path.to_string_lossy().into_owned())
+                    })
+                    .into(),
+                ..Acceleration::default()
+            });
+            let dataset = Arc::new(builder.build().expect("dataset configuration"));
+            let bootstrap_status = df
+                .initialize_accelerator(Arc::clone(&dataset), Arc::clone(&accelerator))
+                .await
+                .expect("initialize");
+            df.register_table(
+                dataset,
+                Table::Accelerated {
+                    source: Arc::clone(&source) as Arc<dyn DataConnector>,
+                    federated_read_table: FederatedTable::new_unchecked(Arc::clone(&provider)),
+                    accelerated_table: None,
+                    secrets: runtime.secrets(),
+                    bootstrap_status,
+                    initial_partition_filters: None,
+                },
+            )
+            .await
+            .expect("register the table");
+            let table = df.get_table(&name).await.expect("registered table");
+            super::accelerated_table_of(&table, super::AcceleratedTable::get_accelerator)
+                .expect("accelerated table")
+        };
+        let write = |table: Arc<dyn TableProvider>, ids: std::ops::Range<i64>| {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from_iter_values(ids))],
+            )
+            .expect("rows");
+            let df = Arc::clone(&df);
+            async move {
+                let rows = df.ctx.read_batch(batch).expect("rows");
+                let rows = rows.create_physical_plan().await.expect("plan the rows");
+                let insert = table
+                    .insert_into(&df.ctx.state(), rows, super::InsertOp::Append)
+                    .await
+                    .expect("plan the write");
+                super::collect(insert, df.ctx.task_ctx())
+                    .await
+                    .expect("write the rows");
+            }
+        };
+        let counted = |table: &Arc<dyn TableProvider>| {
+            table
+                .statistics()
+                .and_then(|statistics| statistics.num_rows.get_value().copied())
+        };
+
+        write(open().await, 0..5_000).await;
+        df.remove_table(&name).await.expect("remove the table");
+
+        // A table no write has reached yet: no pass of an earlier write can count the next.
+        let removed = open().await;
+        assert_eq!(counted(&removed), Some(5_000), "premise: 5,000 are counted");
+        let permit = df
+            .drained_generation(&name)
+            .await
+            .expect("drain the generation");
+        write(Arc::clone(&removed), 5_000..8_000).await;
+        df.deregister_drained_table(&name)
+            .await
+            .expect("remove the table");
+        drop(permit);
+        let at_removal = counted(&removed);
+
+        let replacement = open().await;
+        assert_eq!(
+            (at_removal, counted(&replacement)),
+            (Some(8_000), Some(8_000)),
+            "rows counted at the removal, and by the replacement"
+        );
+        df.remove_table(&name).await.expect("remove the table");
+    })
+    .await
+    .expect("the removal must finish");
+}
+
 /// A build that fails for a transient reason releases the dataset's generation, so a
 /// later attempt loads the dataset without a restart.
 #[tokio::test]
