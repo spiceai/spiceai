@@ -1,5 +1,5 @@
 name: localpod-reload-during-outage
-duration: 18s
+duration: 104s
 description: >
   A refused edit leaves the reader bound to items. Keep the registration
   while a parent reload retries. A new child needs to register whether the
