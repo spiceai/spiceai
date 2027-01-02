@@ -1,0 +1,42 @@
+name: postgres-functions
+duration: 10s
+description: >
+  A federated PostgreSQL table answers functions, aggregates and regular
+  expressions that PostgreSQL lacks or reads differently as Spice does locally
+  (the Cayenne variant), and still sends PostgreSQL the ones both evaluate
+  alike. PostgreSQL itself is the oracle, asked in its own spelling:
+  `to_char(ts, 'YYYY-MM-DD')` for `to_char(ts, '%Y-%m-%d')`, and `\y` for the
+  word boundary `\b`.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-functions
+  datasets:
+    - { from: 'postgres:t', name: t, params: '${sources.src.params}' }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src:
+        - CREATE TABLE t (id int PRIMARY KEY, "Grp" int, s text, i bigint, f double precision, ts timestamp)
+        - |
+          INSERT INTO t VALUES
+            (1, 1, 'hello foo world', 5, 2.55, '2024-03-15 13:45:56.789'),
+            (2, 1, 'foobar', -7, -2.55, '1971-12-31 23:59:59.5'),
+            (3, 2, E'a\nb', 0, 0, '2000-02-29 00:00:00'),
+            (4, 2, 'Foo', 1234567, 100.126, '2023-12-31 12:00:00.000001'),
+            (5, 2, '', 42, 0.285, '2024-01-01 06:07:08'),
+            (6, 3, NULL, NULL, NULL, NULL)
+  - start: {}
+  - corpus: corpus/postgres-functions.sql

@@ -15,7 +15,9 @@ SELECT id, tz + INTERVAL '1 day' AS next_day, tz - INTERVAL '90 minutes' AS befo
 SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40;
 SELECT date_bin(INTERVAL '6 hours', tz, TIMESTAMPTZ '2024-01-01 00:00:00+00') AS bucket, count(*) FROM ev GROUP BY 1;
 SELECT id, make_date(2024, 1 + id % 12, 1 + id % 28) AS md FROM ev WHERE id < 40;
-SELECT id, to_char(dt, 'YYYY-MM-DD') AS c FROM ev WHERE id < 40;
+-- to_char takes a Chrono format: https://spiceai.org/docs/reference/sql/scalar_functions#to_char
+-- oracle-sql: SELECT id, to_char(dt, 'YYYY-MM-DD') AS c FROM ev WHERE id < 40
+SELECT id, to_char(dt, '%Y-%m-%d') AS c FROM ev WHERE id < 40;
 
 -- JSON (jsonb reaches Spice as text)
 SELECT id, j ->> 'name' AS name, j -> 'nested' ->> 'v' AS v FROM ev;

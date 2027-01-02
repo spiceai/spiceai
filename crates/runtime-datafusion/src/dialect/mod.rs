@@ -16,7 +16,8 @@ limitations under the License.
 
 use std::sync::{Arc, LazyLock};
 
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
+use datafusion::common::tree_node::TreeNode as _;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::ExprSchemable as _;
 use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction, WindowFunction};
@@ -471,15 +472,65 @@ pub(crate) fn divides_a_decimal(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 /// timestamp; [`divides_a_decimal`] refuses a decimal `/`, which `DataFusion`
 /// truncates at 4 more digits of scale than the dividend while `PostgreSQL`
 /// keeps at least 16 significant digits (`dd / e` is `-6.575402` against
-/// `-6.5754026354319180`), and a `/` whose operand types cannot be read; and
+/// `-6.5754026354319180`), and a `/` whose operand types cannot be read;
 /// [`window_distinct_is_renderable`] refuses a window function with
-/// `DISTINCT`.
+/// `DISTINCT`; [`matches_a_regex`] refuses a regular expression match, whose
+/// pattern `PostgreSQL` reads differently: `\b` is a backspace there rather than
+/// a word boundary, and `.` matches a newline; and
+/// [`divides_an_integer_postgres_widens`] refuses `date_part('year', ts) / 4`,
+/// whose quotient keeps its fraction there.
 #[must_use]
 pub fn postgres_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     integer_cast_is_renderable(expr, scope)
         && string_timestamp_cast_is_renderable(expr, scope)
         && !divides_a_decimal(expr, scope)
         && window_distinct_is_renderable(expr)
+        && !matches_a_regex(expr)
+        && !divides_an_integer_postgres_widens(expr, scope)
+}
+
+/// Whether `expr` is a `/` or `%` over an integer computed with a function whose
+/// result is an integer in `DataFusion` and `double precision` or `numeric` in
+/// `PostgreSQL`. A column of a grouped or windowed input is named after the call
+/// it holds, such as `sum(t.i)`.
+fn divides_an_integer_postgres_widens(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    let Expr::BinaryExpr(binary) = expr else {
+        return false;
+    };
+    if !matches!(binary.op, Operator::Divide | Operator::Modulo) {
+        return false;
+    }
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    [&binary.left, &binary.right].into_iter().any(|operand| {
+        operand_type(operand, scope).is_none_or(|data_type| data_type.is_integer())
+            && operand
+                .exists(|node| {
+                    Ok(match node {
+                        Expr::ScalarFunction(call) => {
+                            matches!(call.func.name(), "date_part" | "factorial" | "round")
+                        }
+                        Expr::Column(column) => ["date_part(", "factorial(", "round(", "sum("]
+                            .iter()
+                            .any(|call| column.name.contains(call)),
+                        _ => false,
+                    })
+                })
+                .unwrap_or(true)
+    })
+}
+
+/// Whether `expr` is one of the operators `~`, `~*`, `!~` and `!~*`.
+fn matches_a_regex(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::BinaryExpr(binary) if matches!(
+            binary.op,
+            Operator::RegexMatch
+                | Operator::RegexIMatch
+                | Operator::RegexNotMatch
+                | Operator::RegexNotIMatch
+        )
+    )
 }
 
 /// Whether this is anything but a window function with `DISTINCT`, such as
@@ -504,9 +555,16 @@ fn window_distinct_is_renderable(expr: &Expr) -> bool {
 /// `NULL`; [`distinct_is_renderable_in_mysql`] refuses a `DISTINCT`
 /// aggregate `MySQL` cannot parse; [`compares_a_decimal_with_a_float`]
 /// refuses a comparison of a decimal with a float, which `MySQL` makes in
-/// `DOUBLE` where `DataFusion` makes it in decimal; and
+/// `DOUBLE` where `DataFusion` makes it in decimal;
 /// [`holds_a_backslash_string`] refuses a string with a backslash, which
-/// `MySQL` reads as an escape.
+/// `MySQL` reads as an escape; [`is_missing_from_mysql`] refuses syntax it does
+/// not have; [`writes_a_value_as_other_text`] refuses a float, a timestamp or a
+/// boolean read as text; [`calculates_as_another_type`] refuses bitwise operators,
+/// arithmetic on an unsigned integer or a time of day, the difference of two dates
+/// or times, and a product with too many digits;
+/// [`defaults_to_another_type`] refuses a `lag` whose default is of another type;
+/// [`reads_another_type_as_a_number`] refuses `s = 5`; and [`picks_text_by_collation`] refuses `min` and
+/// `max` over text.
 #[must_use]
 pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     integer_cast_is_renderable(expr, scope)
@@ -516,6 +574,312 @@ pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> b
         && distinct_is_renderable_in_mysql(expr)
         && !compares_a_decimal_with_a_float(expr, scope)
         && !holds_a_backslash_string(expr)
+        && !is_missing_from_mysql(expr)
+        && !writes_a_value_as_other_text(expr, scope)
+        && !calculates_as_another_type(expr, scope)
+        && !reads_another_type_as_a_number(expr, scope)
+        && !picks_text_by_collation(expr, scope)
+        && !defaults_to_another_type(expr, scope)
+}
+
+/// Whether `expr` is a `lag` or `lead` whose default the type of its value may not hold.
+/// `DataFusion` casts the default to the type of the value, and `MySQL` finds a type for
+/// both: `lag(s, 1, true)` is `true`, and `1` in `MySQL`.
+fn defaults_to_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    let Expr::WindowFunction(call) = expr else {
+        return false;
+    };
+    let ("lag" | "lead", [value, _, default_value]) =
+        (call.fun.name(), call.params.args.as_slice())
+    else {
+        return false;
+    };
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    match (
+        operand_type(value, scope),
+        operand_type(default_value, scope),
+    ) {
+        (Some(value), Some(default)) => {
+            !(default.is_null()
+                || value == default
+                || (is_text(&value) && is_text(&default))
+                || holds_each_number_of(&value, &default)
+                || literal_value(default_value).is_some_and(|number| holds(&value, &number)))
+        }
+        _ => true,
+    }
+}
+
+/// Whether the integer or decimal type `target` holds every value of `source`. A
+/// `UInt64` is refused, because it may be a `BIT` column.
+fn holds_each_number_of(target: &DataType, source: &DataType) -> bool {
+    if [target, source].contains(&&DataType::UInt64) {
+        return false;
+    }
+    if target.is_decimal() {
+        return (source.is_signed_integer() || source.is_decimal())
+            && decimal_scale(source) <= decimal_scale(target)
+            && fits_a_decimal(source, target);
+    }
+    ((target.is_signed_integer() && source.is_signed_integer())
+        || (target.is_unsigned_integer() && source.is_unsigned_integer()))
+        && source.primitive_width() <= target.primitive_width()
+}
+
+/// Whether the signed integer or decimal type `target` holds the integer `number`.
+fn holds(target: &DataType, number: &ScalarValue) -> bool {
+    (target.is_signed_integer() || target.is_decimal())
+        && number.data_type().is_signed_integer()
+        && number.cast_to(target).is_ok()
+}
+
+pub(crate) fn is_text(data_type: &DataType) -> bool {
+    data_type.is_string()
+        || matches!(data_type, DataType::Dictionary(_, value) if value.is_string())
+}
+
+/// Whether `expr` turns a value into text that `MySQL` spells differently: `0.0`
+/// is `0` there, `true` is `1`, and `2024-03-15T13:45:56.789` is
+/// `2024-03-15 13:45:56.789000`. A `UInt64` may be a `BIT` column, whose text is its
+/// bytes. A type that cannot be read is refused.
+fn writes_a_value_as_other_text(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    let operands = match expr {
+        Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })
+            if is_text(field.data_type()) =>
+        {
+            vec![expr.as_ref()]
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::StringConcat => {
+            vec![binary.left.as_ref(), binary.right.as_ref()]
+        }
+        _ => return false,
+    };
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    operands.into_iter().any(|operand| {
+        operand_type(operand, scope).is_none_or(|data_type| !is_written_alike_in_mysql(&data_type))
+    })
+}
+
+pub(crate) fn is_written_alike_in_mysql(data_type: &DataType) -> bool {
+    is_text(data_type)
+        || (data_type.is_integer() && *data_type != DataType::UInt64)
+        || data_type.is_decimal()
+        || data_type.is_null()
+        || *data_type == DataType::Date32
+}
+
+/// Whether `expr` is an operator whose result has another type in `MySQL`:
+///
+/// * a bitwise operator, whose result is unsigned: `-7 >> 1` is `9223372036854775804`,
+///   and `(i & 3) - 4` fails, also when a subquery holds the `i & 3`;
+/// * a `-` between two dates or times, or a number added to one, which read a date
+///   as a number such as `20240315`, or a time of day taken from a `DATE`, which
+///   stays a whole day in `DataFusion`;
+/// * arithmetic on an unsigned integer, whose result is unsigned too: `u - 100`
+///   and `u % 2 - 1` fail for a `u` of 7 or 8. `DataFusion` divides a `BIGINT UNSIGNED` by a signed
+///   integer as a decimal, so `u / 2` is `3.5000`;
+/// * a span added to a time of day, which passes midnight: `23:59:59` and a second
+///   is `24:00:00`;
+/// * a product of decimals with more than 30 digits after the point, which `MySQL`
+///   rounds to 30, or with more digits than its operands have: `DataFusion` reads both
+///   as `DECIMAL(56, 16)` when one is a `DECIMAL(18, 16)` and the other a `DECIMAL(40, 0)`.
+fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    let Expr::BinaryExpr(binary) = expr else {
+        return false;
+    };
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    match binary.op {
+        Operator::BitwiseAnd
+        | Operator::BitwiseOr
+        | Operator::BitwiseXor
+        | Operator::BitwiseShiftLeft
+        | Operator::BitwiseShiftRight => true,
+        Operator::Modulo => [&binary.left, &binary.right].into_iter().any(|operand| {
+            operand_type(operand, scope).is_some_and(|data_type| data_type.is_unsigned_integer())
+        }),
+        Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide => {
+            let operand_types: Vec<DataType> = [&binary.left, &binary.right]
+                .into_iter()
+                .filter_map(|operand| operand_type(operand, scope))
+                .collect();
+            operand_types.iter().any(DataType::is_unsigned_integer)
+                || operand_types
+                    .iter()
+                    .any(|data_type| matches!(data_type, DataType::Time32(_) | DataType::Time64(_)))
+                || (operand_types.iter().any(is_a_point_in_time)
+                    && !operand_types.iter().any(is_a_span))
+                || (operand_types.contains(&DataType::Date32)
+                    && ![&binary.left, &binary.right]
+                        .into_iter()
+                        .any(|operand| is_a_span_of_whole_days(operand)))
+                || (binary.op == Operator::Multiply && {
+                    let digits = operand_types.iter().map(decimal_scale).sum::<i16>();
+                    digits > MYSQL_MAX_DECIMAL_SCALE
+                        || operand_type(expr, scope).is_some_and(|product| {
+                            product.is_decimal() && decimal_scale(&product) != digits
+                        })
+                })
+        }
+        _ => false,
+    }
+}
+
+const MYSQL_MAX_DECIMAL_SCALE: i16 = 30;
+
+fn decimal_scale(data_type: &DataType) -> i16 {
+    match data_type {
+        DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale) => i16::from(*scale),
+        _ => 0,
+    }
+}
+
+fn is_a_span(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Interval(_) | DataType::Duration(_))
+}
+
+fn is_a_span_of_whole_days(expr: &Expr) -> bool {
+    match literal_value(expr) {
+        Some(ScalarValue::IntervalMonthDayNano(Some(span))) => span.nanoseconds == 0,
+        Some(ScalarValue::IntervalDayTime(Some(span))) => span.milliseconds == 0,
+        Some(ScalarValue::IntervalYearMonth(Some(_))) => true,
+        _ => false,
+    }
+}
+
+fn is_a_point_in_time(data_type: &DataType) -> bool {
+    data_type.is_temporal() && !is_a_span(data_type)
+}
+
+/// Whether `expr` casts text to a number, or between a number and a date or time, or
+/// compares text with a number. `MySQL` reads text that is not a number as 0, so
+/// `'abc' = 0` holds there, where `DataFusion` fails the query, and a date as a
+/// number such as `20240315`, where `DataFusion` counts the days since 1970.
+///
+/// So is a cast to a type that does not hold every value: `MySQL` answers -1 for the
+/// largest `BIGINT UNSIGNED`, and 999 for a larger number as a `DECIMAL(3)`. It also
+/// rounds a float to a decimal by its shortest text.
+///
+/// So is a cast of text to a date, unless it is a constant such as `'2024-03-15'`: `070523`
+/// is a date in `MySQL`. A cast to a timestamp of fewer digits rounds in `MySQL`, and
+/// goes toward 1970 in `DataFusion`.
+fn reads_another_type_as_a_number(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    if let Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) = expr {
+        let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+        let target = field.data_type();
+        return operand_type(expr, scope).is_some_and(|data_type| {
+            (target.is_numeric() && (is_text(&data_type) || data_type.is_temporal()))
+                || (target.is_temporal() && data_type.is_numeric())
+                || (data_type.is_unsigned_integer() && target.is_signed_integer())
+                || (target.is_decimal() && !fits_a_decimal(&data_type, target))
+                || (*target == DataType::Date32 && is_text(&data_type) && !is_a_plain_date(expr))
+                || matches!(
+                    (&data_type, target),
+                    (DataType::Timestamp(from, _), DataType::Timestamp(to, _))
+                        if digits_of_a_second(*to) < digits_of_a_second(*from)
+                )
+        });
+    }
+    let Some(types) = compared_types(expr, scope) else {
+        return false;
+    };
+    types.iter().any(DataType::is_numeric)
+        && types
+            .iter()
+            .any(|data_type| is_text(data_type) || data_type.is_temporal())
+}
+
+/// Whether the decimal type `target` holds every value of `source`, also after rounding.
+fn fits_a_decimal(source: &DataType, target: &DataType) -> bool {
+    let digits = |data_type: &DataType| match data_type {
+        DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) => {
+            Some((i16::from(*precision) - i16::from(*scale), i16::from(*scale)))
+        }
+        DataType::Int8 | DataType::UInt8 => Some((3, 0)),
+        DataType::Int16 | DataType::UInt16 => Some((5, 0)),
+        DataType::Int32 | DataType::UInt32 => Some((10, 0)),
+        DataType::Int64 => Some((19, 0)),
+        DataType::UInt64 => Some((20, 0)),
+        _ => None,
+    };
+    match (digits(source), digits(target)) {
+        (Some((whole, scale)), Some((target_whole, target_scale))) => {
+            whole + i16::from(target_scale < scale) <= target_whole
+        }
+        _ => source.is_null(),
+    }
+}
+
+fn digits_of_a_second(unit: TimeUnit) -> u8 {
+    match unit {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 3,
+        TimeUnit::Microsecond => 6,
+        TimeUnit::Nanosecond => 9,
+    }
+}
+
+/// Whether `expr` is a constant text such as `2024-03-15`.
+fn is_a_plain_date(expr: &Expr) -> bool {
+    let Expr::Literal(value, _) = expr else {
+        return false;
+    };
+    value.try_as_str().flatten().is_some_and(|text| {
+        text.len() == 10
+            && text.bytes().enumerate().all(|(i, byte)| match i {
+                4 | 7 => byte == b'-',
+                _ => byte.is_ascii_digit(),
+            })
+    })
+}
+
+/// Whether `expr` is a `min` or `max` of text, which `MySQL` picks by the
+/// column's collation: `max` of `Foo` and `éa` is `Foo` there.
+fn picks_text_by_collation(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    let (name, args) = match expr {
+        Expr::AggregateFunction(call) => (call.func.name(), &call.params.args),
+        Expr::WindowFunction(call) => (call.fun.name(), &call.params.args),
+        _ => return false,
+    };
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    matches!(name, "min" | "max")
+        && args
+            .iter()
+            .any(|arg| operand_type(arg, scope).is_some_and(|data_type| is_text(&data_type)))
+}
+
+/// Whether `expr` is an `ILIKE`, one of the operators `~`, `~*`, `!~` and `!~*`,
+/// a `TRY_CAST`, a cast to a type the unparser cannot write or writes as one `MySQL` cannot
+/// cast to, such as `SMALLINT`, an interval of months and days, or a `CUBE` or
+/// `GROUPING SETS`, none of which `MySQL` runs. `ROLLUP` is refused too: `MySQL` 8.4
+/// answers it over no rows with none, where the total is one.
+fn is_missing_from_mysql(expr: &Expr) -> bool {
+    matches!(expr, Expr::Like(like) if like.case_insensitive)
+        || matches!(expr, Expr::TryCast(_) | Expr::GroupingSet(_))
+        || matches!(expr, Expr::Cast(cast) if !mysql_casts_to(cast.field.data_type()))
+        || matches!(
+            expr,
+            Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(span)), _)
+                if span.nanoseconds % 1_000 != 0
+                    || (span.months != 0 && (span.days != 0 || span.nanoseconds != 0))
+        )
+        || matches_a_regex(expr)
+}
+
+/// Whether the unparser writes a cast to `data_type` as one `MySQL` runs.
+fn mysql_casts_to(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) => {
+            *precision <= 65 && (0..=MYSQL_MAX_DECIMAL_SCALE).contains(&i16::from(*scale))
+        }
+        DataType::Int8
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Date32
+        | DataType::Timestamp(..) => true,
+        data_type => is_text(data_type),
+    }
 }
 
 /// Whether `expr` is a string literal that holds a backslash, or a `LIKE`,
@@ -561,6 +925,14 @@ fn value_holds_a_backslash(value: &ScalarValue) -> bool {
 /// refuse the comparison: that is every comparison's operand in such a scope,
 /// not a sign of this one.
 fn compares_a_decimal_with_a_float(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    compared_types(expr, scope).is_some_and(|types| {
+        types.iter().any(DataType::is_decimal) && types.iter().any(DataType::is_floating)
+    })
+}
+
+/// The types of the operands `expr` compares, without those that cannot be read,
+/// or `None` when it is not a comparison.
+fn compared_types(expr: &Expr, scope: Option<&DFSchema>) -> Option<Vec<DataType>> {
     let operands: Vec<&Expr> = match expr {
         Expr::BinaryExpr(binary)
             if matches!(
@@ -585,14 +957,30 @@ fn compares_a_decimal_with_a_float(expr: &Expr, scope: Option<&DFSchema>) -> boo
         Expr::InList(in_list) => std::iter::once(in_list.expr.as_ref())
             .chain(in_list.list.iter())
             .collect(),
-        _ => return false,
+        Expr::InSubquery(in_subquery) => vec![in_subquery.expr.as_ref()],
+        Expr::SetComparison(comparison) => vec![comparison.expr.as_ref()],
+        _ => return None,
+    };
+    let subquery = match expr {
+        Expr::InSubquery(in_subquery) => Some(&in_subquery.subquery),
+        Expr::SetComparison(comparison) => Some(&comparison.subquery),
+        _ => None,
     };
     let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
-    let types: Vec<DataType> = operands
-        .into_iter()
-        .filter_map(|operand| operand_type(operand, scope))
-        .collect();
-    types.iter().any(DataType::is_decimal) && types.iter().any(DataType::is_floating)
+    Some(
+        operands
+            .into_iter()
+            .filter_map(|operand| operand_type(operand, scope))
+            .chain(subquery.into_iter().flat_map(|subquery| {
+                subquery
+                    .subquery
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.data_type().clone())
+            }))
+            .collect(),
+    )
 }
 
 /// Whether `MySQL` accepts this aggregate's `DISTINCT`.
@@ -720,7 +1108,7 @@ pub(crate) fn integer_cast_is_renderable(expr: &Expr, scope: Option<&DFSchema>) 
 /// cast would cost the pushdown of an integral operand the engines agree on.
 /// An ambiguous bare name resolves to nothing, and the resolution error is
 /// deliberately not propagated — see the caller.
-fn operand_type(operand: &Expr, scope: &DFSchema) -> Option<DataType> {
+pub(crate) fn operand_type(operand: &Expr, scope: &DFSchema) -> Option<DataType> {
     if let Ok(data_type) = operand.get_type(scope) {
         return Some(data_type);
     }
@@ -1253,8 +1641,8 @@ mod tests {
     /// that parses the string differently: `DuckDB` drops the UTC offset and the
     /// nanoseconds, `PostgreSQL` and `MySQL` drop the offset. A timestamp literal
     /// spelled as a cast of a string literal, a cast from a non-string column,
-    /// and a cast of a string into anything else still federate; an operand
-    /// whose type cannot be read is refused.
+    /// and a cast of a string into anything else still federate, but for one into a
+    /// date on `MySQL`; an operand whose type cannot be read is refused.
     #[test]
     fn a_string_to_timestamp_cast_stays_local_where_the_engine_parses_it_differently() {
         use arrow_schema::TimeUnit;
@@ -1291,7 +1679,6 @@ mod tests {
                 cast(lit("2021-05-02T00:00:00Z"), nanos.clone()),
                 cast(col("t"), nanos.clone()),
                 cast(col("d"), utc.clone()),
-                cast(col("s"), DataType::Date32),
                 col("s").gt_eq(lit("2021-05-01")),
             ] {
                 assert!(
@@ -1299,6 +1686,12 @@ mod tests {
                     "{engine} must still be handed {expr}"
                 );
             }
+            // MySQL reads the text `070523` as a date.
+            assert_eq!(
+                can_evaluate(&cast(col("s"), DataType::Date32), Some(&scope)),
+                engine != "MySQL",
+                "{engine}"
+            );
         }
     }
 
@@ -1333,7 +1726,16 @@ mod tests {
             );
             assert!(duckdb_can_evaluate_expression(&expr, Some(&scope)));
             assert!(postgres_can_evaluate_expression(&expr, Some(&scope)));
-            assert!(mysql_can_evaluate_expression(&expr, Some(&scope)));
+            // MySQL writes the float 0.0 as `0`, reads the text `abc` as 0, rounds a float to a
+            // decimal by its text, and has no TRY_CAST.
+            assert_eq!(
+                mysql_can_evaluate_expression(&expr, Some(&scope)),
+                expr != cast(col("f"), DataType::Utf8)
+                    && expr != cast(col("s"), DataType::Int64)
+                    && expr != cast(col("f"), DataType::Decimal128(10, 2))
+                    && !matches!(expr, Expr::TryCast(_)),
+                "{expr}"
+            );
         }
     }
 

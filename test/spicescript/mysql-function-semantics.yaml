@@ -3,10 +3,9 @@ duration: 16s
 description: >
   A federated MySQL table answers substr and to_char as Spice does locally
   (the Cayenne variant) and as PostgreSQL does with the same rows: substr
-  counts positions from 1 and a start below 1 shortens the result. Today Spice
-  sends substr to MySQL as written, where a start of 0 returns '' and a
-  negative start counts from the end, and sends DataFusion's to_char, which
-  MySQL does not have, so the query fails.
+  counts positions from 1 and a start below 1 shortens the result. MySQL returns
+  '' for a start of 0, counts a negative start from the end, and has no to_char,
+  so Spice evaluates these itself.
 
 sources:
   src: { kind: mysql }
