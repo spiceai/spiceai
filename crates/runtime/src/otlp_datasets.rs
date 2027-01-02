@@ -804,8 +804,8 @@ pub(crate) async fn loaded_targets(
 ///
 /// # Errors
 ///
-/// The message for an export that cannot be stored because a table's columns could not be
-/// read, which is retryable.
+/// The message for an export that waits for a table to be registered, which is retryable, or
+/// that a table's columns cannot hold.
 pub(crate) async fn with_table_columns(
     engine: &dyn QueryEngine,
     signal: OtlpSignal,
@@ -817,16 +817,11 @@ pub(crate) async fn with_table_columns(
             resolved.push(target);
             continue;
         }
-        let table_schema = engine
-            .get_arrow_schema(target.table.clone())
-            .await
-            .map_err(|error| {
-                format!(
-                    "Failed to read the columns of the OpenTelemetry {} dataset '{}', so this export was not stored; retry the export. Cause: {error}",
-                    signal.name(),
-                    target.table.to_quoted_string()
-                )
-            })?;
+        // Removed since it was found ready, as while its definition is replaced.
+        let Some(table) = engine.get_table(&target.table).await else {
+            return Err(not_ready_message(signal, &target.table));
+        };
+        let table_schema = table.schema();
         let same_columns = table_schema
             .fields()
             .iter()
@@ -1421,6 +1416,28 @@ mod tests {
             ));
         }
         dataset
+    }
+
+    /// A dataset can be removed after an export found it ready, as while its definition is
+    /// replaced.
+    #[tokio::test]
+    async fn an_export_whose_dataset_is_removed_before_its_columns_are_read_is_retried() {
+        let engine = crate::opentelemetry_traces::tests::FakeQueryEngine::new(&["otel_logs"], &[]);
+        let target = StoreTarget::new(OtlpSignal::Logs, TableReference::bare("otel_logs"), None);
+        let refused = loaded_targets(
+            engine.as_ref(),
+            None,
+            OtlpSignal::Logs,
+            vec![target.into_otlp()],
+            &OnceTracer::new(),
+        )
+        .await;
+        assert_eq!(
+            refused.err().as_deref(),
+            Some(
+                "The OpenTelemetry logs dataset 'otel_logs' is not loaded yet, so this export was not stored; retry the export"
+            )
+        );
     }
 
     #[test]

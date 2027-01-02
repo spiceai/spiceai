@@ -1127,7 +1127,7 @@ impl Stager {
         // A repair can race shutdown between forgetting the damaged log
         // and acquiring this lock again. Never open a detached stager.
         if self.stopping.is_cancelled() {
-            return Err(ingest_wal::Error::Closed.to_string());
+            return Err(ingest_log::RELEASED.to_string());
         }
         if let Some(known) = state.known(df) {
             return known;
@@ -3953,6 +3953,23 @@ mod tests {
             refused.message(),
             "The OpenTelemetry logs export was not stored in dataset 'otel_logs'; retry the export. Cause: the dataset is not loaded"
         );
+    }
+
+    /// An export that reaches a stager as its dataset is removed meets the log that closed.
+    #[tokio::test]
+    async fn a_retired_stager_answers_that_its_log_is_closed() {
+        let df = Arc::new(
+            instance(
+                &["--allow-insecure-connections"],
+                util::instance_id::instance_id(),
+                "http://unused",
+            )
+            .await,
+        );
+        let stager = Arc::new(Stager::new(&TableReference::bare("otel_logs")));
+        stager.stopping.cancel();
+        let refused = stager.ingest_log(&df, OtlpSignal::Logs).await;
+        assert_eq!(refused.err().as_deref(), Some("its ingest log is closed"));
     }
 
     #[tokio::test]
