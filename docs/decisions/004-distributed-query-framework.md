@@ -165,6 +165,22 @@ Two high-level reasons:
 - Integration test infrastructure will need to support multi-node test scenarios.
 - Distributed tracing (OpenTelemetry) will need to propagate trace context across scheduler and executor boundaries for end-to-end observability.
 
+## Amendment: short queries over a table every instance can read
+
+Instances that share a state location each hold the whole of an object-native Cayenne table and answer its queries alone, in well under a second to a few seconds. Their time goes to opening and reading data files, which other instances could read at the same time. Ballista does not fit these queries, as this decision says: it is for work of seconds to minutes, and each stage goes through a scheduler and the disk.
+
+Spice uses [datafusion-distributed](https://github.com/datafusion-contrib/datafusion-distributed) for them, and Ballista for everything else. The instance that takes a query sends each instance a part that names the files to read, and combines what they return in memory.
+
+**Why**:
+
+- The arguments against the library above do not apply here. A query this short is run again rather than resumed: when a part fails, the instance that took the query runs it alone, before it returned a row.
+- The library brings what Spice would otherwise have to write: plan encoding for each part, streaming, cancellation and flow control.
+- Discovery, certificates and the internal port are those of cluster mode ([DR-006](./006-ha-distributed-query.md), [DR-007](./007-cluster-mtls.md)).
+
+**Why not**:
+
+- A second framework to keep in step with DataFusion. Mitigation: only one node of a plan, which collects the parts, comes from the library; the planner, the aggregates and the scans are DataFusion's and Spice's own.
+
 ## Links
 
 ### Primary References

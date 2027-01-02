@@ -604,7 +604,9 @@ pub async fn run(
                 }
             }
 
-            builder = builder.with_resolved_cluster_config(resolved_cluster_config);
+            builder = builder.with_resolved_cluster_config(
+                resolved_cluster_config.with_build_commit(env!("GIT_COMMIT_SHA")),
+            );
         }
         Err(e) if is_cluster_mode => {
             // If cluster mode is intended (explicit --role or implicit via --scheduler-address), surface the error

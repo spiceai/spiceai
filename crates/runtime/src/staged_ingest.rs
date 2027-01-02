@@ -1791,7 +1791,7 @@ pub fn serves_publisher(cluster: &ResolvedClusterConfig, shares_state: bool) -> 
 /// `tls` checking the writer's certificate against the host of `endpoint`'s
 /// address, given without the brackets of an IPv6 address, which the TLS
 /// connector would otherwise take for part of a DNS name and refuse.
-fn server_name_for(
+pub(crate) fn server_name_for(
     endpoint: &tonic::transport::Endpoint,
     tls: tonic::transport::ClientTlsConfig,
 ) -> tonic::transport::ClientTlsConfig {
@@ -2783,7 +2783,7 @@ pub(crate) mod tests {
         let shutdown = tokio_util::sync::CancellationToken::new();
         let token = shutdown.clone();
         tokio::spawn(async move {
-            crate::cluster::serve_publisher(Arc::new(publisher), listener, token)
+            crate::cluster::serve_publisher(Arc::new(publisher), None, listener, token)
                 .await
                 .expect("the publisher service should run");
         });
@@ -3593,7 +3593,7 @@ pub(crate) mod tests {
         let shutdown = tokio_util::sync::CancellationToken::new();
         let token = shutdown.clone();
         tokio::spawn(async move {
-            crate::cluster::serve_publisher(Arc::new(publisher), listener, token)
+            crate::cluster::serve_publisher(Arc::new(publisher), None, listener, token)
                 .await
                 .expect("the publisher service should run");
         });

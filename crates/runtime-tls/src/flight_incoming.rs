@@ -77,7 +77,13 @@ fn tls_incoming_with(
     let handshakes = tcp
         .filter_map(|conn| async move {
             match conn {
-                Ok(stream) => Some(stream),
+                Ok(stream) => {
+                    // tonic's own setting does not reach a listener it is given.
+                    if let Err(e) = stream.set_nodelay(true) {
+                        tracing::debug!("Flight: failed to set TCP_NODELAY: {e}");
+                    }
+                    Some(stream)
+                }
                 Err(e) => {
                     tracing::debug!("Flight: TCP accept error: {e}");
                     None
@@ -181,9 +187,12 @@ mod tests {
         let accepted = tokio::time::timeout(Duration::from_secs(5), incoming.next())
             .await
             .expect("the silent connection releases its slot when its handshake deadline passes");
+        let Some(Ok(accepted)) = accepted else {
+            panic!("the waiting client is accepted");
+        };
         assert!(
-            matches!(accepted, Some(Ok(_))),
-            "the waiting client is accepted"
+            accepted.get_ref().0.nodelay().expect("reads the option"),
+            "a small message does not wait for the client's acknowledgement of the last one"
         );
         client
             .await

@@ -82,7 +82,7 @@ use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use jiter::{Jiter, Peek};
 
-pub(crate) use adapter::{JsonKeyExprAdapterFactory, StoredReads};
+pub(crate) use adapter::{JsonKeyExprAdapterFactory, StoredReads, computes_json_key};
 pub(crate) use dictionary::{dictionary_columns, returned_as_dictionary, stores_dictionary};
 pub(crate) use in_memory::{JsonKeyRows, JsonKeyRowsSource, KeptJsonKeys, reads_memory};
 pub use rewrite::{CayenneJsonKeyRewrite, JsonKeyScanResolver, JsonKeyScanTable};

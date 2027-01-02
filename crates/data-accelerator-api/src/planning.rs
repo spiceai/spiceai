@@ -16,6 +16,8 @@ limitations under the License.
 
 //! Shared engine planning configuration and prepared MERGE input.
 
+use std::sync::Arc;
+
 use datafusion::logical_expr::LogicalPlan;
 use datafusion_dml::MergeParams;
 
@@ -305,6 +307,78 @@ pub trait EnginePhysicalCodec: Send + Sync {
         &self,
         inputs: &[std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>],
     ) -> datafusion::error::Result<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>>;
+
+    /// `node` written for another instance when it is the engine's scan of data
+    /// files the plan names, `None` for any other node.
+    ///
+    /// # Errors
+    /// Returns an error if a file or an expression of the scan cannot be written.
+    fn encode_files_scan(
+        &self,
+        node: &dyn datafusion::physical_plan::ExecutionPlan,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> datafusion::error::Result<Option<EngineFilesScan>>;
+
+    /// The scan [`Self::encode_files_scan`] wrote, over `table`, the table this
+    /// instance serves by the scan's name.
+    ///
+    /// # Errors
+    /// Returns an error if `table` is not the table the scan reads, or the scan
+    /// cannot be rebuilt over it.
+    fn decode_files_scan(
+        &self,
+        table: &dyn datafusion::catalog::TableProvider,
+        scan: EngineFilesScan,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanDecodeCtx<'_>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>;
+}
+
+/// A scan of data files of one of the engine's tables, written for another
+/// instance that serves the table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineFilesScan {
+    /// The table's name.
+    pub table: String,
+    /// The table's ID, which a table recreated under the name does not have.
+    pub table_id: String,
+    /// The files and the columns read of them, in the engine's own form.
+    pub files: Vec<u8>,
+    /// What every row read satisfies, in the engine's own form.
+    pub predicate: Option<Vec<u8>>,
+    /// Whether the engine may answer an aggregate of the rows from its cache.
+    pub cached: bool,
+}
+
+/// The servers a query's plan is split over, and the nodes that reach them.
+pub trait ServerSplit: Send + Sync {
+    /// How many servers there are.
+    fn servers(&self) -> usize;
+
+    /// Which server, below [`Self::servers`], reads the data file of a name.
+    fn home(&self, file_name: &str) -> usize;
+
+    /// Whether a split that ends a scan sooner by about `saved` is worth it.
+    fn worth(&self, saved: std::time::Duration) -> bool;
+
+    /// The node each server runs its own plan of: `shares` by server, which
+    /// together read each row of `whole` once.
+    ///
+    /// # Errors
+    /// Returns an error if the plans in `shares` differ in more than their files.
+    fn shares(
+        &self,
+        whole: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        shares: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>;
+
+    /// The node that runs `plan` on every server and returns all their rows.
+    ///
+    /// # Errors
+    /// Returns an error if `plan` cannot run on the servers.
+    fn collect(
+        &self,
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>;
 }
 
 /// Structured planning error for operations that require the engine.

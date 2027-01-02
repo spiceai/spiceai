@@ -15231,6 +15231,22 @@ impl CayenneTableProvider {
             .push(Arc::downgrade(runtime_env));
     }
 
+    /// Registers the store this table's data files are read from in `runtime_env`.
+    pub(super) fn register_data_store(&self, runtime_env: &Arc<RuntimeEnv>) {
+        if let Some(config) = &self.object_store_config {
+            self.register_object_store_for_runtime(runtime_env, config);
+        }
+    }
+
+    /// The format this table's data files are read in.
+    pub(super) fn data_file_format(&self) -> &Arc<VortexFormat> {
+        &self.snapshot_format
+    }
+
+    pub(super) fn snapshot_scan_refs(&self) -> Arc<ParkingMutex<super::scan::SnapshotScanRefs>> {
+        Arc::clone(&self.snapshot_scan_refs)
+    }
+
     /// Whether this table's data is in the object-native location, so the files
     /// its manifest names are its data files: scans read them from the committed
     /// state and never list, and every write records its files before returning.
@@ -49362,6 +49378,12 @@ impl CayenneTableProvider {
             .dataset_storage
             .as_ref()
             .is_some_and(|storage| storage.is_remote());
+        let shared_table =
+            self.data_in_object_native_location()
+                .then(|| crate::provider::scan::SharedTable {
+                    name: Arc::from(table_name),
+                    id: Arc::from(self.table_metadata.table_id.as_str()),
+                });
         if let Some(epoch) = maintained_aggregate_epoch {
             Arc::new(
                 CayenneAccelerationExec::with_guard_and_maintained_aggregates(
@@ -49375,7 +49397,8 @@ impl CayenneTableProvider {
                 .with_lookup_index(lookup_index)
                 .with_file_aggregate_cache(file_aggregate_cache)
                 .with_remote_store(remote_store)
-                .with_read_deadline(read_deadline),
+                .with_read_deadline(read_deadline)
+                .with_shared_table(shared_table),
             )
         } else {
             Arc::new(
@@ -49385,7 +49408,8 @@ impl CayenneTableProvider {
                     .with_lookup_index(lookup_index)
                     .with_file_aggregate_cache(file_aggregate_cache)
                     .with_remote_store(remote_store)
-                    .with_read_deadline(read_deadline),
+                    .with_read_deadline(read_deadline)
+                    .with_shared_table(shared_table),
             )
         }
     }
@@ -124123,6 +124147,7 @@ mod tests {
     mod scan_deletes_across_compaction;
     mod scan_statistics_overtaken_by_delete;
     mod small_file_pass_trigger;
+    mod split_scan;
     mod sqlite_listing_statistics;
     mod staged_files;
     mod staged_publish_drain;

@@ -1,0 +1,112 @@
+name: object-native-split-query
+duration: 20s
+tags: []
+description: >
+  Three instances share one state location in a RustFS bucket and one OTLP
+  logs dataset (`runtime.params.cayenne_vnext: enabled`). A and B split their
+  queries over all three, whatever they cost (a test control), and C runs its
+  own alone but reads files for the others. The same queries return the same
+  rows on each, and rows the scenario knows. Then C is killed, and the next
+  queries of A and B, split over an instance that is gone, still return every row.
+
+sources:
+  lake: { kind: rustfs }
+
+variants:
+  a: { env: { SPICE_TEST_SPLIT_QUERY: always, SPICE_TEST_OTLP_STAGING_FORM: files, SPICED_LOG: &log 'info,runtime::cluster::split_query=debug,cayenne::provider::split_scan=debug' } }
+  b: { env: { SPICE_TEST_SPLIT_QUERY: always, SPICE_TEST_OTLP_STAGING_FORM: files, SPICED_LOG: *log } }
+  c: { env: { SPICE_TEST_SPLIT_QUERY: 'off', SPICE_TEST_OTLP_STAGING_FORM: files, SPICED_LOG: *log } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-split-query
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        # A file for each export number at least, however files are merged, so
+        # that each instance has some: one without files gets no part.
+        partition_by: ["split_part(body, '/', 3)"]
+
+defaults:
+  # The internal port without mTLS, for a test, on a loopback port of each
+  # instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  # A starts first and its first export opens the dataset, so A writes it.
+  - start: {}
+    only: a
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+    only: a
+  - stop-background: first
+    only: a
+  - start: {}
+    only: [b, c]
+  - query: SELECT count(*) AS n FROM otel_logs
+    expect: { rows: [['10']] }
+    eventually: 60s
+    only: [b, c]
+
+  # Each instance sends 40 exports of 25 records, which it stages as data files.
+  - background: { id: load, otlp-logs: { exports: 40, records: 25 }, concurrency: 4 }
+  - stop-background: load
+  - query: SELECT count(*) AS n FROM otel_logs
+    expect: { rows: [['3010']] }
+    eventually: 30s
+
+  # Once A and B have read the list of instances, each splits over all three.
+  - background: { id: counts, query: "SELECT count(*) AS n FROM otel_logs WHERE body LIKE '%/load/%'", expect: { n: '3000' }, every: 500ms }
+    only: [a, b]
+  - assert-log: { contains: 'Split a query over 3 servers' }
+    eventually: 60s
+    only: [a, b]
+  - stop-background: counts
+    only: [a, b]
+  - &groups
+    query: >
+      SELECT split_part(body, '/', 1) AS instance, split_part(body, '/', 2) AS load, count(*) AS n,
+        count(DISTINCT split_part(body, '/', 3)) AS exports
+      FROM otel_logs GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'first', '10', '1']
+        - ['a', 'load', '1000', '40']
+        - ['b', 'load', '1000', '40']
+        - ['c', 'load', '1000', '40']
+  - query: SELECT count(*) AS n FROM otel_logs WHERE body LIKE 'none%'
+    expect: { rows: [['0']] }
+  - assert-log: { contains: "Reading \\d+ data files of dataset 'otel_logs' for a query of another instance" }
+  - assert-log: { lacks: 'so this instance runs it alone' }
+    only: [a, b]
+  - assert-log: { lacks: 'Split a query over' }
+    only: c
+
+  # C dies. A query planned before the others notice sends C its part.
+  - kill-spiced: {}
+    only: c
+  - <<: *groups
+    only: [a, b]
+  - assert-log: { contains: 'so this instance runs it alone' }
+    only: [a, b]

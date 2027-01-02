@@ -52,7 +52,7 @@ use datafusion::common::TableReference;
 use object_store_occ::cleanup;
 use runtime_metrics::cluster as cluster_metrics;
 
-const DEFAULT_TTL_MS: u64 = 30_000;
+pub(super) const DEFAULT_TTL_MS: u64 = 30_000;
 
 /// Upper bound on the deadline for the membership read that gates a heartbeat.
 /// The effective deadline is derived from the scheduler's own heartbeat
@@ -94,6 +94,9 @@ fn worst_case_tick(ttl_ms: u64) -> Duration {
     let write = heartbeat_write_timeout(ttl_ms);
     (reads + write) * u32::try_from(MAX_HEARTBEAT_CAS_ATTEMPTS).unwrap_or(u32::MAX)
 }
+
+/// Where the list of query servers is, in the scheduler's folder.
+const QUERY_SERVERS_FOLDER: &str = "query-servers";
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
 const JOB_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
@@ -157,7 +160,9 @@ struct SchedulerRegistryRunner {
     instance_id: Uuid,
     entry: SchedulerEntry,
     peers: Arc<RwLock<SchedulerPeers>>,
-    job_executor: Arc<crate::jobs::JobExecutor>,
+    /// The async query jobs a scheduler recovers and cleans up. `None` in the
+    /// list of query servers.
+    job_executor: Option<Arc<crate::jobs::JobExecutor>>,
     /// Set once this incarnation has been *definitively* observed as
     /// superseded. Sticky, so a later failed read cannot resume claiming the
     /// heartbeat key.
@@ -243,7 +248,7 @@ pub async fn start_scheduler_registry(
         instance_id,
         entry,
         peers,
-        job_executor,
+        job_executor: Some(job_executor),
         superseded: Arc::new(AtomicBool::new(false)),
         last_written_version: Arc::new(ArcSwapOption::empty()),
     };
@@ -256,6 +261,55 @@ pub async fn start_scheduler_registry(
         );
     }
     result
+}
+
+/// Keeps this server in the list of the servers that split queries over each
+/// other, and `peers` at the live ones, until `cancel`. The list has the format
+/// of the schedulers' and a folder of its own beside it, so neither is taken for
+/// the other.
+pub(crate) async fn start_query_server_registry(
+    rt: Arc<Runtime>,
+    state: &StateLocation,
+    advertise_address: String,
+    build: String,
+    cancel: CancellationToken,
+    peers: Arc<RwLock<SchedulerPeers>>,
+) -> Result<()> {
+    let (store, base_prefix) = build_object_store(rt.as_ref(), state).await?;
+    let prefix = format!(
+        "{}/{QUERY_SERVERS_FOLDER}",
+        base_prefix.trim_end_matches('/')
+    );
+    let prefix = prefix.trim_start_matches('/');
+    let cluster = Arc::new(ClusterStateStore::new(Arc::clone(&store), prefix));
+    let heartbeats = Arc::new(SchedulerHeartbeatStore::new(store, prefix));
+    let scheduler_id = rt.df.cluster_config.instance_id().to_string();
+    let instance_id = Uuid::now_v7();
+    let entry = SchedulerEntry {
+        scheduler_id: scheduler_id.clone(),
+        instance_id,
+        grpc_address: advertise_address.clone(),
+        http_address: advertise_address.clone(),
+        advertise_address,
+        started_at_ms: now_ms()?,
+        ttl_ms: DEFAULT_TTL_MS,
+        build_version: build,
+        labels: HashMap::new(),
+    };
+    SchedulerRegistryRunner {
+        reaper: Reaper::new(Arc::clone(&cluster), Arc::clone(&heartbeats)),
+        cluster,
+        heartbeats,
+        scheduler_id,
+        instance_id,
+        entry,
+        peers,
+        job_executor: None,
+        superseded: Arc::new(AtomicBool::new(false)),
+        last_written_version: Arc::new(ArcSwapOption::empty()),
+    }
+    .run(cancel)
+    .await
 }
 
 /// What one scheduler cleanup pass did.
@@ -422,7 +476,7 @@ impl SchedulerRegistryRunner {
 
         // Run an initial discovery so peers are populated promptly.
         if let Err(err) = self.refresh_peers().await {
-            tracing::warn!("Initial scheduler discovery failed: {err}");
+            tracing::warn!("Initial {} discovery failed: {err}", self.member());
         }
 
         loop {
@@ -433,12 +487,12 @@ impl SchedulerRegistryRunner {
                 }
                 _ = heartbeat_tick.tick() => {
                     if let Err(err) = self.send_heartbeat().await {
-                        tracing::warn!("Scheduler heartbeat failed: {err}");
+                        tracing::warn!("Heartbeat of this {} failed: {err}", self.member());
                     }
                 }
                 _ = discovery_tick.tick() => {
                     if let Err(err) = self.refresh_peers().await {
-                        tracing::warn!("Scheduler discovery failed: {err}");
+                        tracing::warn!("Discovery of each {} failed: {err}", self.member());
                     }
                 }
                 _ = reaper_tick.tick() => {
@@ -455,10 +509,11 @@ impl SchedulerRegistryRunner {
                     }
                 }
                 _ = recovery_tick.tick(), if recovery.is_terminated() => {
-                    recovery.set(
-                        recover_orphaned_jobs(&self.job_executor, &self.peers, self.instance_id)
-                            .fuse(),
-                    );
+                    if let Some(jobs) = &self.job_executor {
+                        recovery.set(
+                            recover_orphaned_jobs(jobs, &self.peers, self.instance_id).fuse(),
+                        );
+                    }
                 }
                 () = &mut recovery => {}
                 () = &mut next_cleanup, if cleanup.is_terminated() => {
@@ -482,8 +537,13 @@ impl SchedulerRegistryRunner {
     /// schedulers that left the cluster, once a file is
     /// [`reaper::HEARTBEAT_RETENTION`] old.
     async fn cleanup_pass(&self) -> CleanupPass {
-        let jobs = self.job_executor.cleanup_expired_jobs().await;
-        let tables = reconcile_table_entries(&self.cluster, self.job_executor.datafusion()).await;
+        let (jobs, tables) = match &self.job_executor {
+            Some(jobs) => (
+                jobs.cleanup_expired_jobs().await,
+                reconcile_table_entries(&self.cluster, jobs.datafusion()).await,
+            ),
+            None => (Ok(0), Ok(TableEntryChanges::default())),
+        };
         let heartbeats = self
             .reaper
             .delete_departed_heartbeats(cleanup::age(reaper::HEARTBEAT_RETENTION))
@@ -956,6 +1016,15 @@ impl SchedulerRegistryRunner {
         Some(UpdateVersion::clone(&version))
     }
 
+    /// What this process is in the list, for messages.
+    fn member(&self) -> &'static str {
+        if self.job_executor.is_some() {
+            "scheduler"
+        } else {
+            "query server"
+        }
+    }
+
     async fn refresh_peers(&self) -> Result<()> {
         let snap = self.cluster.read().await.context(ClusterStateSnafu)?;
         let alive = self
@@ -978,13 +1047,16 @@ impl SchedulerRegistryRunner {
         let removed: Vec<_> = previous.difference(&next_keys).cloned().collect();
         if !added.is_empty() || !removed.is_empty() {
             tracing::info!(
-                "Scheduler membership updated; added={}, removed={}",
+                "List of live members updated ({}); added={}, removed={}",
+                self.member(),
                 added.len(),
                 removed.len()
             );
         }
         *peers = next;
-        cluster_metrics::set_scheduler_count(&self.entry.advertise_address, peers.len() as u64);
+        if self.job_executor.is_some() {
+            cluster_metrics::set_scheduler_count(&self.entry.advertise_address, peers.len() as u64);
+        }
         Ok(())
     }
 
@@ -1007,7 +1079,10 @@ impl SchedulerRegistryRunner {
             // heartbeat object under it — belongs to someone else now.
             Ok(MutateOk::AlreadySatisfied) => false,
             Err(err) => {
-                tracing::warn!("Failed to remove scheduler entry on shutdown: {err}");
+                tracing::warn!(
+                    "Failed to remove this {} from the list on shutdown: {err}",
+                    self.member()
+                );
                 false
             }
         };
@@ -1118,7 +1193,7 @@ mod tests {
             instance_id,
             entry,
             peers: Arc::new(RwLock::new(HashMap::new())),
-            job_executor,
+            job_executor: Some(job_executor),
             superseded: Arc::new(AtomicBool::new(false)),
             last_written_version: Arc::new(ArcSwapOption::empty()),
         };
@@ -1183,7 +1258,7 @@ mod tests {
             instance_id,
             entry: entry.clone(),
             peers: Arc::new(RwLock::new(HashMap::new())),
-            job_executor,
+            job_executor: Some(job_executor),
             superseded: Arc::new(AtomicBool::new(false)),
             last_written_version: Arc::new(ArcSwapOption::empty()),
         };
@@ -1877,7 +1952,7 @@ mod tests {
             instance_id,
             entry,
             peers: Arc::new(RwLock::new(HashMap::new())),
-            job_executor,
+            job_executor: Some(job_executor),
             superseded: Arc::new(AtomicBool::new(false)),
             last_written_version: Arc::new(ArcSwapOption::empty()),
         }
@@ -2325,7 +2400,7 @@ mod tests {
             instance_id,
             entry,
             peers: Arc::new(RwLock::new(HashMap::new())),
-            job_executor,
+            job_executor: Some(job_executor),
             superseded: Arc::new(AtomicBool::new(false)),
             last_written_version: Arc::new(ArcSwapOption::empty()),
         };
@@ -2473,7 +2548,7 @@ mod tests {
             instance_id,
             entry,
             peers: Arc::new(RwLock::new(HashMap::new())),
-            job_executor,
+            job_executor: Some(job_executor),
             superseded: Arc::new(AtomicBool::new(false)),
             last_written_version: Arc::new(ArcSwapOption::empty()),
         };
@@ -2551,7 +2626,7 @@ mod tests {
             instance_id,
             entry,
             peers: Arc::new(RwLock::new(HashMap::new())),
-            job_executor,
+            job_executor: Some(job_executor),
             superseded: Arc::new(AtomicBool::new(false)),
             last_written_version: Arc::new(ArcSwapOption::empty()),
         };
@@ -2621,7 +2696,7 @@ mod tests {
             instance_id,
             entry,
             peers: Arc::new(RwLock::new(HashMap::new())),
-            job_executor,
+            job_executor: Some(job_executor),
             superseded: Arc::new(AtomicBool::new(false)),
             last_written_version: Arc::new(ArcSwapOption::empty()),
         };
@@ -2711,7 +2786,7 @@ mod tests {
             instance_id: newcomer,
             entry,
             peers: Arc::new(RwLock::new(HashMap::new())),
-            job_executor,
+            job_executor: Some(job_executor),
             superseded: Arc::new(AtomicBool::new(false)),
             last_written_version: Arc::new(ArcSwapOption::empty()),
         };
@@ -2773,7 +2848,7 @@ mod tests {
             instance_id,
             entry: entry.clone(),
             peers: Arc::new(RwLock::new(HashMap::new())),
-            job_executor,
+            job_executor: Some(job_executor),
             superseded: Arc::new(AtomicBool::new(false)),
             last_written_version: Arc::new(ArcSwapOption::empty()),
         };
@@ -2855,7 +2930,7 @@ mod tests {
             instance_id,
             entry,
             peers: Arc::new(RwLock::new(HashMap::new())),
-            job_executor,
+            job_executor: Some(job_executor),
             superseded: Arc::new(AtomicBool::new(false)),
             last_written_version: Arc::new(ArcSwapOption::empty()),
         };

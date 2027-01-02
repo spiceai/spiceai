@@ -47,14 +47,14 @@ fn schema() -> SchemaRef {
 }
 
 /// A keyless table in the object-native location of an in-memory store.
-struct Fixture {
+pub(super) struct Fixture {
     bucket: Arc<dyn ObjectStore>,
     data_url: String,
-    name: &'static str,
+    pub(super) name: &'static str,
     /// The partition key every instance opens the table with; empty when the
     /// table is unpartitioned.
     key: Vec<crate::provider::partition_key::PartitionKeyField>,
-    provider: CayenneTableProvider,
+    pub(super) provider: CayenneTableProvider,
 }
 
 async fn open_catalog(bucket: &Arc<dyn ObjectStore>) -> ObjectNativeCatalog {
@@ -150,7 +150,7 @@ impl Fixture {
     /// its inline tier, as an accelerated dataset fed by small appends does,
     /// with no background compaction; its writer's catalog is opened with
     /// `catalog`.
-    async fn keeping_rows_inline(
+    pub(super) async fn keeping_rows_inline(
         name: &'static str,
         ctx: &SessionContext,
         bucket: Arc<dyn ObjectStore>,
@@ -339,7 +339,7 @@ impl Fixture {
         replica
     }
 
-    async fn stage(&self, ids: &[i64]) -> StagedBatch {
+    pub(super) async fn stage(&self, ids: &[i64]) -> StagedBatch {
         stage_on(&self.provider, ids).await
     }
 
@@ -404,7 +404,7 @@ impl Fixture {
 
     /// Commit `batch` and return the one sequence its files were tagged with,
     /// checking it is above every sequence drawn before the commit.
-    async fn commit(&self, batch: StagedBatch) -> i64 {
+    pub(super) async fn commit(&self, batch: StagedBatch) -> i64 {
         let rows = batch.rows;
         let declared = names(&batch);
         let before = self.provider.sequence_high_water().await;

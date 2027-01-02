@@ -5127,6 +5127,30 @@ impl DataAccelerator for CayenneAccelerator {
         Arc::new(CayennePhysicalCodec)
     }
 
+    fn split_over_servers(
+        &self,
+        plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        split: &dyn data_accelerator_api::ServerSplit,
+    ) -> datafusion::error::Result<Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>> {
+        cayenne::provider::split_scan::split_scan(
+            plan,
+            &cayenne::provider::split_scan::SplitOver {
+                servers: split.servers(),
+                home: &|file_name| split.home(file_name),
+                worth: &|saved| split.worth(saved),
+                shares: &|whole, shares| split.shares(whole, shares),
+                collect: &|plan| split.collect(plan),
+            },
+        )
+    }
+
+    fn run_part(
+        &self,
+        part: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        cayenne::provider::split_scan::run_part(part)
+    }
+
     fn prepare_append(&self, batches: &[arrow::array::RecordBatch]) {
         // A prepared payload is a compressed write-buffer entry, which only a
         // table on the object-native metastore stores: until one opens there,

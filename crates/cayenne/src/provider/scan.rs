@@ -454,6 +454,18 @@ pub struct CayenneAccelerationExec {
     file_aggregate_cache: Option<Arc<super::file_aggregate_cache::FileAggregateCache>>,
     /// Whether the table's files are read over a network.
     remote_store: bool,
+    /// The table, when every server that shares its state location can read the
+    /// files this scan reads (see [`super::split_scan`]). `None` otherwise.
+    shared_table: Option<Arc<SharedTable>>,
+}
+
+/// A table whose data files every server sharing its state location can read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedTable {
+    /// The table's name, as the dataset registers it.
+    pub name: Arc<str>,
+    /// The table's ID, the same on every server and new when it is recreated.
+    pub id: Arc<str>,
 }
 
 impl CayenneAccelerationExec {
@@ -473,6 +485,7 @@ impl CayenneAccelerationExec {
             lookup_index: None,
             file_aggregate_cache: None,
             remote_store: false,
+            shared_table: None,
         }
     }
 
@@ -493,6 +506,7 @@ impl CayenneAccelerationExec {
             lookup_index: None,
             file_aggregate_cache: None,
             remote_store: false,
+            shared_table: None,
         }
     }
 
@@ -517,6 +531,7 @@ impl CayenneAccelerationExec {
             lookup_index: None,
             file_aggregate_cache: None,
             remote_store: false,
+            shared_table: None,
         }
     }
 
@@ -544,6 +559,7 @@ impl CayenneAccelerationExec {
             lookup_index: None,
             file_aggregate_cache: None,
             remote_store: false,
+            shared_table: None,
         }
     }
 
@@ -693,7 +709,40 @@ impl CayenneAccelerationExec {
             lookup_index: self.lookup_index.clone(),
             file_aggregate_cache: self.file_aggregate_cache.clone(),
             remote_store: self.remote_store,
+            shared_table: self.shared_table.clone(),
         }
+    }
+
+    /// `inner`, which reads this scan's files in place of the scan: holding them
+    /// for as long and stopping at the same time. Says nothing else of the scan,
+    /// whose statistics and caches describe the rows it returns.
+    pub(crate) fn holding_files_for(&self, inner: Arc<dyn ExecutionPlan>) -> Self {
+        let mut held = Self::new(inner);
+        held.scan_guard.clone_from(&self.scan_guard);
+        held.read_deadline.clone_from(&self.read_deadline);
+        held.table_name.clone_from(&self.table_name);
+        held.remote_store = self.remote_store;
+        held
+    }
+
+    /// Marks this as a scan of `table`, whose files other servers can read too.
+    #[must_use]
+    pub(crate) fn with_shared_table(mut self, table: Option<SharedTable>) -> Self {
+        self.shared_table = table.map(Arc::new);
+        self
+    }
+
+    pub(crate) fn shared_table(&self) -> Option<&Arc<SharedTable>> {
+        self.shared_table.as_ref()
+    }
+
+    pub(crate) fn input(&self) -> &Arc<dyn ExecutionPlan> {
+        &self.inner
+    }
+
+    /// This scan over `input`, which returns part of its rows in its schema.
+    pub(crate) fn over(&self, input: Arc<dyn ExecutionPlan>) -> Self {
+        self.wrap_rewritten_child(input)
     }
 
     /// `partition`'s share of the concurrent split decodes beneath this plan — or

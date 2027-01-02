@@ -17,6 +17,8 @@ limitations under the License.
 use super::composite_flight_service::CompositeFlightService;
 use super::peer::ClusterPeerLayer;
 use super::scheduler_grpc::ClusterSchedulerGrpc;
+use super::scheduler_registry::start_query_server_registry;
+use super::split_query::{self, QueryServers};
 use crate::Runtime;
 use crate::auth::EndpointAuth;
 use crate::cluster::ExecutorRegistry;
@@ -34,13 +36,18 @@ use runtime_proto::publisher_service_server::PublisherServiceServer;
 use runtime_tls::flight_incoming::tls_incoming;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tonic::service::{Interceptor, InterceptorLayer};
 use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
 use tower::layer::util::{Identity, Stack};
+
+/// How often a server that is loading its datasets looks whether it is ready.
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 type ClusterServerResult<T> = std::result::Result<T, Error>;
 
@@ -270,18 +277,95 @@ pub async fn start_internal_publisher_server(
             "Serving staged batches from other instances in plaintext on internal port {bind_address}, because `--allow-insecure-connections` is set. Use it only on a trusted network, and do not expose this port publicly."
         );
     }
-    serve_publisher(Arc::clone(&rt.df), listener, shutdown_signal).await?;
+    let Some(endpoint) = rt.publisher_endpoint() else {
+        return serve_publisher(Arc::clone(&rt.df), None, listener, shutdown_signal).await;
+    };
+    let Some(build) = rt.df.cluster_config.build() else {
+        tracing::info!(
+            "This instance runs its queries alone, as it was built outside a Git checkout and cannot tell which instances run the same build."
+        );
+        return serve_publisher(Arc::clone(&rt.df), None, listener, shutdown_signal).await;
+    };
+    let listed = Arc::new(RwLock::new(SchedulerPeers::new()));
+    let (servers, query_parts) = QueryServers::new(&rt, &endpoint, &build, Arc::clone(&listed))
+        .map_err(|source| Error::InsecureConfiguration {
+            message: source.to_string(),
+        })?;
+    let installed = rt.df.query_servers.set(servers);
+    debug_assert!(installed.is_ok(), "the servers of split queries are set");
+    let leave_list = shutdown_signal.child_token();
+    let serve = async {
+        let served = serve_publisher(
+            Arc::clone(&rt.df),
+            Some(query_parts),
+            listener,
+            shutdown_signal,
+        )
+        .await;
+        leave_list.cancel();
+        served
+    };
+    let (served, ()) = tokio::join!(
+        serve,
+        join_query_servers(
+            Arc::clone(&rt),
+            &endpoint,
+            build,
+            listed,
+            leave_list.clone()
+        )
+    );
+    served?;
     tracing::debug!("Spice Runtime internal publisher server stopped");
     Ok(())
 }
 
-/// Serves `PublisherService` on `listener` until `shutdown_signal`: over
+/// Lists this server among those that split queries over each other, once its
+/// datasets are loaded, until `cancel`. Without the list it runs its queries
+/// alone.
+async fn join_query_servers(
+    rt: Arc<Runtime>,
+    endpoint: &str,
+    build: String,
+    listed: Arc<RwLock<SchedulerPeers>>,
+    cancel: CancellationToken,
+) {
+    while !rt.status.is_ready() {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(READY_POLL_INTERVAL) => {}
+        }
+    }
+    let Some(state) = rt
+        .read_app()
+        .await
+        .and_then(|app| app.runtime.scheduler_state())
+    else {
+        return;
+    };
+    let address = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, address)| address)
+        .to_string();
+    if let Err(source) =
+        start_query_server_registry(rt, &state, address, build, cancel, listed).await
+    {
+        tracing::warn!(
+            "This instance runs its queries alone, as it could not join the list of instances that share '{}': {source}",
+            state.location
+        );
+    }
+}
+
+/// Serves `PublisherService`, and `query_parts` when this server takes part in
+/// other instances' queries, on `listener` until `shutdown_signal`: over
 /// cluster mTLS when `df`'s cluster configuration has it (a client must
 /// present a certificate the cluster CA signed), else in plaintext, behind
 /// [`ClusterConnectionGate`], which admits a request only under
 /// `--allow-insecure-connections`.
 pub(crate) async fn serve_publisher(
     df: Arc<crate::datafusion::DataFusion>,
+    query_parts: Option<datafusion_distributed::Worker>,
     listener: TcpListener,
     shutdown_signal: CancellationToken,
 ) -> ClusterServerResult<()> {
@@ -296,7 +380,12 @@ pub(crate) async fn serve_publisher(
     .add_service(
         PublisherServiceServer::new(crate::staged_ingest::Publisher::new(Arc::clone(&df)))
             .max_decoding_message_size(crate::staged_ingest::PUBLISHER_MAX_DECODING_MESSAGE_SIZE),
-    );
+    )
+    .add_optional_service(query_parts.map(|worker| {
+        worker
+            .into_worker_server()
+            .max_decoding_message_size(split_query::MAX_DECODING_MESSAGE_SIZE)
+    }));
     let result = match server_config {
         Some(server_config) => {
             server
@@ -309,7 +398,7 @@ pub(crate) async fn serve_publisher(
         None => {
             server
                 .serve_with_incoming_shutdown(
-                    tokio_stream::wrappers::TcpListenerStream::new(listener),
+                    TcpIncoming::from(listener).with_nodelay(Some(true)),
                     shutdown_signal.cancelled(),
                 )
                 .await

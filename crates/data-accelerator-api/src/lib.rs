@@ -69,8 +69,9 @@ pub mod planning;
 pub mod store;
 pub use catalog::MetadataSchema;
 pub use planning::{
-    AccelerationRead, AccelerationReadLookup, CayenneOptimizerRules, EnginePhysicalCodec,
-    LocalMergePlanInput, OptimizerConfigSettings, TableProviderPredicate,
+    AccelerationRead, AccelerationReadLookup, CayenneOptimizerRules, EngineFilesScan,
+    EnginePhysicalCodec, LocalMergePlanInput, OptimizerConfigSettings, ServerSplit,
+    TableProviderPredicate,
 };
 pub use store::{
     AcceleratedStore, EngineTransaction, HeldRows, IngestLogHome, MergeCommitOutcome,
@@ -778,6 +779,27 @@ pub trait DataAccelerator: Send + Sync {
         &self,
     ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>;
     fn physical_codec(&self) -> Arc<dyn EnginePhysicalCodec>;
+
+    /// `plan` with the part that reads one of the engine's tables run on the
+    /// servers of `split`, or `None` when it has no such part.
+    ///
+    /// # Errors
+    /// Returns an error if the plan cannot be rebuilt.
+    fn split_over_servers(
+        &self,
+        plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        split: &dyn ServerSplit,
+    ) -> datafusion::error::Result<Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>>;
+
+    /// `part`, which [`Self::split_over_servers`] left for one server, as that
+    /// server runs it, with the engine's caches on that server.
+    ///
+    /// # Errors
+    /// Returns an error if the plan cannot be rebuilt.
+    fn run_part(
+        &self,
+        part: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>;
 
     /// Starts, off the async runtime, the CPU work an append of `batches` to
     /// one of the engine's tables does inside that table's serialized write, so

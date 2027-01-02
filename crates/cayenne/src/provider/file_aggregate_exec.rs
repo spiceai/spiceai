@@ -285,6 +285,11 @@ impl Admission {
 }
 
 impl CayenneFileAggregateExec {
+    /// The wrapped partial aggregate.
+    pub(super) fn input(&self) -> &Arc<dyn ExecutionPlan> {
+        &self.input
+    }
+
     fn new(input: Arc<dyn ExecutionPlan>, admission: Option<Admission>) -> Self {
         Self {
             input,
@@ -957,7 +962,9 @@ fn projection_parts(columns: &ProjectionExprs, parts: &mut Vec<Part>) -> Option<
     Some(())
 }
 
-fn vortex_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<(&FileScanConfig, &VortexSource)> {
+pub(super) fn vortex_scan(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Option<(&FileScanConfig, &VortexSource)> {
     let config = plan
         .downcast_ref::<DataSourceExec>()?
         .data_source()
@@ -1066,7 +1073,7 @@ impl ScanFile {
 
 /// The rows a file's access plan leaves out of its scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeletedRows {
+pub(super) enum DeletedRows {
     Nothing,
     /// A digest of the selection that leaves them out.
     Digest([u8; 32]),
@@ -1082,7 +1089,7 @@ impl DeletedRows {
 }
 
 /// See [`ScanFile::deletions`].
-fn deleted_rows(plan: Option<&VortexAccessPlan>) -> Option<DeletedRows> {
+pub(super) fn deleted_rows(plan: Option<&VortexAccessPlan>) -> Option<DeletedRows> {
     let Some(plan) = plan else {
         return Some(DeletedRows::Nothing);
     };
